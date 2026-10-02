@@ -188,6 +188,7 @@ log 'Prepared administrator, deployment and application accounts; administrator 
 install -d -m 0755 -o root -g root /opt/sudo /srv/mirror
 # The trusted installer owns the release namespace; CI can only submit artifacts.
 install -d -m 0751 -o root -g sudo-code /opt/sudo/releases
+chmod 00751 /opt/sudo/releases
 install -d -m 0750 -o root -g sudo-app /etc/sudo-mirror
 install -d -m 0750 -o sudo-app -g sudo-app /var/lib/sudo-mirror
 install -d -m 0700 -o sudo-app -g sudo-app /srv/mirror/staging

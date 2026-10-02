@@ -17,6 +17,7 @@ for path in /opt/sudo /opt/sudo/releases /etc/sudo-mirror /var/lib/sudo-deploy; 
 done
 install -d -m 0755 -o root -g root /opt/sudo
 install -d -m 0751 -o root -g sudo-code /opt/sudo/releases
+chmod 00751 /opt/sudo/releases
 install -d -m 0710 -o root -g sudo-code /var/lib/sudo-deploy
 install -d -m 0750 -o root -g sudo-app /etc/sudo-mirror
 install -m 0755 -o root -g root "$source_dir/deploy_release.py" /usr/local/sbin/sudo-deploy-release
