@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Disposable QEMU guest setup only. Does not relax any development-host guard.
 set -Eeuo pipefail
+ci_phase=guest_preflight
+trap 'ci_exit=$?; printf "SUDO_CI_DIAGNOSTIC phase=%s line=%s exit=%s\n" "$ci_phase" "$LINENO" "$ci_exit" >&2' ERR
 umask 077
 operation=${1:?operation required}
 commit=${2:?full commit required}
@@ -15,6 +17,7 @@ source_dir=$base/source
 [[ $operation == setup || $operation == prepare-restore || $operation == activate ]] || exit 2
 
 if [[ $operation == setup ]]; then
+    ci_phase=fresh_guest_check
     [[ ! -e /opt/sudo/current && ! -e /var/lib/sudo-mirror/state.sqlite3 ]]
     # Every mutation below is in a newly created, explicitly marked QEMU guest.
     printf '%s\n' '{"profile":"ci-reduced","format":1}' > /run/sudo-recovery-ci.json
@@ -25,11 +28,13 @@ if shutil.disk_usage('/').free < 5 * 1024**3:
     raise SystemExit('The fresh CI guest needs at least 5 GiB free before package installation.')
 PY
     export DEBIAN_FRONTEND=noninteractive
+    ci_phase=package_install
     systemctl mask nginx.service apt-cacher-ng.service
     apt-get update -qq
     apt-get install -y --no-install-recommends python3-venv nginx apache2-utils age \
         curl openssl gpgv logrotate sudo e2fsprogs util-linux ca-certificates
     apt-get clean
+    ci_phase=temporary_authentication
     python3 - <<'PY'
 import json,subprocess
 from pathlib import Path
@@ -42,7 +47,9 @@ PY
     chmod 0640 /etc/nginx/sudo-development.htpasswd
     # Reuse the real account/directory bootstrap; its public key is disposable.
     ssh-keygen -q -t ed25519 -N '' -f "$base/admin-key"
+    ci_phase=account_bootstrap
     bash "$source_dir/deploy/bootstrap-development.sh" --admin-public-key "$base/admin-key.pub"
+    ci_phase=reduced_storage
     getent group sudo-publish >/dev/null || groupadd --system sudo-publish
     usermod -aG sudo-publish sudo-app
     install -d -o root -g sudo-code -m 0710 /var/lib/sudo-deploy
@@ -71,6 +78,7 @@ UNIT
     install -d -m 2750 -o sudo-app -g sudo-publish /srv/mirror/published
     install -d -m 0700 -o sudo-app -g sudo-app /var/lib/sudo-mirror/iso-locks
     install -d -m 0750 -o root -g sudo-app /var/cache/sudoapt
+    ci_phase=application_configuration
     install -m 0640 -o root -g sudo-app "$source_dir/deploy/app.env.example" /etc/sudo-mirror/app.env
     install -m 0640 -o root -g sudo-app "$source_dir/deploy/iso-development.toml" /etc/sudo-mirror/iso.toml
     python3 - <<'PY'
@@ -96,7 +104,9 @@ PY
     openssl rand -hex 32 > /etc/sudo-observability/secrets/grafana-secret-key
     chmod 0600 /etc/sudo-observability/secrets/*
     systemctl daemon-reload
+    ci_phase=offline_release_install
     python3 "$source_dir/deploy/deploy_release.py" "$commit" < "$base/release.tar.gz"
+    ci_phase=temporary_tls
     # New per-guest CA/certificate. No ACME calls, public DNS or old TLS keys.
     install -d -m 0700 "$base/tls"
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$base/tls/ca.key" \
@@ -110,6 +120,7 @@ PY
     install -m 0644 "$base/tls/server.pem" /etc/letsencrypt/live/dev.sudo.kevin.moe/fullchain.pem
     install -m 0600 "$base/tls/server.key" /etc/letsencrypt/live/dev.sudo.kevin.moe/privkey.pem
     install -m 0644 "$source_dir/deploy/nginx-development.conf" /etc/nginx/sites-available/sudo-development
+    ci_phase=web_activation
     nginx -t
     systemctl unmask nginx.service
     systemctl enable --now nginx.service sudo-api.service
@@ -119,6 +130,7 @@ PY
     test ! -e /var/lib/sudo-recovery/incomplete
     printf 'Disposable guest setup completed.\n'
 elif [[ $operation == prepare-restore ]]; then
+    ci_phase=verify_empty_destination
     # B was made from the pristine base, then installed the exact same artifact.
     python3 - <<'PY'
 import sqlite3
@@ -131,6 +143,7 @@ with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True) as db:
         assert db.execute('SELECT count(*) FROM '+table).fetchone()==(0,)
 PY
     systemctl stop sudo-api.service
+    ci_phase=remove_empty_fixture_database
     # Delete only B's just-verified empty fixture DB; never a deployed application DB.
     python3 - <<'PY'
 from pathlib import Path
@@ -142,6 +155,7 @@ PY
     chmod 0600 "$base/age-identity"
     test ! -e /etc/sudo-mirror/runtime-enabled
 else
+    ci_phase=recovery_activation
     test ! -e /var/lib/sudo-recovery/incomplete
     test ! -e /etc/sudo-mirror/runtime-enabled
     runuser -u sudo-app -- env SUDO_DB_PATH=/var/lib/sudo-mirror/state.sqlite3 \

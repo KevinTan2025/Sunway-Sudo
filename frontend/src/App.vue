@@ -2,6 +2,7 @@
 import { computed } from 'vue'
 import StateBadge from './StateBadge.vue'
 import AlertCenter from './AlertCenter.vue'
+import PackageGuide from './PackageGuide.vue'
 import { formatBytes, formatTime, isFixture, publishedLinks, safeUrl, type MeasurementSource } from './status'
 import { useStatus } from './useStatus'
 
@@ -97,8 +98,8 @@ const metrics = computed(() => [
     <section id="guidance" class="guidance-section" aria-labelledby="guidance-title"><div class="section-heading"><div><p class="eyebrow">03 / Use with confidence</p><h2 id="guidance-title">Before you switch</h2><p>Keep the upstream verification chain intact, from repository metadata to downloaded files.</p></div></div><div class="guidance-grid">
       <article class="guidance-card"><span class="guide-number" aria-hidden="true">01</span><h3>Configure APT deliberately</h3><p>Use a reviewed package URL for your exact distribution, release and architecture. Replace only the repository base URL in your APT sources; retain suites, components and the distribution’s signing key configuration.</p><p>No generic proxy setting is required. Do not switch a working client to an entry marked <strong>Not configured</strong>.</p><div class="code-example"><span>After configuring an available route</span><code>sudo apt update</code></div><p class="small-copy">Keep a copy of your original sources so you can return to an official upstream. Never disable signature verification.</p></article>
       <article class="guidance-card"><span class="guide-number" aria-hidden="true">02</span><h3>Verify every ISO</h3><p>Download the image together with its checksum manifest and signature. Authenticate the manifest using the distribution’s trusted release key, then compare the image checksum against that authenticated manifest.</p><p>Check the published timestamp and any warnings. A <strong>Test fixture</strong> is development data and must not be used as an installation image.</p><div class="verification-links"><a href="https://ubuntu.com/tutorials/how-to-verify-ubuntu" rel="noopener noreferrer">Ubuntu verification guide <span aria-hidden="true">↗</span></a><a href="https://www.debian.org/CD/verify" rel="noopener noreferrer">Debian verification guide <span aria-hidden="true">↗</span></a></div><p class="small-copy">Integrity verification detects corruption or substitution. It does not establish that trusted upstream software is free from malicious code.</p></article>
-    </div></section>
+    </div><PackageGuide :packages="data?.packages || []" :stale="stale || !!error" /></section>
   </main>
 
-  <footer class="site-footer"><div><a class="footer-brand" href="#main">SUDO<span aria-hidden="true"> / </span></a><p>A student-operated mirror project for university network environments.<br>Development service · Best effort · No SLA</p></div><p class="footer-note">This is not an official university mirror.<br><span v-if="data">API snapshot: {{ formatTime(data.generated_at) }}</span><span v-else>No API snapshot received.</span></p></footer>
+  <footer class="site-footer"><div><a class="footer-brand" href="#main">SUDO<span aria-hidden="true"> / </span></a><p>A student-operated mirror project for university network environments.<br>Development service · Best effort · No SLA<br><a href="https://github.com/KevinTan2025/Sunway-Sudo/issues" rel="noopener noreferrer">Report an issue or abuse</a> · Project access required</p></div><p class="footer-note">This is not an official university mirror.<br><span v-if="data">API snapshot: {{ formatTime(data.generated_at) }}</span><span v-else>No API snapshot received.</span></p></footer>
 </template>

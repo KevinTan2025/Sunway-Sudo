@@ -35,6 +35,36 @@ ROOT = Path(__file__).resolve().parents[1]
 GUEST = '/root/recovery-ci'
 
 
+class HarnessFailure(RuntimeError):
+    """Only allowlisted, credential-free fields may reach the evidence report."""
+    def __init__(self, reason, exit_code=None, *, phase=None, diagnostic=None):
+        super().__init__(reason + (f'_{exit_code}' if exit_code is not None else ''))
+        self.details = {'reason': reason}
+        if exit_code is not None:
+            self.details['exit_code'] = int(exit_code)
+        if phase is not None:
+            self.details['phase'] = phase
+        if diagnostic:
+            self.details.update(diagnostic)
+
+
+def safe_guest_diagnostic(stdout, stderr):
+    diagnostic = {}
+    markers = re.findall(rb'^SUDO_CI_DIAGNOSTIC phase=([a-z_]{1,48}) line=([0-9]{1,6}) exit=([0-9]{1,3})$', stderr, re.MULTILINE)
+    if markers:
+        phase, line, code = markers[-1]
+        diagnostic.update(guest_phase=phase.decode(), guest_script_line=int(line), guest_exit_code=int(code))
+    if len(stdout) < 16384:
+        try:
+            value = json.loads(stdout)
+            if (isinstance(value, dict) and value.get('result') == 'failed'
+                    and isinstance(value.get('reason'), str) and re.fullmatch('[a-z_]{1,96}', value['reason'])):
+                diagnostic['guest_reason'] = value['reason']
+        except (ValueError, UnicodeError):
+            pass
+    return diagnostic
+
+
 def utc():
     return datetime.now(timezone.utc).isoformat()
 
@@ -49,7 +79,7 @@ def command(arguments, *, input=None, timeout=120, check=True):
     result = subprocess.run(arguments, input=input, capture_output=True, timeout=timeout)
     if check and result.returncode:
         # Arguments and child output may contain private material; do not echo.
-        raise RuntimeError('subprocess_failed_' + str(result.returncode))
+        raise HarnessFailure('subprocess_failed', result.returncode)
     return result
 
 
@@ -88,6 +118,8 @@ class Rehearsal:
         except BaseException as error:
             row['result'] = 'failed'
             row['error_type'] = type(error).__name__
+            if isinstance(error, HarnessFailure):
+                row['diagnostic'] = error.details
             self.report['result'] = 'failed'
             raise
         finally:
@@ -112,7 +144,9 @@ class Guest:
                   'disable_root': False, 'ssh_pwauth': False,
                   'users': [{'name': 'root', 'lock_passwd': True,
                              'ssh_authorized_keys': [key.with_suffix('.pub').read_text().strip()]}],
-                  'ssh_deletekeys': False, 'ssh_genkeytypes': [],
+                  # ssh_keys suppresses generation itself. An empty
+                  # ssh_genkeytypes array violates cloud-init 25.1's minItems=1.
+                  'ssh_deletekeys': True,
                   'ssh_keys': {'ed25519_private': host_key.read_text(),
                                'ed25519_public': host_key.with_suffix('.pub').read_text().strip()}}
         private_write(self.work / 'user-data', '#cloud-config\n' + json.dumps(config))
@@ -131,26 +165,28 @@ class Guest:
     def ssh(self):
         return ['ssh', '-p', str(self.port), '-i', str(self.key), '-o', 'BatchMode=yes',
                 '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
-                '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(self.work / 'known_hosts'), 'root@127.0.0.1']
+                '-o', 'StrictHostKeyChecking=yes', '-o', 'HostKeyAlgorithms=ssh-ed25519',
+                '-o', 'UserKnownHostsFile=' + str(self.work / 'known_hosts'), 'root@127.0.0.1']
 
-    def execute(self, args, *, input=None, timeout=180, check=True):
+    def execute(self, args, *, input=None, timeout=180, check=True, phase='guest_command'):
         result = command([*self.ssh(), shlex.join(args)], input=input, timeout=timeout, check=False)
         self.log_index += 1
         private_write(self.work / f'command-{self.log_index}.stdout', result.stdout)
         private_write(self.work / f'command-{self.log_index}.stderr', result.stderr)
         if check and result.returncode:
-            raise RuntimeError('guest_command_failed_' + str(result.returncode))
+            raise HarnessFailure('guest_command_failed', result.returncode, phase=phase,
+                                 diagnostic=safe_guest_diagnostic(result.stdout, result.stderr))
         return result
 
     def wait(self, timeout=900):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
-                raise RuntimeError('guest_exited_before_ssh')
+                raise HarnessFailure('guest_exited_before_ssh', self.process.returncode, phase='qemu_boot')
             try:
                 result = self.execute(['true'], timeout=10, check=False)
                 if result.returncode == 0:
-                    self.execute(['cloud-init', 'status', '--wait'], timeout=900)
+                    self.execute(['cloud-init', 'status', '--wait'], timeout=900, phase='cloud_init_status')
                     return
             except subprocess.TimeoutExpired:
                 pass
@@ -158,7 +194,7 @@ class Guest:
         raise TimeoutError('guest_boot_timeout')
 
     def copy_to(self, local, remote):
-        self.execute(['bash', '-c', 'umask 077; cat > ' + shlex.quote(remote)], input=Path(local).read_bytes())
+        self.execute(['bash', '-c', 'umask 077; cat > ' + shlex.quote(remote)], input=Path(local).read_bytes(), phase='copy_to_guest')
 
     def copy_from(self, remote, local):
         result = self.execute(['cat', remote])
@@ -169,7 +205,7 @@ class Guest:
 
     def fixture(self, operation):
         return self.json(['/opt/sudo/current/.venv/bin/python', GUEST + '/source/scripts/ci_recovery_fixture.py',
-                          operation, '--expected', GUEST + '/expected.json'])
+                          operation, '--expected', GUEST + '/expected.json'], phase='fixture_' + operation.replace('-', '_'))
 
     def wait_api(self):
         for _ in range(40):
@@ -215,7 +251,7 @@ def prepare(guest, archive, artifact, commit, password):
     guest.copy_to(artifact, GUEST + '/release.tar.gz')
     private_input = json.dumps({'username': 'kevin', 'password': password}).encode()
     guest.execute(['bash', '-c', 'umask 077; cat > ' + GUEST + '/auth.json'], input=private_input)
-    guest.execute(['bash', GUEST + '/source/scripts/ci_recovery_guest.sh', 'setup', commit], timeout=1500)
+    guest.execute(['bash', GUEST + '/source/scripts/ci_recovery_guest.sh', 'setup', commit], timeout=1500, phase='guest_setup')
     return guest.json(['/opt/sudo/current/.venv/bin/python', GUEST + '/source/scripts/ci_recovery_fixture.py', 'identity', '--expected', GUEST + '/expected.json'])
 
 
