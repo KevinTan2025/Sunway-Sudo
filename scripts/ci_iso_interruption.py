@@ -111,9 +111,11 @@ def start():
     (BASE / 'source').mkdir(mode=0o700)
     # Signed Debian package and the same SHA256-pinned executor used by Linux CI.
     environment = dict(os.environ, DEBIAN_FRONTEND='noninteractive')
-    run(['apt-get', 'install', '-y', '--no-install-recommends', 'gpg'], timeout=900,
+    # Debian's minimal gpg package does not depend on the secret-key agent.
+    run(['apt-get', 'install', '-y', '--no-install-recommends', 'gpg', 'gpg-agent'], timeout=900,
         reason='iso_fixture_signing_package_failed', env=environment)
     run(['apt-get', 'clean'])
+    require(os.access('/usr/bin/gpg-agent', os.X_OK), 'iso_fixture_agent_missing')
     run([sys.executable, '/root/recovery-ci/source/scripts/prepare_tunasync_test.py',
          '--output', str(BASE / 'tunasync')], timeout=120, reason='iso_fixture_executor_install_failed')
     run(['/usr/bin/gpg', '--homedir', str(BASE / 'signing'), '--batch', '--pinentry-mode',
