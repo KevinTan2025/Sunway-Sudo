@@ -43,6 +43,8 @@ def main() -> int:
     monitor_once = monitor_commands.add_parser("once")
     monitor_once.add_argument("--service", action="append", default=[])
     monitor_once.add_argument("--disk-path", type=Path)
+    monitor_once.add_argument("--disk-require-mount", action="store_true", default=None)
+    monitor_once.add_argument("--apt-disk-require-mount", action="store_true", default=None)
     monitor_once.add_argument("--disk-min-free-bytes", type=int, default=2 * 1024 ** 3)
     monitor_once.add_argument("--disk-min-free-ratio", type=float, default=0.10)
     for prefix in ("system", "apt"):
@@ -101,6 +103,8 @@ def main() -> int:
                 system_disk_path=arguments.system_disk_path, apt_disk_path=arguments.apt_disk_path,
                 system_thresholds=StorageThresholds(arguments.system_disk_min_free_bytes, arguments.system_disk_min_free_ratio),
                 apt_thresholds=StorageThresholds(arguments.apt_disk_min_free_bytes, arguments.apt_disk_min_free_ratio),
+                disk_require_mount=settings.iso_storage_required if arguments.disk_require_mount is None else arguments.disk_require_mount,
+                apt_disk_require_mount=settings.apt_storage_required if arguments.apt_disk_require_mount is None else arguments.apt_disk_require_mount,
             )
         elif arguments.command == "iso":
             from .iso.config import IsoSettings

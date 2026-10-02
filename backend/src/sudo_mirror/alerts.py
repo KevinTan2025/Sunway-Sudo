@@ -12,6 +12,7 @@ from .timestamps import timestamp, utc
 MESSAGES = {
     "synchronization_failed": "Mirror synchronization requires attention.",
     "disk_low": "Available mirror storage is below its configured threshold.",
+    "storage_unavailable": "A required storage mount is unavailable; check the storage mount before retrying work.",
     "upstream_check_failed": "The upstream metadata check requires attention.",
     "integrity_failed": "An integrity check failed; the candidate was not published.",
     "service_unavailable": "A monitored service is unavailable.",
@@ -43,6 +44,8 @@ def project(row: sqlite3.Row) -> dict:
         message = f"The monitored service {row['subject']} is unavailable."
     if row["code"] == "disk_low" and row["subject"] in STORAGE_LABELS:
         message = f"{STORAGE_LABELS[row['subject']]} is below its configured free-space threshold."
+    if row["code"] == "storage_unavailable" and row["subject"] in STORAGE_LABELS:
+        message = f"{STORAGE_LABELS[row['subject']]} is unavailable. Restore its required mount and verify storage before retrying work."
     return {
         "id": row["id"], "fingerprint": row["fingerprint"], "severity": row["severity"],
         "code": row["code"], "release_id": row["release_id"], "message": message,

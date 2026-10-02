@@ -6,7 +6,7 @@ from urllib.parse import urlsplit
 from .config import Settings
 from .database import check_schema, connect
 from .alerts import list_public
-from .monitor import storage_snapshot
+from .monitor import storage_snapshot, storage_mount_state
 from .timestamps import utc
 from .observations import metrics_public, SUPPORT_NOTICE
 
@@ -19,6 +19,7 @@ WARNINGS = {
     "transfer_not_enabled": "Signed upstream metadata was checked; transfer is not enabled for this release.",
     "upstream_check_failed": "The latest upstream metadata check failed; existing verified downloads are retained.",
     "publication_missing": "The recorded publication could not be verified on disk.",
+    "recovery_revalidation_required": "Recovered state requires fresh observations and verified content downloads.",
 }
 def public_url(value: str | None, settings: Settings) -> str | None:
     if value is None or settings.public_base_url is None:
@@ -61,38 +62,49 @@ def build_status(settings: Settings, *, now: float | None = None) -> dict:
     with connect(settings.db_path, readonly=True) as connection:
         connection.execute("BEGIN")
         check_schema(connection)
+        iso_storage = storage_mount_state(connection, "mirror-storage", now=stamp) if settings.iso_storage_required else "available"
+        apt_storage = storage_mount_state(connection, "apt-cache", now=stamp) if settings.apt_storage_required else "available"
         packages = []
         for row in connection.execute("SELECT * FROM packages ORDER BY name, version"):
             stale = row["last_check"] is not None and not 0 <= stamp - row["last_check"] <= settings.package_max_age_seconds
             description = "The last APT health observation is stale; current availability is unknown." if stale else row["description"]
+            if apt_storage != "available":
+                description = ("APT cache storage is unavailable; its required mount must be restored."
+                               if apt_storage == "unavailable" else
+                               "APT cache storage availability is unconfirmed because the required mount observation is missing or stale.")
             if row["id"] == "debian-11-amd64" and SUPPORT_NOTICE not in description:
                 description += " " + SUPPORT_NOTICE
             packages.append({
                 "id": row["id"], "name": row["name"], "version": row["version"],
-                "architecture": row["architecture"], "health": "unknown" if stale else row["health"],
+                "architecture": row["architecture"], "health": "unavailable" if apt_storage != "available" else "unknown" if stale else row["health"],
                 "last_check": utc(row["last_check"]), "description": description,
                 "provenance": "runtime" if row["last_check"] is not None else "unobserved",
-                "base_url": public_url(row["base_url"], settings),
+                "base_url": public_url(row["base_url"], settings) if apt_storage == "available" else None,
             })
         releases = []
         for row in connection.execute("SELECT * FROM releases ORDER BY distribution, version, variant"):
             releases.append({
                 "id": row["id"], "distribution": row["distribution"], "version": row["version"],
-                "variant": row["variant"], "architecture": row["architecture"], "state": row["state"],
+                "variant": row["variant"], "architecture": row["architecture"], "state": row["state"] if iso_storage == "available" else "unknown",
                 "last_check": utc(row["last_check"]), "published_at": utc(row["published_at"]),
-                "checksum_url": public_url(row["checksum_url"], settings),
-                "signature_url": public_url(row["signature_url"], settings),
-                "download_url": public_url(row["download_url"], settings),
+                "checksum_url": public_url(row["checksum_url"], settings) if iso_storage == "available" else None,
+                "signature_url": public_url(row["signature_url"], settings) if iso_storage == "available" else None,
+                "download_url": public_url(row["download_url"], settings) if iso_storage == "available" else None,
                 "queued_at": utc(row["queued_at"]), "bytes": row["bytes"],
                 "last_successful_check": utc(row["last_successful_check"]),
                 "detected_at": utc(row["detected_at"]), "verified_at": utc(row["verified_at"]),
                 "consecutive_check_failures": row["consecutive_check_failures"],
                 "support_notice": ("Debian 11 standard LTS ended on 2026-08-31; retained images do not imply security support."
                                    if row["distribution"] == "Debian" and row["version"] == "11" else None),
-                "warning": WARNINGS.get(row["warning_code"]), "provenance": row["provenance"],
+                "warning": (WARNINGS.get(row["warning_code"]) if iso_storage == "available" else
+                            "ISO storage is unavailable; downloads are hidden until the required mount is restored." if iso_storage == "unavailable" else
+                            "ISO storage availability is unconfirmed because the required mount observation is missing or stale; downloads are hidden."),
+                "provenance": row["provenance"],
             })
         alerts = list_public(connection)
         storage_total, storage_free = storage_snapshot(connection, now=stamp)
+        if iso_storage != "available":
+            storage_total, storage_free = None, None
         metrics = metrics_public(connection, now=stamp, max_age=settings.metrics_max_age_seconds)
     return {
         "environment": settings.environment, "generated_at": utc(stamp),

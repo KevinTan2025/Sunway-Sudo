@@ -18,11 +18,15 @@ class Settings:
     trust_proxy_auth: bool = False
     package_max_age_seconds: int = 900
     metrics_max_age_seconds: int = 180
+    iso_storage_required: bool = False
+    apt_storage_required: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "db_path", Path(self.db_path))
         if not self.environment or not self.version or not self.commit:
             raise ValueError("Environment, version and commit must not be empty")
+        if type(self.iso_storage_required) is not bool or type(self.apt_storage_required) is not bool:
+            raise ValueError("Storage requirements must be explicit booleans")
         if not 60 <= self.package_max_age_seconds <= 86400 or not 60 <= self.metrics_max_age_seconds <= 86400:
             raise ValueError("Invalid observation freshness limits")
         if self.public_base_url:
@@ -35,6 +39,12 @@ class Settings:
 
     @classmethod
     def from_env(cls) -> "Settings":
+        def flag(name: str) -> bool:
+            value = os.environ.get(name, "0")
+            if value not in ("0", "1"):
+                raise ValueError(f"{name} must be 0 or 1")
+            return value == "1"
+
         state_dir = Path(os.environ.get("SUDO_STATE_DIR", "/var/lib/sudo-mirror"))
         return cls(
             db_path=Path(os.environ.get("SUDO_DB_PATH", str(state_dir / "state.sqlite3"))),
@@ -45,4 +55,6 @@ class Settings:
             trust_proxy_auth=os.environ.get("SUDO_TRUST_PROXY_AUTH", "0") == "1",
             package_max_age_seconds=int(os.environ.get("SUDO_PACKAGE_MAX_AGE_SECONDS", "900")),
             metrics_max_age_seconds=int(os.environ.get("SUDO_METRICS_MAX_AGE_SECONDS", "180")),
+            iso_storage_required=flag("SUDO_ISO_STORAGE_REQUIRED"),
+            apt_storage_required=flag("SUDO_APT_STORAGE_REQUIRED"),
         )

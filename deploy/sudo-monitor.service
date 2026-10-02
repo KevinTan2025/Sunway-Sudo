@@ -11,6 +11,8 @@ SupplementaryGroups=sudo-code
 WorkingDirectory=/opt/sudo/current
 EnvironmentFile=/etc/sudo-mirror/app.env
 EnvironmentFile=/opt/sudo/current/release.env
+# app.env opts ISO/APT into exact-mount checks only after their storage is configured.
+# Keep this observer independent of the mount units so loss can still be reported.
 ExecStart=/opt/sudo/current/.venv/bin/python -m sudo_mirror monitor once --service nginx.service --service sudo-api.service --service apt-cacher-ng.service --disk-path /srv/mirror --disk-min-free-bytes 1073741824 --disk-min-free-ratio 0.10 --system-disk-path / --system-disk-min-free-bytes 2147483648 --apt-disk-path /var/cache/sudoapt --apt-disk-min-free-bytes 134217728
 UMask=0027
 TimeoutStartSec=45s
