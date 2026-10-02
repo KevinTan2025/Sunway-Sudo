@@ -130,7 +130,7 @@ def deployment(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, 'pwd', SimpleNamespace(getpwnam=lambda name: SimpleNamespace(pw_uid=0)))
     monkeypatch.setattr(installer, 'ownership', lambda *args: None)
     monkeypatch.setattr(installer.shutil, 'disk_usage', lambda path: SimpleNamespace(free=4 * 1024**3))
-    monkeypatch.setattr(installer, 'monitor_units', lambda: (True, True, True))
+    monkeypatch.setattr(installer, 'writer_units', lambda: {'sudo-monitor.timer': (True, True), 'sudo-monitor.service': (True, False)})
     upload = bundle(tmp_path / 'release.tgz').read_bytes()
     monkeypatch.setattr(installer.sys, 'stdin', SimpleNamespace(buffer=io.BytesIO(upload)))
     database = state / 'state.sqlite3'
@@ -239,7 +239,7 @@ def test_failed_rollback_retains_valid_backup_for_recovery(deployment, monkeypat
 
 @pytest.mark.parametrize('timer_active', [False, True])
 def test_monitor_stops_before_database_and_only_active_timer_restarts(deployment, monkeypatch, timer_active):
-    monkeypatch.setattr(installer, 'monitor_units', lambda: (True, True, timer_active))
+    monkeypatch.setattr(installer, 'writer_units', lambda: {'sudo-monitor.timer': (True, timer_active), 'sudo-monitor.service': (True, False)})
     backup = installer.backup_database
 
     def assert_stopped_then_backup(database, destination):
@@ -256,9 +256,41 @@ def test_monitor_stops_before_database_and_only_active_timer_restarts(deployment
 
 
 def test_absent_monitor_units_are_not_managed(deployment, monkeypatch):
-    monkeypatch.setattr(installer, 'monitor_units', lambda: (False, False, False))
+    monkeypatch.setattr(installer, 'writer_units', lambda: {})
     installer.install(COMMIT)
     assert not any('sudo-monitor' in ' '.join(command) for command in deployment.commands)
+
+
+@pytest.mark.parametrize('fail_health', [False, True])
+def test_all_writers_stop_before_backup_and_schedules_restore(deployment, monkeypatch, fail_health):
+    states = {name + suffix: (True, suffix == '.timer')
+              for name in installer.WRITER_NAMES for suffix in ('.timer', '.service')}
+    states['sudo-iso-worker.timer'] = (True, False)
+    states['sudo-iso-worker.service'] = (True, True)
+    monkeypatch.setattr(installer, 'writer_units', lambda: states)
+    backup = installer.backup_database
+    def after_stop(database, destination):
+        assert deployment.commands[-3:] == [
+            ['systemctl', 'stop', *[unit for unit in states if unit.endswith('.timer')]],
+            ['systemctl', 'stop', *[unit for unit in states if unit.endswith('.service')]],
+            ['systemctl', 'stop', 'sudo-api.service'],
+        ]
+        backup(database, destination)
+    monkeypatch.setattr(installer, 'backup_database', after_stop)
+    def health(commit):
+        if fail_health and commit == COMMIT:
+            raise RuntimeError('candidate failed')
+    monkeypatch.setattr(installer, 'check_health', health)
+    if fail_health:
+        with pytest.raises(RuntimeError, match='candidate failed'):
+            installer.install(COMMIT)
+        assert db_value(deployment.database) == 'before'
+    else:
+        installer.install(COMMIT)
+        assert db_value(deployment.database) == 'after'
+    active_timers = [unit for unit, (_, active) in states.items() if active and unit.endswith('.timer')]
+    assert ['systemctl', 'start', *active_timers] in deployment.commands
+    assert ['systemctl', 'start', '--no-block', 'sudo-iso-worker.service'] in deployment.commands
 
 
 def test_new_database_is_removed_on_failed_migration_even_with_previous_release(deployment, monkeypatch):
@@ -318,10 +350,10 @@ def test_installer_disables_unpinned_wheel_dependency_resolution(deployment):
 
 def test_monitor_probe_accepts_missing_units_but_not_systemctl_errors(monkeypatch):
     monkeypatch.setattr(installer.subprocess, 'run', lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout='LoadState=not-found\nActiveState=inactive\n'))
-    assert installer.monitor_units() == (False, False, False)
+    assert all(value == (False, False) for value in installer.writer_units().values())
     monkeypatch.setattr(installer.subprocess, 'run', lambda *args, **kwargs: SimpleNamespace(returncode=1, stdout=''))
-    with pytest.raises(RuntimeError, match='cannot determine monitor unit state'):
-        installer.monitor_units()
+    with pytest.raises(RuntimeError, match='cannot determine writer unit state'):
+        installer.writer_units()
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='Linux installer filesystem security check')

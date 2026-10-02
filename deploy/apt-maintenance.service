@@ -1,0 +1,24 @@
+# Managed by SUDO development APT. Native cleanup is below the hard FS limit.
+[Unit]
+Description=SUDO development APT cache maintenance
+After=apt-cacher-ng.service var-cache-sudoapt.mount
+Requires=var-cache-sudoapt.mount
+ConditionPathIsMountPoint=/var/cache/sudoapt
+
+[Service]
+Type=oneshot
+User=apt-cacher-ng
+Group=apt-cacher-ng
+ExecStart=/usr/bin/find /var/log/sudo-apt -maxdepth 1 -type f -name maint_*.log.html* -mmin +10000 -delete
+ExecStart=/usr/lib/apt-cacher-ng/acngtool -c /etc/sudo-apt shrink 768M -f
+ExecStart=/usr/lib/apt-cacher-ng/acngtool -c /etc/sudo-apt maint
+TimeoutStartSec=20min
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/cache/sudoapt/cache /var/log/sudo-apt /run/sudo-apt
+MemoryMax=128M
+CPUQuota=25%
+TasksMax=24

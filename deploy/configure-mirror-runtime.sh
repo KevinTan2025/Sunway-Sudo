@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+# Managed by SUDO mirror runtime. Stage infrastructure, then activate a released app.
+set -Eeuo pipefail
+umask 027
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+[[ $EUID == 0 && $# == 1 && ( $1 == --apply || $1 == --activate ) ]] || die 'Usage: configure-mirror-runtime.sh --apply|--activate as root'
+ip -4 -o addr show scope global | grep -Fq ' 45.77.174.139/' || die 'Expected development host is missing.'
+source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+exec 9>/run/lock/sudo-mirror-runtime.lock
+flock -n 9 || die 'Another runtime configuration is running.'
+names=(sudo-packages sudo-metrics sudo-iso-discovery sudo-iso-worker sudo-iso-reconcile)
+if [[ $1 == --activate ]]; then
+    mountpoint -q /srv/mirror || die 'ISO storage is not mounted.'
+    /opt/sudo/current/.venv/bin/python -c 'from sudo_mirror.database import SCHEMA_VERSION; assert SCHEMA_VERSION >= 3'
+    curl --fail --silent --max-time 5 http://127.0.0.1:8000/readyz
+    install -m 0640 -o root -g sudo-app /dev/null /etc/sudo-mirror/runtime-enabled
+    systemctl start sudo-iso-reconcile.service sudo-packages.service sudo-metrics.service
+    for name in "${names[@]}"; do systemctl enable --now "$name.timer"; done
+    printf 'Mirror runtime schedules enabled. Transfer selection remains in iso.toml.\n'
+    exit
+fi
+
+for suffix in timer service; do
+    for name in "${names[@]}"; do
+        unit=/etc/systemd/system/$name.$suffix
+        [[ ! -L $unit ]] || die "Refusing unit symlink: $unit"
+        if [[ -f $unit ]]; then
+            grep -Fq 'Managed by SUDO mirror runtime.' "$unit" || die "Refusing unmanaged unit: $unit"
+            systemctl stop "$name.$suffix"
+        fi
+    done
+done
+image_dir=/var/lib/sudo-storage
+image=$image_dir/iso.ext4
+size=10737418240
+for path in "$image_dir" "$image" /srv/mirror /srv/mirror/staging /srv/mirror/published; do
+    [[ ! -L $path ]] || die "Refusing storage symlink: $path"
+done
+install -d -m 0700 -o root -g root "$image_dir"
+temporary=
+cleanup() { if [[ -n $temporary && -f $temporary && $temporary == "$image_dir"/iso-new.* ]]; then rm -f -- "$temporary"; fi; }
+trap cleanup EXIT
+if [[ -e $image ]]; then
+    [[ -f $image && $(stat -c %u "$image") == 0 && $(stat -c %s "$image") == "$size" ]] || die 'Existing ISO image identity differs; refusing resize or format.'
+    [[ $(blkid -p -s TYPE -o value "$image") == ext4 && $(blkid -p -s LABEL -o value "$image") == sudoiso ]] || die 'Existing image label/type differs.'
+else
+    ! mountpoint -q /srv/mirror || die 'An unexpected filesystem occupies the ISO mountpoint.'
+    if [[ -d /srv/mirror ]]; then
+        [[ -z $(find /srv/mirror -mindepth 1 -type f -print -quit) ]] || die 'Existing mirror files require an explicit migration.'
+        [[ -z $(find /srv/mirror -mindepth 1 ! -type d -print -quit) ]] || die 'Unexpected mirror content cannot be hidden.'
+    fi
+    free_bytes=$(df --output=avail -B1 "$image_dir" | tail -n 1 | tr -d ' ')
+    (( free_bytes >= size + 5368709120 )) || die 'ISO allocation must leave 5 GiB for the OS, monitoring install and its bounded storage.'
+    temporary=$(mktemp "$image_dir/iso-new.XXXXXX")
+    chmod 0600 "$temporary"
+    fallocate -l "$size" "$temporary"
+    mkfs.ext4 -F -E nodiscard -m 0 -L sudoiso "$temporary"
+    ln -- "$temporary" "$image"
+    rm -- "$temporary"
+    temporary=
+fi
+chmod 0600 "$image"
+if ! mountpoint -q /srv/mirror; then
+    # Existing empty directories are retained underneath, but neither the app nor
+    # Nginx can traverse them if the bounded filesystem disappears.
+    install -d -m 0700 -o root -g root /srv/mirror
+fi
+mount_unit=/etc/systemd/system/srv-mirror.mount
+[[ ! -L $mount_unit ]] || die 'Unexpected mount unit symlink.'
+if [[ -e $mount_unit ]]; then grep -Fq 'Managed by SUDO mirror runtime.' "$mount_unit" || die 'Refusing unmanaged mount unit.'; fi
+install -m 0644 "$source_dir/iso-storage.mount" "$mount_unit"
+systemctl daemon-reload
+systemctl enable --now srv-mirror.mount
+[[ $(findmnt -n -o FSTYPE --mountpoint /srv/mirror) == ext4 ]] || die 'ISO filesystem type mismatch.'
+device=$(findmnt -n -o SOURCE --mountpoint /srv/mirror)
+[[ $device == /dev/loop* && $(losetup -n -O BACK-FILE "$device" | xargs) == "$image" ]] || die 'ISO filesystem backing mismatch.'
+for option in nodev nosuid noexec; do findmnt -n -o OPTIONS --mountpoint /srv/mirror | tr ',' '\n' | grep -Fxq "$option" || die "ISO mount lacks $option"; done
+chmod 0755 /srv/mirror
+chown root:root /srv/mirror
+getent group sudo-publish >/dev/null || groupadd --system sudo-publish
+usermod -a -G sudo-publish sudo-app
+usermod -a -G sudo-publish www-data
+install -d -m 2700 -o sudo-app -g sudo-publish /srv/mirror/staging
+install -d -m 2750 -o sudo-app -g sudo-publish /srv/mirror/published
+install -d -m 0750 -o sudo-app -g sudo-app /var/lib/sudo-mirror/iso-locks
+install -d -m 0750 -o root -g sudo-app /etc/sudo-mirror
+if [[ ! -e /etc/sudo-mirror/iso.toml ]]; then install -m 0640 -o root -g sudo-app "$source_dir/iso-development.toml" /etc/sudo-mirror/iso.toml; fi
+[[ ! -L /etc/sudo-mirror/iso.toml ]] || die 'Unexpected ISO configuration symlink.'
+test -s /usr/share/keyrings/debian-role-keys.pgp || die 'Install the Debian-signed debian-keyring package first.'
+test -x /usr/local/bin/tunasync || die 'Install the pinned tunasync binary first.'
+install -d -m 2750 -o root -g sudo-app /var/log/sudo-downloads
+if [[ ! -e /var/log/sudo-downloads/iso.log ]]; then install -m 0640 -o www-data -g sudo-app /dev/null /var/log/sudo-downloads/iso.log; fi
+[[ ! -L /var/log/sudo-downloads/iso.log ]] || die 'Unexpected download log symlink.'
+for name in "${names[@]}"; do
+    for suffix in service timer; do install -m 0644 "$source_dir/$name.$suffix" "/etc/systemd/system/$name.$suffix"; done
+done
+install -m 0644 "$source_dir/iso-nginx.conf" /etc/nginx/sudo-routes/iso.conf
+nginx -t
+systemctl daemon-reload
+systemd-analyze verify /etc/systemd/system/sudo-packages.service /etc/systemd/system/sudo-metrics.service /etc/systemd/system/sudo-iso-*.service "$mount_unit"
+systemctl reload nginx.service
+printf 'Bounded ISO storage and runtime units staged. Activate after releasing schema 3.\n'

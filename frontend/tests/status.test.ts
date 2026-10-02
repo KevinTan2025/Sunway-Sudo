@@ -24,6 +24,13 @@ describe('truthful status and publication presentation', () => {
     expect(() => parseStatus({ ...sample(), stats: { ...sample().stats, cache_hit_ratio: 101 } })).toThrow()
     expect(parseStatus(sample()).stats.download_bytes).toBeNull()
   })
+  it('accepts absent measurement metadata but rejects invalid windows and source ratios', () => {
+    expect(parseStatus(sample()).metrics).toBeNull()
+    const metrics = { state: 'observed', generated_at: '2026-10-02T06:00:00Z', window_start: '2026-10-01T06:00:00Z', window_seconds: 86400, sources: {} }
+    expect(parseStatus({ ...sample(), metrics }).metrics?.sources.nginx).toBeNull()
+    expect(() => parseStatus({ ...sample(), metrics: { ...metrics, window_start: '2026-10-03T06:00:00Z' } })).toThrow('measurement window')
+    expect(() => parseStatus({ ...sample(), metrics: { ...metrics, sources: { acng: { state: 'observed', cache_hit_ratio: 5 } } } })).toThrow('efficiency estimate')
+  })
   it('accepts only safe HTTP(S) links and rejects executable URLs and credentials', () => {
     expect(safeUrl('/iso/image.iso', 'https://dev.example.org')).toBe('https://dev.example.org/iso/image.iso')
     expect(safeUrl('https://ubuntu.com/image.iso')).toBe('https://ubuntu.com/image.iso')

@@ -1,0 +1,14 @@
+# Managed by SUDO mirror runtime.
+[Unit]
+Description=Schedule collect anonymous download and cache metrics
+
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=60s
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=sudo-metrics.service
+
+[Install]
+WantedBy=timers.target
+

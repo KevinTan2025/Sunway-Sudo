@@ -45,6 +45,9 @@ jobs:
           pnpm --dir frontend install --frozen-lockfile
       - name: Test backend and deployment validation
         run: |
+          python scripts/prepare_tunasync_test.py --output "$RUNNER_TEMP/tunasync"
+          export SUDO_TEST_TUNASYNC="$RUNNER_TEMP/tunasync"
+          export PYTHONPATH="$GITHUB_WORKSPACE/backend/src"
           python -m pytest backend/tests tests
           for script in deploy/*.sh; do bash -n "$script"; done
       - name: Check and test the frontend

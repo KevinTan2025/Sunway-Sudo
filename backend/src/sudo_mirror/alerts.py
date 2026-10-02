@@ -18,6 +18,7 @@ MESSAGES = {
     "publication_delayed": "An observed update has not been published within four hours.",
 }
 SEVERITY = {"info": 0, "warning": 1, "critical": 2}
+STORAGE_LABELS = {"mirror-storage": "ISO mirror storage", "system-storage": "System storage", "apt-cache": "APT cache storage"}
 FILTERS = {
     "all": "1 = 1",
     "open": "resolved_at IS NULL AND acknowledged_at IS NULL",
@@ -40,6 +41,8 @@ def project(row: sqlite3.Row) -> dict:
     message = MESSAGES.get(row["code"], "An operational condition requires attention.")
     if row["code"] == "service_unavailable" and re.fullmatch(r"[a-zA-Z0-9_.@-]{1,128}", row["subject"]):
         message = f"The monitored service {row['subject']} is unavailable."
+    if row["code"] == "disk_low" and row["subject"] in STORAGE_LABELS:
+        message = f"{STORAGE_LABELS[row['subject']]} is below its configured free-space threshold."
     return {
         "id": row["id"], "fingerprint": row["fingerprint"], "severity": row["severity"],
         "code": row["code"], "release_id": row["release_id"], "message": message,

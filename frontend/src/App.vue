@@ -2,16 +2,32 @@
 import { computed } from 'vue'
 import StateBadge from './StateBadge.vue'
 import AlertCenter from './AlertCenter.vue'
-import { formatBytes, formatTime, isFixture, publishedLinks, safeUrl } from './status'
+import { formatBytes, formatTime, isFixture, publishedLinks, safeUrl, type MeasurementSource } from './status'
 import { useStatus } from './useStatus'
 
 const { data, version, loading, error, versionError, paused, observedAt, stale, refresh } = useStatus()
 const currentVersion = computed(() => version.value || data.value?.version)
-const ratio = computed(() => data.value?.stats.cache_hit_ratio == null ? 'Not measured' : `${(data.value.stats.cache_hit_ratio * 100).toLocaleString('en', { maximumFractionDigits: 1 })}%`)
+const observation = computed(() => data.value?.metrics)
+const usableMeasurements = computed(() => observation.value?.state === 'observed' && !!observation.value.generated_at && !!observation.value.window_start && observation.value.window_seconds != null)
+const measuredBytes = computed(() => usableMeasurements.value && observation.value?.sources.nginx?.state === 'observed' ? observation.value.sources.nginx.download_bytes : null)
+const ratio = computed(() => {
+  const source = observation.value?.sources.acng
+  if (!usableMeasurements.value || source?.state !== 'observed' || source.cache_hit_ratio_basis !== 'acng_log_request_efficiency_estimate' || source.cache_hit_ratio == null) return 'Not measured'
+  return `${(source.cache_hit_ratio * 100).toLocaleString('en', { maximumFractionDigits: 1 })}%`
+})
+function coverage(source: MeasurementSource | null | undefined): string {
+  if (observation.value?.state === 'stale' || source?.state === 'stale') return 'Collection stale; current values are unavailable.'
+  if (source?.state === 'no_samples') return 'No samples in the requested window; traffic is unknown.'
+  if (!source || source.state === 'not_configured') return 'Collection not configured.'
+  if (source.state !== 'observed') return 'Source unavailable or invalid; current values are unknown.'
+  if (source.coverage === 'partial_log_window') return 'Partial log window; coverage is incomplete.'
+  if (source.coverage === 'bounded_log_window') return 'Retained log records only; continuity is not verified.'
+  return 'Log coverage is unknown.'
+}
 const versionMismatch = computed(() => !!version.value && !!data.value && (version.value.version !== data.value.version.version || version.value.commit !== data.value.version.commit))
 const metrics = computed(() => [
-  { label: 'Bytes served', value: formatBytes(data.value?.stats.download_bytes), description: 'Recorded download traffic' },
-  { label: 'Cache hit ratio', value: ratio.value, description: 'Reuse of requested packages' },
+  { label: 'Download bytes', value: formatBytes(measuredBytes.value), description: 'Successful GET payloads in the observed log window' },
+  { label: 'ACNG request efficiency', value: ratio.value, description: 'Estimate from incoming and outgoing log records' },
   { label: 'Storage available', value: formatBytes(data.value?.stats.storage_free_bytes), description: 'Reported free storage' },
   { label: 'Storage capacity', value: formatBytes(data.value?.stats.storage_total_bytes), description: 'Reported storage allocation' },
 ])
@@ -48,6 +64,12 @@ const metrics = computed(() => [
 
     <section class="metrics" aria-label="Measured statistics" :class="{ 'stale-data': stale }"><article v-for="metric in metrics" :key="metric.label" class="metric-card"><p class="small-label">{{ metric.label }}</p><p class="metric-value">{{ metric.value }}</p><p class="metric-description">{{ metric.description }}</p></article></section>
     <p class="measurement-note">Unreported measurements remain “Not measured”; they are not counted as zero. All times are UTC.</p>
+    <section class="measurement-context" aria-label="Measurement sources and coverage">
+      <p v-if="observation?.generated_at && observation?.window_start"><strong>Requested log window:</strong> {{ formatTime(observation.window_start) }} – {{ formatTime(observation.generated_at) }}. <span>The retained records may cover only part of this window.</span></p>
+      <p v-else>Log collection times and coverage have not been reported. Download and cache estimates cannot yet be confirmed.</p>
+      <div class="measurement-sources"><p><strong>Nginx downloads</strong><span>{{ coverage(observation?.sources.nginx) }}</span><span>Last logged event: {{ formatTime(observation?.sources.nginx?.last_event_at) }}</span></p><p><strong>APT-Cacher NG</strong><span>{{ coverage(observation?.sources.acng) }}</span><span>Last logged event: {{ formatTime(observation?.sources.acng?.last_event_at) }}</span></p></div>
+      <details><summary>How these measurements are calculated</summary><p>Download bytes count successful GET responses (200 or 206) from dedicated APT and ISO download logs. HEAD requests, errors, page visits and local health probes are excluded.</p><p>ACNG request efficiency is its log-based estimate: the difference between outgoing and incoming record counts, divided by the larger count. It is not a measured hit rate for individual requests, or a byte reuse ratio. ACNG records include local metadata probes and maintenance as well as client transfers.</p><p>Log rotation gaps cannot be inferred from these aggregates. These figures are not lifetime totals or a complete-window traffic guarantee.</p></details>
+    </section>
 
     <AlertCenter />
 

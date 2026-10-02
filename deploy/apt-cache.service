@@ -1,0 +1,36 @@
+# Managed by SUDO development APT. Replaces the vendor unit, not its config.
+[Unit]
+Description=SUDO private APT cache
+Wants=network-online.target
+After=network-online.target var-cache-sudoapt.mount
+Requires=var-cache-sudoapt.mount
+BindsTo=var-cache-sudoapt.mount
+ConditionPathIsMountPoint=/var/cache/sudoapt
+
+[Service]
+Type=simple
+User=apt-cacher-ng
+Group=apt-cacher-ng
+ExecStart=/usr/sbin/apt-cacher-ng -c /etc/sudo-apt ForeGround=1
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+RuntimeDirectory=sudo-apt
+RuntimeDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/cache/sudoapt/cache /var/log/sudo-apt /run/sudo-apt
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryMax=192M
+TasksMax=48
+
+[Install]
+WantedBy=multi-user.target

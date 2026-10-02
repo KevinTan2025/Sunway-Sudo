@@ -1,0 +1,14 @@
+# Managed by SUDO development APT. Install as var-cache-sudoapt.mount.
+[Unit]
+Description=SUDO development 1 GiB APT cache filesystem
+Before=apt-cacher-ng.service
+
+[Mount]
+What=/var/lib/sudo-storage/apt-cache.ext4
+Where=/var/cache/sudoapt
+Type=ext4
+Options=loop,nodev,nosuid,noexec
+TimeoutSec=30
+
+[Install]
+WantedBy=local-fs.target

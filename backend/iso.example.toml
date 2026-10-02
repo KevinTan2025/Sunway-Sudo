@@ -1,0 +1,22 @@
+staging_root = "/srv/mirror/staging"
+published_root = "/srv/mirror/published"
+lock_root = "/var/lib/sudo-mirror/iso-locks"
+public_base_url = "https://dev.sudo.kevin.moe"
+# Start with metadata discovery only. Enable selected releases after capacity review.
+enabled_transfers = []
+gpgv_binary = "/usr/bin/gpgv"
+tunasync_binary = "/usr/local/bin/tunasync"
+curl_binary = "/usr/bin/curl"
+min_free_bytes = 2147483648
+max_iso_bytes = 8589934592
+max_staging_bytes = 10737418240
+max_published_bytes = 12884901888
+rollback_retention_seconds = 86400
+timeout_seconds = 14400
+lease_seconds = 120
+heartbeat_seconds = 20
+fixture = false
+
+[keyrings]
+Ubuntu = "/usr/share/keyrings/ubuntu-archive-keyring.gpg"
+Debian = "/usr/share/keyrings/debian-role-keys.pgp"

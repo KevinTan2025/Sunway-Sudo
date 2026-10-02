@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 
-from .alerts import AlertStore
+from .alerts import AlertStore, STORAGE_LABELS
 from .database import check_schema, connect
 from .timestamps import timestamp
 
@@ -40,7 +40,9 @@ class Monitor:
 
     def storage(self, *, total_bytes: int | None, free_bytes: int | None,
                 thresholds: StorageThresholds = StorageThresholds(),
-                observed_at: float | None = None, provenance: str = "runtime") -> int | None:
+                observed_at: float | None = None, provenance: str = "runtime", subject: str = "mirror-storage") -> int | None:
+        if subject not in STORAGE_LABELS:
+            raise ValueError("Use a fixed public storage identity")
         if total_bytes is None or free_bytes is None:
             if total_bytes is not None or free_bytes is not None:
                 raise ValueError("Storage measurement must be wholly known or wholly unknown")
@@ -53,7 +55,7 @@ class Monitor:
             outcome = "unhealthy" if low else "healthy"
             severity = "critical" if free_bytes < thresholds.min_free_bytes else "warning"
         return self.alerts.observe(
-            code="disk_low", subject="mirror-storage", outcome=outcome, severity=severity,
+            code="disk_low", subject=subject, outcome=outcome, severity=severity,
             observed_at=observed_at, provenance=provenance,
             data={"total_bytes": total_bytes, "free_bytes": free_bytes,
                   "min_free_bytes": thresholds.min_free_bytes, "min_free_ratio": thresholds.min_free_ratio},
@@ -95,22 +97,27 @@ class Monitor:
             self.alerts.observe(code="synchronization_failed", subject=release["id"], release_id=release["id"],
                                 outcome=outcome, severity=severity, provenance=provenance, observed_at=stamp,
                                 data={"job_state": job["state"] if job else None})
-            pending = observed is not None and observed != published and release["detected_at"] is not None
+            enabled = bool(release["transfer_enabled"])
+            pending = enabled and observed is not None and observed != published and release["detected_at"] is not None
             delayed = pending and stamp - release["detected_at"] >= 4 * 3600
             self.alerts.observe(code="publication_delayed", subject=release["id"], release_id=release["id"],
-                                outcome="unhealthy" if delayed else "healthy" if verified_publication else "unknown",
-                                severity="warning", provenance=provenance, observed_at=stamp)
+                                outcome="unhealthy" if delayed else "healthy" if verified_publication or not enabled else "unknown",
+                                severity="warning", provenance=provenance, observed_at=stamp, data={"transfer_enabled": enabled})
             missed = release["consecutive_check_failures"]
             checked = release["last_successful_check"]
+            check_age = stamp - checked if checked is not None else None
+            overdue = check_age is not None and check_age >= 2 * 3600
             self.alerts.observe(code="upstream_check_failed", subject=release["id"], release_id=release["id"],
-                                outcome="unhealthy" if missed >= 2 else "healthy" if missed == 0 and checked is not None else "unknown",
+                                outcome="unhealthy" if missed >= 2 or overdue else "healthy" if missed == 0 and check_age is not None and check_age >= 0 else "unknown",
                                 severity="warning", provenance=provenance, observed_at=stamp,
-                                data={"consecutive_check_failures": missed})
+                                data={"consecutive_check_failures": missed, "seconds_since_successful_check": check_age})
             evaluated += 3
         return evaluated
 
     def collect_once(self, *, services: tuple[str, ...] = (), disk_path: Path | None = None,
-                     thresholds: StorageThresholds = StorageThresholds()) -> dict:
+                     thresholds: StorageThresholds = StorageThresholds(), system_disk_path: Path | None = None,
+                     apt_disk_path: Path | None = None, system_thresholds: StorageThresholds = StorageThresholds(),
+                     apt_thresholds: StorageThresholds = StorageThresholds()) -> dict:
         stamp = timestamp()
         collected = {}
         for unit in services:
@@ -129,14 +136,18 @@ class Monitor:
                 pass
             self.service(unit, available, observed_at=stamp)
             collected[unit] = "unknown" if available is None else "available" if available else "unavailable"
-        if disk_path is not None:
+        for path, subject, limits, label in ((disk_path, "mirror-storage", thresholds, "storage"),
+                                            (system_disk_path, "system-storage", system_thresholds, "system-storage"),
+                                            (apt_disk_path, "apt-cache", apt_thresholds, "apt-cache")):
+            if path is None:
+                continue
             try:
-                usage = shutil.disk_usage(disk_path)
+                usage = shutil.disk_usage(path)
                 total, free = usage.total, usage.free
             except OSError:
                 total, free = None, None
-            self.storage(total_bytes=total, free_bytes=free, thresholds=thresholds, observed_at=stamp)
-            collected["storage"] = "observed" if total is not None else "unknown"
+            self.storage(total_bytes=total, free_bytes=free, thresholds=limits, observed_at=stamp, subject=subject)
+            collected[label] = "observed" if total is not None else "unknown"
         return {"collected": collected, "synchronization_rules_evaluated": self.synchronization(observed_at=stamp)}
 
 

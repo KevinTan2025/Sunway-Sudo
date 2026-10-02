@@ -227,27 +227,43 @@ def check_health(commit: str):
             time.sleep(1)
     raise RuntimeError(failure)
 
-def monitor_units() -> tuple[bool, bool, bool]:
-    states = []
-    for unit in ('sudo-monitor.timer', 'sudo-monitor.service'):
+WRITER_NAMES = ('sudo-monitor', 'sudo-packages', 'sudo-metrics',
+                'sudo-iso-discovery', 'sudo-iso-worker', 'sudo-iso-reconcile')
+
+
+def writer_units() -> dict[str, tuple[bool, bool]]:
+    states = {}
+    for unit in [name + suffix for name in WRITER_NAMES for suffix in ('.timer', '.service')]:
         result = subprocess.run(['systemctl', 'show', unit, '--property=LoadState', '--property=ActiveState'], capture_output=True, text=True)
         properties = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
         load = properties.get('LoadState')
         if load == 'not-found':
-            states.append((False, False))
+            states[unit] = (False, False)
             continue
         if result.returncode or load != 'loaded' or not properties.get('ActiveState'):
-            raise RuntimeError(f'cannot determine monitor unit state: {unit}')
-        states.append((True, properties['ActiveState'] in {'active', 'activating', 'reloading'}))
-    return states[0][0], states[1][0], states[0][1]
+            raise RuntimeError(f'cannot determine writer unit state: {unit}')
+        states[unit] = (True, properties['ActiveState'] in {'active', 'activating', 'reloading'})
+    return states
 
-def stop_writers(timer_loaded: bool, monitor_loaded: bool):
-    # Stop the schedule before waiting for an in-flight oneshot to stop.
-    if timer_loaded:
-        execute(['systemctl', 'stop', 'sudo-monitor.timer'])
-    if monitor_loaded:
-        execute(['systemctl', 'stop', 'sudo-monitor.service'])
+def stop_writers(states: dict[str, tuple[bool, bool]]):
+    # Stop every schedule first, then wait for every writer's cgroup to exit.
+    for suffix in ('.timer', '.service'):
+        units = [unit for unit, (loaded, _) in states.items() if loaded and unit.endswith(suffix)]
+        if units:
+            execute(['systemctl', 'stop', *units])
     execute(['systemctl', 'stop', 'sudo-api.service'])
+
+
+def restore_writers(states: dict[str, tuple[bool, bool]]):
+    timers = [unit for unit, (_, active) in states.items() if active and unit.endswith('.timer')]
+    if timers:
+        execute(['systemctl', 'start', *timers])
+    # A manually started oneshot may not have an active timer. Resume it without
+    # making deployment wait for a full ISO transfer. Its own recovery is fenced.
+    manual = [unit for unit, (_, active) in states.items()
+              if active and unit.endswith('.service') and not states.get(unit.removesuffix('.service')+'.timer', (False, False))[1]]
+    if manual:
+        execute(['systemctl', 'start', '--no-block', *manual])
 
 def install(commit: str):
     import fcntl
@@ -278,7 +294,7 @@ def install(commit: str):
         migration_started = False
         writers_touched = False
         preserve_staging = False
-        timer_loaded = monitor_loaded = timer_active = False
+        writer_states = {}
         final = RELEASES / commit
         created_release = False
         success_record = WORK / 'last-success.json'
@@ -344,9 +360,9 @@ def install(commit: str):
                         prior_path = RELEASES / prior_commit
                         if prior_path.is_dir() and not prior_path.is_symlink():
                             previous_release = prior_path
-            timer_loaded, monitor_loaded, timer_active = monitor_units()
+            writer_states = writer_units()
             writers_touched = True
-            stop_writers(timer_loaded, monitor_loaded)
+            stop_writers(writer_states)
             if database.is_symlink():
                 raise ValueError('application database cannot be a symlink')
             database_existed = database.exists()
@@ -365,13 +381,12 @@ def install(commit: str):
             records_touched = True
             atomic_write(deployment_record, encoded, mode=0o640, gid=app_gid)
             atomic_write(success_record, encoded)
-            if timer_active:
-                execute(['systemctl', 'start', 'sudo-monitor.timer'])
+            restore_writers(writer_states)
         except Exception:
             if writers_touched:
                 preserve_staging = True
                 try:
-                    stop_writers(timer_loaded, monitor_loaded)
+                    stop_writers(writer_states)
                     if migration_started:
                         if backup_ready:
                             restore_database(backup, database, app_uid, app_gid)
@@ -388,8 +403,7 @@ def install(commit: str):
                     if old:
                         execute(['systemctl', 'start', 'sudo-api.service'])
                         check_health(old.name)
-                    if timer_active:
-                        execute(['systemctl', 'start', 'sudo-monitor.timer'])
+                    restore_writers(writer_states)
                     preserve_staging = False
                     print(json.dumps({'deployment_failed': commit, 'restored': old.name if old else None}), file=sys.stderr)
                 except Exception as rollback_error:

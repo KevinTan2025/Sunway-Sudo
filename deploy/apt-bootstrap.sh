@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# Managed by SUDO development APT. Explicit apply only; never formats an existing image.
+set -Eeuo pipefail
+umask 027
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+[[ ${1:-} == --apply && $# == 1 ]] || die 'Usage: apt-bootstrap.sh --apply (review before applying to the development VPS)'
+[[ $EUID == 0 ]] || die 'Run as root.'
+. /etc/os-release
+[[ $ID == debian && $VERSION_ID == 13 ]] || die 'This baseline targets Debian 13.'
+ip -4 -o addr show scope global | grep -Fq ' 45.77.174.139/' || die 'Development IPv4 does not match.'
+for command in flock stat findmnt mountpoint fallocate mkfs.ext4 blkid losetup systemctl systemd-analyze nginx install python3; do
+    command -v "$command" >/dev/null || die "Missing prerequisite: $command"
+done
+[[ -x /usr/sbin/apt-cacher-ng && -x /usr/lib/apt-cacher-ng/acngtool ]] || die 'Install apt-cacher-ng while its vendor service is masked before running this script.'
+getent passwd apt-cacher-ng >/dev/null || die 'Package account is missing.'
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+image_dir=/var/lib/sudo-storage
+image=$image_dir/apt-cache.ext4
+mount_dir=/var/cache/sudoapt
+config_dir=/etc/sudo-apt
+service=/etc/systemd/system/apt-cacher-ng.service
+marker='Managed by SUDO development APT'
+exec 9>/run/lock/sudo-apt-bootstrap.lock
+flock -n 9 || die 'Another APT bootstrap is running.'
+
+for path in "$image_dir" "$mount_dir" "$config_dir" /var/log/sudo-apt /var/log/sudo-downloads; do
+    [[ ! -L $path ]] || die "Refusing symlink: $path"
+done
+for path in "$service" /etc/systemd/system/var-cache-sudoapt.mount /etc/systemd/system/sudo-apt-maintenance.service /etc/systemd/system/sudo-apt-maintenance.timer; do
+    if [[ -L $path ]]; then
+        [[ $path == "$service" && $(readlink "$path") == /dev/null ]] || die "Refusing existing unit symlink: $path"
+    elif [[ -e $path ]]; then
+        grep -Fq "$marker" "$path" || die "Refusing unmanaged unit: $path"
+    fi
+done
+if [[ -d $config_dir ]]; then
+    while IFS= read -r -d '' path; do
+        [[ $path == "$config_dir/acng.conf" && ! -L $path ]] && grep -Fq "$marker" "$path" || die 'Refusing an unmanaged ACNG configuration directory.'
+    done < <(find "$config_dir" -mindepth 1 -maxdepth 1 -print0)
+fi
+if systemctl is-active --quiet apt-cacher-ng.service; then
+    [[ -f $config_dir/acng.conf ]] && grep -Fq "$marker" "$config_dir/acng.conf" || die 'An unmanaged APT cache is already running.'
+fi
+
+install -d -m 0700 -o root -g root "$image_dir"
+install -d -m 0750 -o root -g apt-cacher-ng "$config_dir"
+install -d -m 2750 -o apt-cacher-ng -g sudo-app /var/log/sudo-apt
+install -d -m 2750 -o root -g sudo-app /var/log/sudo-downloads
+if [[ ! -e /var/log/sudo-downloads/apt.log ]]; then
+    install -m 0640 -o www-data -g sudo-app /dev/null /var/log/sudo-downloads/apt.log
+fi
+[[ ! -L /var/log/sudo-downloads/apt.log ]] || die 'Refusing a symlinked download log.'
+backup=$(mktemp -d /root/sudo-apt-backup.XXXXXX)
+chmod 0700 "$backup"
+for path in "$service" /etc/systemd/system/var-cache-sudoapt.mount /etc/systemd/system/sudo-apt-maintenance.service /etc/systemd/system/sudo-apt-maintenance.timer "$config_dir/acng.conf" /etc/default/apt-cacher-ng; do
+    if [[ -e $path || -L $path ]]; then cp -a --parents -- "$path" "$backup/"; fi
+done
+temporary=
+on_exit() {
+    result=$?
+    if [[ -n $temporary && -f $temporary && $temporary == "$image_dir"/apt-new.* ]]; then rm -f -- "$temporary"; fi
+    if (( result != 0 )); then printf 'APT setup incomplete; inspect service state. Existing config backup: %s\n' "$backup" >&2; fi
+}
+trap on_exit EXIT
+
+stop_optional_unit() {
+    local load
+    load=$(systemctl show "$1" --property=LoadState --value) || [[ $load == not-found ]] || die "Cannot inspect $1"
+    case "$load" in
+        not-found) return ;;
+        loaded|masked) systemctl stop "$1" ;;
+        *) die "Unexpected unit state for $1: $load" ;;
+    esac
+}
+stop_optional_unit sudo-apt-maintenance.timer
+stop_optional_unit sudo-apt-maintenance.service
+systemctl stop apt-cacher-ng.service
+if [[ -e $image || -L $image ]]; then
+    [[ -f $image && ! -L $image && $(stat -c %u "$image") == 0 ]] || die 'Existing cache image is not a root-owned regular file.'
+    [[ $(stat -c %s "$image") == 1073741824 ]] || die 'Existing image is not exactly 1 GiB; no resize/format will be attempted.'
+    [[ $(blkid -p -s TYPE -o value "$image") == ext4 && $(blkid -p -s LABEL -o value "$image") == sudoapt ]] || die 'Existing image identity does not match; refusing to format it.'
+else
+    mountpoint -q "$mount_dir" && die 'Mountpoint is occupied without the expected image.'
+    free_bytes=$(df --output=avail -B1 "$image_dir" | tail -n 1 | tr -d ' ')
+    (( free_bytes >= 3221225472 )) || die 'Creating the image requires at least 3 GiB free, preserving 2 GiB outside the cache.'
+    temporary=$(mktemp "$image_dir/apt-new.XXXXXX")
+    chmod 0600 "$temporary"
+    fallocate -l 1073741824 "$temporary"
+    mkfs.ext4 -F -E nodiscard -m 0 -L sudoapt "$temporary"
+    # Hard-link creation is atomic and cannot overwrite an existing target.
+    ln -- "$temporary" "$image"
+    rm -- "$temporary"
+    temporary=
+fi
+chmod 0600 "$image"
+if ! mountpoint -q "$mount_dir"; then
+    if [[ -d $mount_dir ]] && [[ -n $(find "$mount_dir" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
+        die 'Unmounted cache mountpoint is not empty; refusing to hide existing data.'
+    fi
+    install -d -m 0550 -o root -g apt-cacher-ng "$mount_dir"
+fi
+install -m 0644 -o root -g root "$script_dir/apt-cache.mount" /etc/systemd/system/var-cache-sudoapt.mount
+systemctl daemon-reload
+systemctl enable --now var-cache-sudoapt.mount
+[[ $(findmnt -n -o FSTYPE --mountpoint "$mount_dir") == ext4 ]] || die 'Mounted filesystem is not ext4.'
+source_device=$(findmnt -n -o SOURCE --mountpoint "$mount_dir")
+[[ $source_device == /dev/loop* ]] || die 'Cache mount is not backed by a loop device.'
+[[ $(losetup --noheadings --output BACK-FILE "$source_device" | xargs) == "$image" ]] || die 'Mounted cache is not backed by the expected image.'
+for option in nodev nosuid noexec; do
+    findmnt -n -o OPTIONS --mountpoint "$mount_dir" | tr ',' '\n' | grep -Fxq "$option" || die "Cache mount lacks $option."
+done
+install -d -m 0750 -o apt-cacher-ng -g apt-cacher-ng "$mount_dir/cache"
+install -m 0640 -o root -g apt-cacher-ng "$script_dir/apt-acng.conf" "$config_dir/acng.conf"
+/usr/lib/apt-cacher-ng/acngtool -c "$config_dir" cfgdump >"$backup/effective-acng-config.txt"
+grep -Eq '^[[:space:]]*ForceManaged[[:space:]]*[:=][[:space:]]*1' "$backup/effective-acng-config.txt" || die 'Effective ForceManaged is not enabled.'
+grep -Eq '^[[:space:]]*BindAddress[[:space:]]*[:=][[:space:]]*127\.0\.0\.1' "$backup/effective-acng-config.txt" || die 'Effective bind address is not loopback.'
+
+# The package cron reads a different config directory; replace its scheduling
+# with the explicitly configured systemd maintenance timer below.
+default_file=/etc/default/apt-cacher-ng
+[[ ! -L $default_file ]] || die 'Refusing a symlinked package defaults file.'
+if ! grep -Fq '# SUDO private cache scheduling' "$default_file" 2>/dev/null; then
+    printf '\n# SUDO private cache scheduling\nNO_CRON_RUN=yes\n' >>"$default_file"
+fi
+chmod 0644 "$default_file"
+chown root:root "$default_file"
+if [[ -L $service ]]; then systemctl unmask apt-cacher-ng.service; fi
+install -m 0644 -o root -g root "$script_dir/apt-cache.service" "$service"
+install -m 0644 -o root -g root "$script_dir/apt-maintenance.service" /etc/systemd/system/sudo-apt-maintenance.service
+install -m 0644 -o root -g root "$script_dir/apt-maintenance.timer" /etc/systemd/system/sudo-apt-maintenance.timer
+install -m 0644 -o root -g root "$script_dir/apt-logrotate.conf" /etc/logrotate.d/sudo-apt
+install -m 0644 -o root -g root "$script_dir/download-logrotate.conf" /etc/logrotate.d/sudo-downloads
+install -d -m 0755 -o root -g root /etc/nginx/snippets /etc/nginx/sudo-routes
+install -m 0644 -o root -g root "$script_dir/apt-nginx-http.conf" /etc/nginx/conf.d/sudo-apt.conf
+install -m 0644 -o root -g root "$script_dir/apt-nginx-proxy.conf" /etc/nginx/snippets/sudo-apt-proxy.conf
+install -m 0644 -o root -g root "$script_dir/apt-nginx-server.conf" /etc/nginx/sudo-routes/apt.conf
+nginx -t
+systemd-analyze verify "$service" /etc/systemd/system/var-cache-sudoapt.mount /etc/systemd/system/sudo-apt-maintenance.service /etc/systemd/system/sudo-apt-maintenance.timer
+systemctl daemon-reload
+systemctl enable --now apt-cacher-ng.service sudo-apt-maintenance.timer
+# cfgdump skips complex options, so it cannot establish daemon readiness.
+ready=0
+for attempt in {1..20}; do
+    if systemctl is-active --quiet apt-cacher-ng.service && ss -lntH 'sport = :3142' | grep -Fq '127.0.0.1:3142'; then
+        ready=1
+        break
+    fi
+    sleep 1
+done
+[[ $ready == 1 ]] || die 'APT daemon did not bind its loopback listener; inspect its journal.'
+printf 'Private APT cache configured. Backup: %s\n' "$backup"
+printf 'Nginx routes are staged under sudo-routes. Validate the application server include with nginx -t, then reload centrally.\n'

@@ -1,0 +1,36 @@
+# Managed by SUDO mirror runtime.
+[Unit]
+Description=Discover trusted upstream ISO revisions
+After=network-online.target sudo-api.service srv-mirror.mount
+Requires=srv-mirror.mount
+BindsTo=srv-mirror.mount
+ConditionPathIsMountPoint=/srv/mirror
+ConditionPathExists=/opt/sudo/current/.venv/bin/python
+ConditionPathExists=/etc/sudo-mirror/runtime-enabled
+
+[Service]
+Type=oneshot
+User=sudo-app
+Group=sudo-app
+SupplementaryGroups=sudo-code sudo-publish
+WorkingDirectory=/opt/sudo/current
+EnvironmentFile=/etc/sudo-mirror/app.env
+EnvironmentFile=/opt/sudo/current/release.env
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+TasksMax=48
+ExecStart=/opt/sudo/current/.venv/bin/python -m sudo_mirror iso --config /etc/sudo-mirror/iso.toml discover
+ReadWritePaths=/var/lib/sudo-mirror /srv/mirror
+TimeoutStartSec=900s
+TimeoutStopSec=45s
+KillMode=control-group
+MemoryMax=128M

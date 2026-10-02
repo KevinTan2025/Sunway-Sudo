@@ -166,19 +166,44 @@ def test_return_to_superseded_unstarted_fingerprint_reuses_existing_job(db_path)
     assert queue.claim("worker", now=4)["fingerprint"] == "a" * 64
 
 
-def test_exhausted_job_creates_one_coalesced_followup(db_path):
+def test_failed_obsolete_job_immediately_creates_only_the_latest_followup(db_path):
     queue = Queue(db_path)
     queue.enqueue(RELEASE, "a" * 64, provenance="fixture", now=1)
+    job = queue.claim("worker", now=2)
+    queue.enqueue(RELEASE, "b" * 64, provenance="fixture", now=3)
+    queue.enqueue(RELEASE, "c" * 64, provenance="fixture", now=4)
+    queue.fail(job["id"], job["lease_token"], "fixture error", now=5)
+    assert [(job["fingerprint"], job["state"]) for job in queue.list_jobs()] == [("a" * 64, "superseded"), ("c" * 64, "queued")]
+    assert queue.claim("worker", now=6)["fingerprint"] == "c" * 64
+
+
+def test_return_to_completed_fingerprint_requeues_with_attempt_history(db_path):
+    queue = Queue(db_path)
+    first = queue.enqueue(RELEASE, "a" * 64, provenance="fixture", now=1)
+    job = queue.claim("worker", now=2)
+    queue.complete(job["id"], job["lease_token"], now=3)
+    queue.enqueue(RELEASE, "b" * 64, provenance="fixture", now=4)
+    restored = queue.enqueue(RELEASE, "a" * 64, provenance="fixture", now=5)
+    assert restored.job_id == first.job_id
+    assert queue.claim("worker", now=6)["fingerprint"] == "a" * 64
+    with connect(db_path, readonly=True) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM job_attempts WHERE job_id=?", (first.job_id,)).fetchone()[0] == 2
+
+
+def test_manual_retry_requires_exhausted_current_job_and_retains_failure_evidence(db_path):
+    queue = Queue(db_path)
+    first = queue.enqueue(RELEASE, "a" * 64, provenance="fixture", now=1)
+    with pytest.raises(ValueError):
+        queue.retry(first.job_id, now=2)
     now = 2
-    for attempt in range(1, 6):
+    for index in range(5):
         job = queue.claim("worker", now=now)
-        queue.enqueue(RELEASE, "b" * 64, provenance="fixture", now=now)
-        queue.enqueue(RELEASE, "c" * 64, provenance="fixture", now=now)
-        queue.fail(job["id"], job["lease_token"], "fixture error", now=now + 1)
-        if attempt < 5:
-            now += 1 + RETRY_DELAYS[attempt - 1]
-    assert [(job["fingerprint"], job["state"]) for job in queue.list_jobs()] == [("a" * 64, "failed"), ("c" * 64, "queued")]
-    assert queue.claim("worker", now=now + 2)["fingerprint"] == "c" * 64
+        queue.fail(job["id"], job["lease_token"], "failed", now=now + 1)
+        now += 1 + (RETRY_DELAYS[index] if index < 4 else 1)
+    assert queue.retry(first.job_id, now=now) == first.job_id
+    assert queue.claim("worker", now=now)["attempts"] == 1
+    with connect(db_path, readonly=True) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM job_attempts WHERE outcome='failed'").fetchone()[0] == 5
 
 
 def test_superseded_fingerprint_can_become_latest_followup_of_running_job(db_path):

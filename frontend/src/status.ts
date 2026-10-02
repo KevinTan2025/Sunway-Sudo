@@ -9,11 +9,20 @@ export interface Release {
   checksum_url: string | null; signature_url: string | null; download_url: string | null
   queued_at: string | null; bytes: number | null; warning: string | null; provenance: string | null
 }
+export interface MeasurementSource {
+  state: string; coverage: string | null; last_event_at: string | null
+  download_bytes: number | null; cache_hit_ratio: number | null; cache_hit_ratio_basis: string | null
+}
+export interface Measurements {
+  state: string; generated_at: string | null; window_start: string | null; window_seconds: number | null
+  sources: { nginx: MeasurementSource | null; acng: MeasurementSource | null }
+}
 export interface StatusDocument {
   environment: 'development'; generated_at: string; version: Version
   summary: { package_state: string; iso_state: string }
   packages: PackageEntry[]; releases: Release[]
   stats: { download_bytes: number | null; cache_hit_ratio: number | null; storage_total_bytes: number | null; storage_free_bytes: number | null }
+  metrics: Measurements | null
   alerts: { message: string; severity: string }[]
 }
 type ObjectValue = Record<string, unknown>
@@ -44,6 +53,21 @@ export function parseVersion(value: unknown): Version {
   const data = object(value)
   return { version: text(data.version), commit: text(data.commit) }
 }
+function parseMeasurements(value: unknown): Measurements | null {
+  if (value == null) return null
+  const m = object(value), sources = object(m.sources)
+  const source = (value: unknown): MeasurementSource | null => {
+    if (value == null) return null
+    const s = object(value), ratio = number(s.cache_hit_ratio)
+    if (ratio !== null && ratio > 1) throw new Error('Unexpected cache efficiency estimate.')
+    return { state: text(s.state), coverage: optionalText(s.coverage), last_event_at: timestamp(s.last_event_at),
+      download_bytes: number(s.download_bytes), cache_hit_ratio: ratio, cache_hit_ratio_basis: optionalText(s.cache_hit_ratio_basis) }
+  }
+  const generated = timestamp(m.generated_at), start = timestamp(m.window_start), duration = number(m.window_seconds)
+  if (generated && start && Date.parse(start) > Date.parse(generated)) throw new Error('Unexpected measurement window.')
+  return { state: text(m.state), generated_at: generated, window_start: start, window_seconds: duration,
+    sources: { nginx: source(sources.nginx), acng: source(sources.acng) } }
+}
 export function parseStatus(value: unknown): StatusDocument {
   const data = object(value), summary = object(data.summary), stats = object(data.stats)
   if (data.environment !== 'development') throw new Error('This page requires a development API response.')
@@ -63,6 +87,7 @@ export function parseStatus(value: unknown): StatusDocument {
       return { id: text(r.id), distribution: text(r.distribution), version: text(r.version), variant: text(r.variant), architecture: text(r.architecture), state: text(r.state), last_check: timestamp(r.last_check), published_at: timestamp(r.published_at), checksum_url: optionalText(r.checksum_url), signature_url: optionalText(r.signature_url), download_url: optionalText(r.download_url), queued_at: timestamp(r.queued_at), bytes: number(r.bytes), warning: optionalText(r.warning), provenance: optionalText(r.provenance) }
     }),
     stats: { download_bytes: number(stats.download_bytes), cache_hit_ratio: ratio, storage_total_bytes: number(stats.storage_total_bytes), storage_free_bytes: number(stats.storage_free_bytes) },
+    metrics: parseMeasurements(data.metrics),
     alerts: array(data.alerts).map((entry) => {
       if (typeof entry === 'string') return { message: entry, severity: 'warning' }
       const alert = object(entry)
