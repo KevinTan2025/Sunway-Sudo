@@ -119,6 +119,7 @@ http {{
 def request(port, content):
     with socket.create_connection(("127.0.0.1", port), timeout=3) as connection:
         connection.sendall(content)
+        connection.shutdown(socket.SHUT_WR)
         response = b""
         while chunk := connection.recv(4096):
             response += chunk
@@ -147,6 +148,24 @@ def test_denied_and_malformed_requests_keep_only_anonymous_status_records(tmp_pa
         with nginx(binary, directory, private=private) as port:
             for payload, expected in requests:
                 assert request(port, payload) == expected
+            # A response EOF can precede Nginx's lingering-close finalizer.
+            # Single-process SIGQUIT exits immediately, so observe the actual
+            # completed request logs before entering the shutdown context.
+            deadline = time.monotonic() + 3
+            while True:
+                lines = (directory / "access.log").read_text().splitlines()
+                logged = [line.split() for line in lines]
+                if all(
+                    any(
+                        len(fields) == 5 and fields[1:3] == ["GET", str(status)]
+                        for fields in logged
+                    )
+                    for _, status in requests
+                ):
+                    break
+                if time.monotonic() >= deadline:
+                    pytest.fail("Nginx did not finalize both anonymous request status records")
+                time.sleep(0.01)
         records = (directory / "access.log").read_text().splitlines()
         statuses = []
         for record in records:
