@@ -1,0 +1,12 @@
+# Managed by SUDO development APT.
+[Unit]
+Description=Maintain SUDO development APT cache
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=15min
+AccuracySec=30s
+Unit=sudo-apt-maintenance.service
+
+[Install]
+WantedBy=timers.target
