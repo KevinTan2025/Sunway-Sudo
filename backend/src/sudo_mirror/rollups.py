@@ -165,11 +165,25 @@ def _source(connection, name, path, now, recovery):
             reasons.add("rotation_gap")
             if Path(str(path) + ".1.gz").exists():
                 reasons.add("compressed_rotation_gap")
+        # A removed retired file's inode may be reused immediately by logrotate.
+        # Establish the rename chain independently: the prior active file must
+        # now be .1, still containing the exact bytes at its committed cursor.
+        rotated_active = next((item for item in handles if old and item[2] == old["active"] and not item[3]), None)
+        rotated_prior = old_streams.get(old["active"]) if old else None
+        continuous_rotation = bool(rotated_active and rotated_prior and
+            rotated_active[1].st_size >= rotated_prior["offset"] and
+            _anchor(rotated_active[0], rotated_prior["offset"]) == rotated_prior["anchor"])
         budget, caught_up = READ_LIMIT, True
         for stream, metadata, identity, is_current in handles:
             prior = old_streams.get(identity)
             offset = prior["offset"] if prior else 0
             reset = bool(prior and (offset > metadata.st_size or _anchor(stream, offset) != prior["anchor"]))
+            if is_current and prior and old and identity != old["active"] and continuous_rotation and reset:
+                # A distinct new active file, with a verified predecessor and
+                # different bytes, is a new generation despite retired-inode
+                # reuse. If old bytes still match, retain the retired cursor to
+                # avoid replaying a file that was moved back into place.
+                prior, offset, reset = None, 0, False
             if reset:
                 reasons.add("stream_reset")
             unknown_retired = bool(old and not prior and not is_current)

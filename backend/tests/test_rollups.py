@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
@@ -82,6 +83,63 @@ def test_rename_rotation_reads_old_tail_and_new_file_once(db_path, sources):
     path.write_bytes(line(NOW + 5, 40))
     collect(db_path, sources, NOW + 6)
     assert today(db_path, NOW + 6)['download_bytes'] == 100
+
+
+@pytest.mark.parametrize('predecessor_unchanged', [True, False])
+def test_retired_inode_reuse_requires_verified_active_predecessor(db_path, sources, monkeypatch, predecessor_unchanged):
+    path = sources['nginx-apt']
+    path.write_bytes(line(amount=10))
+    collect(db_path, sources)
+    first_metadata = path.stat()
+    rotated = Path(str(path) + '.1')
+    path.rename(rotated)
+    path.write_bytes(line(NOW + 1, 20))
+    collect(db_path, sources, NOW + 2)
+    rotated.unlink()
+    path.rename(rotated)
+    if not predecessor_unchanged:
+        rotated.write_bytes(line(NOW + 1, 99))
+    path.write_bytes(line(NOW + 3, 30))
+    # Real files and anchors; only inode allocation is controlled so this
+    # Linux-observed case is deterministic on Windows and other filesystems.
+    original = rollups._open
+    def reused_inode(candidate):
+        stream, metadata = original(candidate)
+        if candidate == path:
+            metadata = SimpleNamespace(st_dev=first_metadata.st_dev, st_ino=first_metadata.st_ino,
+                                       st_size=metadata.st_size)
+        return stream, metadata
+    monkeypatch.setattr(rollups, '_open', reused_inode)
+    collect(db_path, sources, NOW + 4)
+    collect(db_path, sources, NOW + 5)
+    day = today(db_path, NOW + 5)
+    assert day['download_bytes'] == (60 if predecessor_unchanged else 30)
+    assert ('stream_reset' in day['reasons']) is not predecessor_unchanged
+
+
+def test_matching_retired_file_moved_back_is_not_replayed(db_path, sources, monkeypatch):
+    path = sources['nginx-apt']
+    first = line(amount=10)
+    path.write_bytes(first)
+    collect(db_path, sources)
+    first_metadata = path.stat()
+    rotated = Path(str(path) + '.1')
+    path.rename(rotated)
+    path.write_bytes(line(NOW + 1, 20))
+    collect(db_path, sources, NOW + 2)
+    rotated.unlink()
+    path.rename(rotated)
+    path.write_bytes(first + line(NOW + 3, 30))
+    original = rollups._open
+    def retired_identity(candidate):
+        stream, metadata = original(candidate)
+        if candidate == path:
+            metadata = SimpleNamespace(st_dev=first_metadata.st_dev, st_ino=first_metadata.st_ino,
+                                       st_size=metadata.st_size)
+        return stream, metadata
+    monkeypatch.setattr(rollups, '_open', retired_identity)
+    collect(db_path, sources, NOW + 4)
+    assert today(db_path, NOW + 4)['download_bytes'] == 60
 
 
 @pytest.mark.parametrize('replacement', [b'', line(amount=888) + line(amount=999)])
