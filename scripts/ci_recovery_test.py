@@ -15,6 +15,23 @@ import ci_recovery as ci
 
 
 class RecoveryRunnerBoundaryTests(unittest.TestCase):
+    def test_forwarded_ports_are_distinct_while_reserved_together(self):
+        ssh, https = ci.free_ports()
+        self.assertGreater(ssh, 0)
+        self.assertGreater(https, 0)
+        self.assertNotEqual(ssh, https)
+
+    def test_qemu_failure_reports_only_fixed_reason(self):
+        examples = (
+            (b'private/path: Could not set up host forwarding rule private', 'host_forward_failed'),
+            (b'private/path: Failed to get "write" lock', 'image_lock_failed'),
+            (b'private/path: Cannot allocate memory', 'memory_allocation_failed'),
+            (b'private-value not a known message', 'unclassified_startup_error'),
+        )
+        for raw, reason in examples:
+            self.assertEqual(ci.safe_qemu_diagnostic(raw), {'qemu_reason': reason})
+            self.assertNotIn('private', json.dumps(ci.safe_qemu_diagnostic(raw)))
+
     @unittest.skipUnless(os.name == 'posix', 'SQLite creation modes require POSIX')
     def test_initial_sqlite_mode_matches_api_unit_umask(self):
         with tempfile.TemporaryDirectory() as folder:

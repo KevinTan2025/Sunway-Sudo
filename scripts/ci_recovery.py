@@ -83,10 +83,35 @@ def command(arguments, *, input=None, timeout=120, check=True):
     return result
 
 
-def free_port():
-    with socket.socket() as listener:
-        listener.bind(('127.0.0.1', 0))
-        return listener.getsockname()[1]
+def free_ports():
+    # Keep both reservations alive together so the OS cannot return the first
+    # released port again for the second forward. QEMU binds after release.
+    with socket.socket() as ssh, socket.socket() as https:
+        ssh.bind(('127.0.0.1', 0))
+        https.bind(('127.0.0.1', 0))
+        return ssh.getsockname()[1], https.getsockname()[1]
+
+
+def safe_qemu_diagnostic(stderr):
+    # QEMU messages can include private workspace paths. Only fixed categories
+    # escape the private runner directory, never the matching message itself.
+    patterns = (
+        (b'host forwarding rule', 'host_forward_failed'),
+        (b'address already in use', 'host_port_in_use'),
+        (b'failed to get', 'image_lock_failed'),
+        (b'cannot allocate memory', 'memory_allocation_failed'),
+        (b'no space left on device', 'storage_exhausted'),
+        (b'failed to initialize kvm', 'kvm_initialization_failed'),
+        (b'could not access kvm', 'kvm_access_failed'),
+        (b'permission denied', 'permission_denied'),
+        (b'no such file or directory', 'required_file_missing'),
+        (b'could not open', 'required_file_open_failed'),
+    )
+    lowered = stderr[:65536].lower()
+    for pattern, reason in patterns:
+        if pattern in lowered:
+            return {'qemu_reason': reason}
+    return {'qemu_reason': 'unclassified_startup_error'}
 
 
 class Rehearsal:
@@ -133,7 +158,7 @@ class Guest:
     def __init__(self, name, work, base, key, accelerator):
         self.name, self.work, self.key = name, work / name, key
         self.work.mkdir(mode=0o700)
-        self.port, self.https_port = free_port(), free_port()
+        self.port, self.https_port = free_ports()
         self.image, self.seed = self.work / 'root.qcow2', self.work / 'seed.img'
         self.process = None
         self.log_index = 0
@@ -182,7 +207,10 @@ class Guest:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
-                raise HarnessFailure('guest_exited_before_ssh', self.process.returncode, phase='qemu_boot')
+                with (self.work / 'qemu.stderr').open('rb') as log:
+                    diagnostic = safe_qemu_diagnostic(log.read(65536))
+                raise HarnessFailure('guest_exited_before_ssh', self.process.returncode,
+                                     phase='qemu_boot', diagnostic=diagnostic)
             try:
                 result = self.execute(['true'], timeout=10, check=False)
                 if result.returncode == 0:
