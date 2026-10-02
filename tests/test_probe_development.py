@@ -374,12 +374,14 @@ def test_version_disagreement_and_unprotected_api_fail_the_probe(certificates):
 def test_absent_secrets_still_write_failed_reports_without_network(monkeypatch, tmp_path):
     monkeypatch.delenv("SUDO_PROBE_USERNAME", raising=False)
     monkeypatch.delenv("SUDO_PROBE_PASSWORD", raising=False)
-    assert probe.main(["--output", str(tmp_path)]) == 1
+    summary = tmp_path / "job-summary.md"
+    assert probe.main(["--output", str(tmp_path), "--summary", str(summary)]) == 1
     assert (
         json.loads((tmp_path / "status.json").read_text())["checks"][0]["reason"]
         == "credentials_unavailable"
     )
     assert (tmp_path / "status.html").exists()
+    assert "credentials_unavailable" in summary.read_text()
 
 
 def test_workflow_reuses_pinned_actions_and_preserves_private_failure_artifacts():
@@ -417,3 +419,28 @@ def test_metadata_degradation_does_not_claim_that_origin_is_offline(certificates
         "actual_cadence_guaranteed": False,
         "continuous_monitoring": False,
     }
+
+
+def test_job_summary_preserves_degraded_state_and_redacts_credentials(tmp_path):
+    report = probe.probe("", "", now=NOW)
+    report.update(
+        state="degraded",
+        origin_availability="reachable",
+        api_availability="available",
+        metadata_state="degraded",
+    )
+    report["checks"] = [
+        probe.check("api_status", "ok", "expected_http_status"),
+        probe.check("debian-11-amd64", "degraded", "metadata_unhealthy_or_stale"),
+        probe.check("<script>|fixture-password\n", "failed", "fixture-password"),
+    ]
+    summary = tmp_path / "job-summary.md"
+    summary.write_text("Existing job summary\n", encoding="utf-8")
+    probe.write_report(report, tmp_path, secrets=("fixture-password",), summary_path=summary)
+    text = summary.read_text(encoding="utf-8")
+    assert text.startswith("Existing job summary\n")
+    assert "**degraded**" in text and "**reachable**" in text and "**available**" in text
+    assert "debian-11-amd64" in text and "metadata_unhealthy_or_stale" in text
+    assert "api_status" not in text
+    assert "fixture-password" not in text and "<script>" not in text
+    assert "&lt;script&gt;&#124;[redacted] " in text
