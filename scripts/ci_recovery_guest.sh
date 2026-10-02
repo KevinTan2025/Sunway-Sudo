@@ -151,7 +151,10 @@ p=Path('/var/lib/sudo-mirror/state.sqlite3')
 with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True) as db:
     assert db.execute('SELECT count(*) FROM packages').fetchone()==(6,)
     assert db.execute('SELECT count(*) FROM releases').fetchone()==(9,)
-    for table in ('jobs','alerts','alert_events','iso_publications','runtime_snapshots'):
+    tables=['jobs','alerts','alert_events','iso_publications','runtime_snapshots']
+    if db.execute('PRAGMA user_version').fetchone()[0] >= 4:
+        tables.extend(('metric_cursors','metric_daily','metric_peak_buckets','metric_rollup_state'))
+    for table in tables:
         assert db.execute('SELECT count(*) FROM '+table).fetchone()==(0,)
 PY
     systemctl stop sudo-api.service

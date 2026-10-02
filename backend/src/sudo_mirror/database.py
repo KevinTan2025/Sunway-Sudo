@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 from typing import Iterator
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS packages (
@@ -148,6 +148,33 @@ CREATE TABLE IF NOT EXISTS runtime_snapshots (
     observed_at REAL NOT NULL,
     payload TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS metric_cursors (
+    source TEXT PRIMARY KEY CHECK (source IN ('nginx-apt','nginx-iso','acng')),
+    observed_at REAL NOT NULL,
+    state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS metric_daily (
+    day TEXT NOT NULL,
+    source TEXT NOT NULL CHECK (source IN ('nginx-apt','nginx-iso','acng')),
+    observed INTEGER NOT NULL DEFAULT 0 CHECK (observed IN (0,1)),
+    coverage_start REAL,
+    coverage_end REAL,
+    counters TEXT NOT NULL,
+    reasons TEXT NOT NULL DEFAULT '[]',
+    peak_complete INTEGER NOT NULL DEFAULT 1 CHECK (peak_complete IN (0,1)),
+    peak_bytes INTEGER NOT NULL DEFAULT 0 CHECK (peak_bytes >= 0),
+    PRIMARY KEY (day,source)
+);
+CREATE TABLE IF NOT EXISTS metric_peak_buckets (
+    second INTEGER PRIMARY KEY,
+    bytes INTEGER NOT NULL CHECK (bytes >= 0)
+);
+CREATE TABLE IF NOT EXISTS metric_rollup_state (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    last_collected REAL,
+    sealed_before INTEGER,
+    recovery_pending INTEGER NOT NULL DEFAULT 0 CHECK (recovery_pending IN (0,1))
+);
 """
 
 ALERT_COLUMNS = {
@@ -195,7 +222,7 @@ def initialize(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with connect(path) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, SCHEMA_VERSION):
+        if version not in (0, 1, 2, 3, SCHEMA_VERSION):
             raise RuntimeError("Unsupported database schema version")
         connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
@@ -242,6 +269,10 @@ def check_schema(connection: sqlite3.Connection) -> None:
     connection.execute("SELECT alert_id, event FROM alert_events LIMIT 1").fetchone()
     connection.execute("SELECT release_id, fingerprint FROM iso_candidates LIMIT 1").fetchone()
     connection.execute("SELECT name, observed_at FROM runtime_snapshots LIMIT 1").fetchone()
+    connection.execute("SELECT source, observed_at FROM metric_cursors LIMIT 1").fetchone()
+    connection.execute("SELECT day, source FROM metric_daily LIMIT 1").fetchone()
+    connection.execute("SELECT second, bytes FROM metric_peak_buckets LIMIT 1").fetchone()
+    connection.execute("SELECT id, last_collected FROM metric_rollup_state LIMIT 1").fetchone()
 
 
 def ready(path: Path) -> bool:

@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import StateBadge from './StateBadge.vue'
 import AlertCenter from './AlertCenter.vue'
 import PackageGuide from './PackageGuide.vue'
+import TrafficHistory from './TrafficHistory.vue'
 import { formatBytes, formatTime, isFixture, publishedLinks, safeUrl, type MeasurementSource } from './status'
 import { useStatus } from './useStatus'
 
@@ -39,7 +40,7 @@ const metrics = computed(() => [
   <header class="site-header">
     <div class="header-inner">
       <a class="brand" href="#main" aria-label="SUDO home"><span class="brand-mark" aria-hidden="true">S/</span><span>SUDO<span class="brand-subtitle">Open source distribution</span></span></a>
-      <nav aria-label="Main navigation"><a href="#packages">Packages</a><a href="#releases">ISO images</a><a href="#alerts">Alerts</a><a href="#guidance">Get started</a></nav>
+      <nav aria-label="Main navigation"><a href="#packages">Packages</a><a href="#releases">ISO images</a><a href="#alerts">Alerts</a><a href="#history">History</a><a href="#guidance">Get started</a></nav>
       <span class="environment-badge"><span aria-hidden="true"></span>Development</span>
     </div>
   </header>
@@ -72,6 +73,7 @@ const metrics = computed(() => [
       <details><summary>How these measurements are calculated</summary><p>Download bytes count successful GET responses (200 or 206) from dedicated APT and ISO download logs. HEAD requests, errors, page visits and local health probes are excluded.</p><p>ACNG request efficiency is its log-based estimate: the difference between outgoing and incoming record counts, divided by the larger count. It is not a measured hit rate for individual requests, or a byte reuse ratio. ACNG records include local metadata probes and maintenance as well as client transfers.</p><p>Log rotation gaps cannot be inferred from these aggregates. These figures are not lifetime totals or a complete-window traffic guarantee.</p></details>
     </section>
 
+    <TrafficHistory />
     <AlertCenter />
 
     <section id="packages" class="data-section" aria-labelledby="packages-title">

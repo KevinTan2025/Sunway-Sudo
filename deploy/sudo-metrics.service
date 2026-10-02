@@ -25,10 +25,9 @@ RestrictSUIDSGID=true
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TasksMax=48
-ExecStart=/opt/sudo/current/.venv/bin/python -m sudo_mirror collect metrics --nginx-log /var/log/sudo-downloads/apt.log --nginx-log /var/log/sudo-downloads/iso.log --acng-log /var/log/sudo-apt/apt-cacher.log
+ExecStart=/opt/sudo/current/.venv/bin/python -m sudo_mirror collect metrics --rollup --nginx-log /var/log/sudo-downloads/apt.log --nginx-log /var/log/sudo-downloads/iso.log --acng-log /var/log/sudo-apt/apt-cacher.log
 ReadWritePaths=/var/lib/sudo-mirror
 TimeoutStartSec=45s
 TimeoutStopSec=45s
 KillMode=control-group
 MemoryMax=128M
-

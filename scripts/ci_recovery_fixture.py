@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -10,12 +11,14 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import tempfile
 import time
 import urllib.request
 
 import recovery_bundle as recovery
 from sudo_mirror.alerts import AlertStore
 from sudo_mirror.queue import Queue
+from sudo_mirror.rollups import save_with_rollups
 
 
 RELEASES = ('ubuntu-22.04-server-amd64', 'debian-12-dvd-1-amd64', 'debian-13-dvd-1-amd64')
@@ -33,6 +36,47 @@ def history(connection) -> list:
 
 def events(connection) -> list:
     return [list(row) for row in connection.execute('SELECT id,alert_id,event,occurred_at,actor FROM alert_events ORDER BY id')]
+
+
+def metric_history(connection) -> list:
+    return [list(row) for row in connection.execute(
+        'SELECT day,source,observed,coverage_start,coverage_end,counters,reasons,peak_complete,peak_bytes '
+        'FROM metric_daily ORDER BY day,source')]
+
+
+def seed_metrics(path: Path, stamp: float) -> dict:
+    """Use the real cursor collector on explicit anonymous fixture records."""
+    current = datetime.fromtimestamp(stamp, timezone.utc)
+    midnight = current.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    old_second, open_second = int(midnight - 12 * 3600), int(stamp) - 1
+
+    def line(second, amount):
+        date = datetime.fromtimestamp(second, timezone.utc).isoformat()
+        return f'{date} GET 200 {amount} 0.1\n'
+
+    with tempfile.TemporaryDirectory(prefix='recovery-metric-fixture-', dir=path.parent) as directory:
+        sources = {name: Path(directory) / filename for name, filename in
+                   (('nginx-apt', 'apt.log'), ('nginx-iso', 'iso.log'), ('acng', 'cache.log'))}
+        sources['nginx-apt'].write_text(line(old_second, 120) + line(open_second, 80))
+        sources['nginx-iso'].write_text(line(old_second, 640) + line(open_second, 320))
+        sources['acng'].write_text(f'{old_second}|I|50\n{old_second}|O|120\n{open_second}|O|80\n')
+        save_with_rollups(path, {'generated_at': stamp, 'provenance': 'fixture'}, sources)
+    with sqlite3.connect(path) as connection:
+        require(connection.execute('SELECT count(*) FROM metric_cursors').fetchone()[0] == 3,
+                'fixture_metric_cursors_missing')
+        require(connection.execute('SELECT count(*) FROM metric_peak_buckets').fetchone()[0] > 0,
+                'fixture_open_peak_missing')
+        pending_days = {row[0] for row in connection.execute("SELECT date(second,'unixepoch') FROM metric_peak_buckets")}
+        daily = metric_history(connection)
+        # These open-second peaks must lose completeness on a different host.
+        for row in daily:
+            if row[0] in pending_days:
+                row[7] = 0
+        public = [json.loads(row[5]) for row in daily if row[0].startswith(str(current.year) + '-') and row[1].startswith('nginx-')]
+        return {'daily_after_restore': daily, 'requests': sum(item['requests'] for item in public),
+                'download_bytes': sum(item['download_bytes'] for item in public),
+                'period': 'year', 'year': current.year,
+                'month': current.month, 'provenance': 'fixture'}
 
 
 def seed_database(path: Path) -> dict:
@@ -67,6 +111,7 @@ def seed_database(path: Path) -> dict:
         expected = {'format': 1, 'provenance': 'fixture',
                     'jobs': {'completed': completed.job_id, 'running': running.job_id, 'queued': queued.job_id},
                     'invalidated_lease': running_lease['lease_token'], 'alerts': history(connection), 'events': events(connection)}
+    expected['metrics'] = seed_metrics(path, stamp)
     expected['counts'] = recovery.validate_database(path)
     return expected
 
@@ -87,6 +132,11 @@ def assert_restored_state(path: Path, expected: dict, *, recovered=False) -> dic
                                    'OR verified_at IS NOT NULL OR bytes IS NOT NULL').fetchone()[0] == 0, 'missing_content_still_published')
         require(connection.execute("SELECT count(*) FROM iso_publications WHERE state!='abandoned'").fetchone()[0] == 0,
                 'missing_generation_still_committed')
+        require(metric_history(connection) == expected['metrics']['daily_after_restore'], 'daily_metric_history_not_preserved')
+        require(connection.execute('SELECT count(*) FROM metric_cursors').fetchone()[0] == 0, 'old_metric_cursor_retained')
+        require(connection.execute('SELECT count(*) FROM metric_peak_buckets').fetchone()[0] == 0, 'old_open_peak_retained')
+        require(connection.execute('SELECT id,last_collected,sealed_before,recovery_pending FROM metric_rollup_state').fetchall()
+                == [(1, None, None, 1)], 'restored_metric_collector_not_reset')
     jobs = {item['id']: item for item in Queue(path).list_jobs()}
     require(jobs[expected['jobs']['completed']]['state'] == 'superseded', 'completed_content_not_invalidated')
     require(jobs[expected['jobs']['queued']]['state'] == 'queued', 'queued_job_not_preserved')
@@ -103,7 +153,8 @@ def assert_restored_state(path: Path, expected: dict, *, recovered=False) -> dic
     else:
         raise recovery.RecoveryError('old_worker_can_heartbeat')
     return {'counts': counts, 'assertions': ['schema_integrity', 'queue_preserved', 'old_lease_rejected', 'alert_history_preserved',
-                                          'missing_download_urls_removed', 'old_observations_removed']}
+                                          'missing_download_urls_removed', 'old_observations_removed', 'daily_metric_history_preserved',
+                                          'old_metric_cursors_removed', 'open_peak_completeness_invalidated', 'metric_collector_not_configured']}
 
 
 def permissions() -> list[str]:
@@ -154,7 +205,7 @@ def guest_identity() -> dict:
             'profile': 'ci-reduced', 'provenance': 'fixture'}
 
 
-def local_api_check(commit: str) -> list[str]:
+def local_api_check(commit: str, expected: dict) -> list[str]:
     # API has no external listener; only the fixed guest loopback socket is queried here.
     for endpoint in ('readyz', 'api/v1/version', 'api/v1/status'):
         with urllib.request.urlopen('http://127.0.0.1:8000/' + endpoint, timeout=5) as response:
@@ -165,7 +216,16 @@ def local_api_check(commit: str) -> list[str]:
         if endpoint == 'api/v1/status':
             require(len(data.get('packages', [])) == 6 and len(data.get('releases', [])) == 9, 'restored_api_catalog_mismatch')
             require(all(item['download_url'] is None for item in data['releases']), 'restored_api_advertises_missing_content')
-    return ['real_api_readiness', 'real_api_version', 'real_api_catalog', 'real_api_missing_content_hidden']
+    metric = expected['metrics']
+    query = f"api/v1/metrics/history?period={metric['period']}&year={metric['year']}&month={metric['month']}"
+    with urllib.request.urlopen('http://127.0.0.1:8000/' + query, timeout=5) as response:
+        require(response.status == 200, 'restored_history_api_http_failure')
+        document = json.loads(response.read(256 * 1024))
+    require(document.get('collector', {}).get('state') == 'not_configured', 'restored_history_collector_claims_live_health')
+    require(all(document.get('summary', {}).get(key) == metric[key] for key in ('requests', 'download_bytes')),
+            'restored_history_api_totals_differ')
+    return ['real_api_readiness', 'real_api_version', 'real_api_catalog', 'real_api_missing_content_hidden',
+            'real_api_historical_totals_preserved', 'real_api_collector_not_configured']
 
 
 def main() -> int:
@@ -193,7 +253,7 @@ def main() -> int:
             result['assertions'] += ['configuration_and_credentials_restored']
             result['assertions'] += permissions()
             if arguments.command == 'check-running':
-                result['assertions'] += local_api_check(commit)
+                result['assertions'] += local_api_check(commit, expected)
         print(json.dumps({'operation': arguments.command, 'result': 'ok', 'profile': 'ci-reduced', 'provenance': 'fixture', **result}, sort_keys=True))
         return 0
     except Exception as error:

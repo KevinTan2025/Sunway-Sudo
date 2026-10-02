@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict
 
 from .alerts import AlertNotFound, AlertResolved, AlertStore
 from .config import Settings
-from .database import ready
+from .database import check_schema, connect, ready
 from .status import build_status
 
 
@@ -69,6 +69,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return AlertStore(configured.db_path).public_list(state=state, limit=limit)
         except (sqlite3.Error, RuntimeError, OSError):
             raise HTTPException(status_code=503, detail="Alert data is unavailable") from None
+
+    @application.get("/api/v1/metrics/history")
+    def metrics_history(period: Literal["month", "year"] = "month",
+                        year: int | None = Query(default=None, ge=1970, le=2100),
+                        month: int | None = Query(default=None, ge=1, le=12)) -> dict:
+        from .rollups import history
+        try:
+            with connect(configured.db_path, readonly=True) as connection:
+                connection.execute("BEGIN")
+                check_schema(connection)
+                return history(connection, period=period, year=year, month=month,
+                               max_age=configured.metrics_max_age_seconds)
+        except (sqlite3.Error, RuntimeError, OSError, ValueError):
+            raise HTTPException(status_code=503, detail="Traffic history is unavailable") from None
 
     @application.post("/api/v1/alerts/{alert_id}/acknowledge")
     def acknowledge_alert(alert_id: int, body: AcknowledgeBody, request: Request) -> dict:
