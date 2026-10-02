@@ -49,7 +49,7 @@ jobs:
         env:
           SUDO_PROBE_USERNAME: ${{ secrets.DEV_PROBE_BASIC_USERNAME }}
           SUDO_PROBE_PASSWORD: ${{ secrets.DEV_PROBE_BASIC_PASSWORD }}
-        run: python source/scripts/probe_development.py --output probe-artifacts
+        run: python source/scripts/probe_development.py --output probe-artifacts --summary "$GITHUB_STEP_SUMMARY"
       - name: Preserve the private status report
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

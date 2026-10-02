@@ -484,7 +484,7 @@ def probe(username, password, *, reader=None, now=None):
     return report
 
 
-def write_report(report, directory, *, secrets=()):
+def write_report(report, directory, *, secrets=(), summary_path=None):
     directory.mkdir(parents=True, exist_ok=True)
     protected = sorted({value for value in secrets if value}, key=len, reverse=True)
 
@@ -521,16 +521,51 @@ def write_report(report, directory, *, secrets=()):
         f"<p>Origin: {escape(safe['origin_availability'])} · API HTTP responses: {escape(safe['api_availability'])} · Metadata: {escape(safe['metadata_state'])}</p>"
         f"<p>{escape(version_text)}</p>"
         f"<p>{escape(safe['scope'])}</p><p>{escape(safe['publication'])}</p>"
+        "<p>Metadata health combines the collector result with observation recency. "
+        "Report age_seconds measures the age of that observation, not the upstream metadata issue date.</p>"
         "<p>Requested cadence: hourly. This is not continuous monitoring. Scheduling delays and missing runs are not successful observations.</p>"
         f"<table><caption>Observed checks</caption><thead><tr><th>Check</th><th>State</th><th>Reason</th><th>HTTP</th></tr></thead><tbody>{rows}</tbody></table></html>"
     )
     (directory / "status.json").write_text(serialized + "\n", encoding="utf-8")
     (directory / "status.html").write_text(html, encoding="utf-8")
+    if summary_path is not None:
+
+        def cell(value):
+            return escape(str(value)).replace("|", "&#124;").replace("\n", " ").replace("\r", " ")
+
+        attention = [item for item in safe["checks"] if item["state"] != "ok"]
+        summary = (
+            "### Development HTTPS observation\n\n"
+            f"Result: **{cell(safe['state'])}** · Origin: **{cell(safe['origin_availability'])}** · "
+            f"API: **{cell(safe['api_availability'])}** · Metadata: **{cell(safe['metadata_state'])}**\n\n"
+            f"Observed: {cell(safe['observed_at'])}. {cell(version_text)}\n\n"
+        )
+        if attention:
+            summary += "| Check requiring attention | State | Reason |\n| --- | --- | --- |\n"
+            summary += "".join(
+                f"| {cell(item['name'])} | {cell(item['state'])} | {cell(item['reason'])} |\n"
+                for item in attention
+            )
+            summary += "\nThe workflow fails for a degraded or failed observation.\n\n"
+        else:
+            summary += "All observed checks passed.\n\n"
+        summary += (
+            f"{cell(safe['scope'])}\n\n"
+            "Metadata health combines the collector result with observation recency. "
+            "Report age_seconds measures the age of that observation, not the upstream metadata issue date.\n\n"
+            "The private artifact contains the complete JSON and HTML report. "
+            "Hourly scheduling is requested; delays and missing runs are not successful observations.\n"
+        )
+        with summary_path.open("a", encoding="utf-8") as output:
+            output.write(summary)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=Path("artifacts/development-probe"))
+    parser.add_argument(
+        "--summary", type=Path, help="Append the redacted observation to a job summary"
+    )
     arguments = parser.parse_args(argv)
     username, password = (
         os.environ.get("SUDO_PROBE_USERNAME", ""),
@@ -547,7 +582,12 @@ def main(argv=None):
         else ""
     )
     try:
-        write_report(report, arguments.output, secrets=(username, password, encoded))
+        write_report(
+            report,
+            arguments.output,
+            secrets=(username, password, encoded),
+            summary_path=arguments.summary,
+        )
     except (OSError, ValueError):
         print("Probe report could not be written.")
         return 2
