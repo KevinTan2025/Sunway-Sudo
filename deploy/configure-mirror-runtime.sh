@@ -84,7 +84,8 @@ else
     temporary=$(mktemp "$image_dir/iso-new.XXXXXX")
     chmod 0600 "$temporary"
     fallocate -l "$size" "$temporary"
-    mkfs.ext4 -F -E nodiscard -m 0 -L sudoiso "$temporary"
+    # Lazy inode zeroing after loop mount can punch holes in a reserved file.
+    mkfs.ext4 -F -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 -m 0 -L sudoiso "$temporary"
     ln -- "$temporary" "$image"
     rm -- "$temporary"
     temporary=
@@ -109,6 +110,7 @@ systemctl enable --now srv-mirror.mount
 [[ $(findmnt -n -o FSTYPE --mountpoint /srv/mirror) == ext4 ]] || die 'ISO filesystem type mismatch.'
 device=$(findmnt -n -o SOURCE --mountpoint /srv/mirror)
 [[ $device == /dev/loop* && $(losetup -n -O BACK-FILE "$device" | xargs) == "$image" ]] || die 'ISO filesystem backing mismatch.'
+(( $(stat -c %b "$image") * 512 >= size )) || die 'ISO backing allocation changed after mounting.'
 for option in nodev nosuid noexec; do findmnt -n -o OPTIONS --mountpoint /srv/mirror | tr ',' '\n' | grep -Fxq "$option" || die "ISO mount lacks $option"; done
 chmod 0755 /srv/mirror
 chown root:root /srv/mirror

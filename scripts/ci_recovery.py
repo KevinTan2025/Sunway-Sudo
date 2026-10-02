@@ -87,6 +87,17 @@ def safe_guest_diagnostic(stdout, stderr):
                     diagnostic["guest_error_type"] = value["error_type"]
                 if type(value.get("script_line")) is int and 1 <= value["script_line"] <= 10000:
                     diagnostic["guest_script_line"] = value["script_line"]
+                storage = value.get("storage")
+                if isinstance(storage, dict) and storage.get("image") in ("iso", "apt", "metrics"):
+                    fields = ("expected_bytes", "logical_bytes", "allocated_bytes")
+                    if all(
+                        type(storage.get(key)) is int and 0 <= storage[key] <= 64 * 1024**3
+                        for key in fields
+                    ):
+                        diagnostic["guest_storage"] = {
+                            "image": storage["image"],
+                            **{key: storage[key] for key in fields},
+                        }
         except (ValueError, UnicodeError):
             pass
     return diagnostic

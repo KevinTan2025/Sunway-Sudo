@@ -130,7 +130,8 @@ else
     temporary=$(mktemp "$image_dir/apt-new.XXXXXX")
     chmod 0600 "$temporary"
     fallocate -l 1073741824 "$temporary"
-    mkfs.ext4 -F -E nodiscard -m 0 -L sudoapt "$temporary"
+    # Lazy inode zeroing after loop mount can punch holes in a reserved file.
+    mkfs.ext4 -F -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 -m 0 -L sudoapt "$temporary"
     # Hard-link creation is atomic and cannot overwrite an existing target.
     ln -- "$temporary" "$image"
     rm -- "$temporary"
@@ -157,6 +158,7 @@ systemctl enable --now var-cache-sudoapt.mount
 source_device=$(findmnt -n -o SOURCE --mountpoint "$mount_dir")
 [[ $source_device == /dev/loop* ]] || die 'Cache mount is not backed by a loop device.'
 [[ $(losetup --noheadings --output BACK-FILE "$source_device" | xargs) == "$image" ]] || die 'Mounted cache is not backed by the expected image.'
+(( $(stat -c %b "$image") * 512 >= 1073741824 )) || die 'Cache backing allocation changed after mounting.'
 for option in nodev nosuid noexec; do
     findmnt -n -o OPTIONS --mountpoint "$mount_dir" | tr ',' '\n' | grep -Fxq "$option" || die "Cache mount lacks $option."
 done
