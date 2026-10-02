@@ -105,7 +105,19 @@ PY
     chmod 0600 /etc/sudo-observability/secrets/*
     systemctl daemon-reload
     ci_phase=offline_release_install
-    python3 "$source_dir/deploy/deploy_release.py" "$commit" < "$base/release.tar.gz"
+    # SQLite creates its initial file using the caller's umask. Match the real
+    # API unit's 0027 so this first installation satisfies the 0640 DB contract.
+    # The outer private setup shell retains 0077 for credentials and scratch data.
+    (umask 027; python3 "$source_dir/deploy/deploy_release.py" "$commit" < "$base/release.tar.gz")
+    ci_phase=database_permissions
+    [[ $(stat -c '%U:%G:%a' /var/lib/sudo-mirror/state.sqlite3) == sudo-app:sudo-app:640 ]]
+    ci_phase=application_config_permissions
+    [[ $(stat -c '%U:%G:%a' /etc/sudo-mirror/app.env) == root:sudo-app:640 ]]
+    [[ $(stat -c '%U:%G:%a' /etc/sudo-mirror/iso.toml) == root:sudo-app:640 ]]
+    ci_phase=authentication_permissions
+    [[ $(stat -c '%U:%G:%a' /etc/nginx/sudo-development.htpasswd) == root:www-data:640 ]]
+    [[ $(stat -c '%U:%G:%a' /etc/sudo-observability/secrets/grafana-admin-password) == root:root:600 ]]
+    [[ $(stat -c '%U:%G:%a' /etc/sudo-observability/secrets/grafana-secret-key) == root:root:600 ]]
     ci_phase=temporary_tls
     # New per-guest CA/certificate. No ACME calls, public DNS or old TLS keys.
     install -d -m 0700 "$base/tls"
