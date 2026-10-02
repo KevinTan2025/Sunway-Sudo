@@ -1,0 +1,28 @@
+[Unit]
+Description=Evaluate local mirror service and storage alerts
+After=sudo-api.service
+ConditionPathExists=/opt/sudo/current/.venv/bin/python
+
+[Service]
+Type=oneshot
+User=sudo-app
+Group=sudo-app
+SupplementaryGroups=sudo-code
+WorkingDirectory=/opt/sudo/current
+EnvironmentFile=/etc/sudo-mirror/app.env
+EnvironmentFile=/opt/sudo/current/release.env
+ExecStart=/opt/sudo/current/.venv/bin/python -m sudo_mirror monitor once --service nginx.service --service sudo-api.service --disk-path /srv/mirror --disk-min-free-bytes 2147483648 --disk-min-free-ratio 0.10
+UMask=0027
+TimeoutStartSec=45s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sudo-mirror
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=128M
+TasksMax=32

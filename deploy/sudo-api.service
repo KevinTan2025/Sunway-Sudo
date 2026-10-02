@@ -1,0 +1,34 @@
+[Unit]
+Description=SUDO mirror status API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=sudo-app
+Group=sudo-app
+SupplementaryGroups=sudo-code
+WorkingDirectory=/opt/sudo/current
+EnvironmentFile=/etc/sudo-mirror/app.env
+EnvironmentFile=/opt/sudo/current/release.env
+ExecStart=/opt/sudo/current/.venv/bin/python -m uvicorn sudo_mirror.api:app --host 127.0.0.1 --port 8000 --workers 1 --no-access-log --no-proxy-headers
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sudo-mirror
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=192M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
