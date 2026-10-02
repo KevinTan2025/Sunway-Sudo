@@ -18,6 +18,7 @@ import socket
 import sqlite3
 import subprocess
 import time
+import tomllib
 import traceback
 import urllib.error
 import urllib.parse
@@ -30,6 +31,7 @@ SOURCE = BASE / "source"
 PYTHON = "/opt/sudo/current/.venv/bin/python"
 DATABASE = Path("/var/lib/sudo-mirror/state.sqlite3")
 ISO = "ubuntu-22.04-server-amd64"
+ISO_CONFIG = Path("/etc/sudo-mirror/iso.toml")
 GIB = 1024**3
 MONITORING = ("prometheus.service", "prometheus-node-exporter.service", "grafana-server.service")
 IMAGES = {
@@ -401,8 +403,121 @@ def verify_iso_http(*, full):
     }
 
 
+def queue_evidence():
+    with sqlite3.connect(DATABASE) as database:
+        database.row_factory = sqlite3.Row
+        return {
+            table: {row["id"]: dict(row) for row in database.execute(f"SELECT * FROM {table}")}
+            for table in ("jobs", "job_attempts")
+        }
+
+
+def refill_worker_once(expected):
+    # A restored, disabled fixture remains real queue history. Accept its known
+    # rejection only after proving the exact attempt; never ignore unit errors.
+    with ISO_CONFIG.open("rb") as source:
+        policy = tomllib.load(source)
+    require(
+        policy.get("enabled_transfers") == [ISO] and policy.get("fixture") is False,
+        "unexpected_refill_worker_policy",
+    )
+    before = queue_evidence()
+    result = subprocess.run(
+        ["systemctl", "start", "sudo-iso-worker.service"],
+        capture_output=True,
+        timeout=1900,
+    )
+    if result.returncode == 0:
+        return {"result": "unit_succeeded"}
+    unit = dict(
+        line.split("=", 1)
+        for line in run(
+            [
+                "systemctl",
+                "show",
+                "sudo-iso-worker.service",
+                "-p",
+                "Result,ExecMainCode,ExecMainStatus",
+            ],
+            reason="official_iso_worker_state_unavailable",
+        )
+        .decode()
+        .splitlines()
+        if "=" in line
+    )
+    after = queue_evidence()
+    reason = "official_iso_worker_failed"
+    require(
+        result.returncode == 1
+        and unit == {"Result": "exit-code", "ExecMainCode": "1", "ExecMainStatus": "1"},
+        reason,
+    )
+    previous_attempts, attempts = before["job_attempts"], after["job_attempts"]
+    added = set(attempts) - set(previous_attempts)
+    require(
+        len(added) == 1
+        and all(attempts.get(key) == row for key, row in previous_attempts.items())
+        and set(before["jobs"]) == set(after["jobs"]),
+        reason,
+    )
+    attempt = attempts[added.pop()]
+    job_id = attempt["job_id"]
+    allowed = {
+        expected["jobs"]["running"]: "debian-12-dvd-1-amd64",
+        expected["jobs"]["queued"]: "debian-13-dvd-1-amd64",
+    }
+    require(job_id in allowed and job_id in before["jobs"], reason)
+    old, job = before["jobs"][job_id], after["jobs"][job_id]
+    require(
+        all(after["jobs"][key] == row for key, row in before["jobs"].items() if key != job_id)
+        and all(
+            job[key] == old[key]
+            for key in ("id", "release_id", "fingerprint", "provenance", "queued_at")
+        )
+        and job["release_id"] == allowed[job_id]
+        and job["provenance"] == "fixture"
+        and old["state"] in ("queued", "retry_wait")
+        and old["available_at"] <= attempt["started_at"]
+        and job["state"] == "retry_wait"
+        and job["attempts"] == old["attempts"] + 1
+        and job["last_error"] == "transfer_failed"
+        and job["started_at"] == attempt["started_at"]
+        and isinstance(attempt["finished_at"], (int, float))
+        and job["available_at"] > attempt["finished_at"] >= attempt["started_at"]
+        and all(
+            job[key] is None
+            for key in (
+                "finished_at",
+                "lease_owner",
+                "lease_token",
+                "lease_expires_at",
+                "heartbeat_at",
+            )
+        )
+        and attempt["outcome"] == "failed"
+        and attempt["error_code"] == "transfer_failed"
+        and all(
+            attempt[key] is None
+            for key in ("transferred_at", "verified_at", "publishing_at", "engine")
+        ),
+        reason,
+    )
+    return {
+        "result": "expected_disabled_fixture_rejected",
+        "job_id": job_id,
+        "release_id": job["release_id"],
+        "provenance": "fixture",
+        "attempt_id": attempt["id"],
+        "attempts": job["attempts"],
+        "outcome": attempt["outcome"],
+        "error_code": attempt["error_code"],
+        "state": job["state"],
+        "previous_history_unchanged": True,
+    }
+
+
 def refill_iso(commit):
-    config = Path("/etc/sudo-mirror/iso.toml")
+    config = ISO_CONFIG
     text = config.read_text()
     require(
         "enabled_transfers = []" in text and "fixture = false" in text,
@@ -415,6 +530,8 @@ def refill_iso(commit):
     )
     profile_script("configure-mirror-runtime.sh", "--activate", commit)
     discovered = application(["iso", "discover", "--release", ISO], timeout=180)
+    expected = json.loads((BASE / "expected.json").read_text())
+    worker_attempts = []
     # Keep every recovered fixture job and attempt. The genuine global worker
     # can reject disabled fixture jobs before reaching the new upstream job.
     for _ in range(4):
@@ -425,17 +542,12 @@ def refill_iso(commit):
             ):
                 break
         try:
-            run(
-                ["systemctl", "start", "sudo-iso-worker.service"],
-                timeout=1900,
-                reason="official_iso_worker_failed",
-            )
+            worker_attempts.append(refill_worker_once(expected))
         except subprocess.TimeoutExpired:
             run(["systemctl", "stop", "sudo-iso-worker.service"])
             raise recovery.RecoveryError("official_iso_worker_timeout") from None
     publication()
     with sqlite3.connect(DATABASE) as database:
-        expected = json.loads((BASE / "expected.json").read_text())
         for job_id in expected["jobs"].values():
             require(
                 database.execute("SELECT provenance FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -447,6 +559,7 @@ def refill_iso(commit):
     run(["systemctl", "start", "sudo-monitor.service"], timeout=90)
     return {
         "discovery": discovered,
+        "worker_attempts": worker_attempts,
         "publication": verify_iso_http(full=True),
         "fixture_job_history_retained": True,
         "storage": storage(),

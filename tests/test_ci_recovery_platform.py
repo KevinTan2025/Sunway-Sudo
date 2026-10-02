@@ -3,8 +3,12 @@
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
+import sqlite3
+import subprocess
 import sys
+import time
 from types import SimpleNamespace
 import urllib.error
 
@@ -15,6 +19,170 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import ci_recovery_apt as apt
 import ci_recovery_platform as platform
+
+
+@pytest.fixture
+def refill_queue(tmp_path, monkeypatch):
+    from sudo_mirror.database import initialize
+    from sudo_mirror.queue import Queue
+
+    database = tmp_path / "state.sqlite3"
+    initialize(database)
+    queue = Queue(database)
+    stamp = time.time() - 600
+    completed = queue.enqueue(platform.ISO, "a" * 64, provenance="fixture", now=stamp).job_id
+    lease = queue.claim("fixture", now=stamp + 1)
+    queue.complete(completed, lease["lease_token"], now=stamp + 2)
+    running = queue.enqueue(
+        "debian-12-dvd-1-amd64", "b" * 64, provenance="fixture", now=stamp + 3
+    ).job_id
+    queue.claim("fixture", lease_seconds=1, now=stamp + 4)
+    queued = queue.enqueue(
+        "debian-13-dvd-1-amd64", "c" * 64, provenance="fixture", now=stamp + 5
+    ).job_id
+    queue.recover_expired(now=stamp + 6)
+    # The recovered running lease waits 300 seconds; all three jobs are due,
+    # with the genuine upstream candidate behind both retained fixture jobs.
+    target = queue.enqueue(platform.ISO, "d" * 64, provenance="upstream", now=stamp + 370).job_id
+    config = tmp_path / "iso.toml"
+    config.write_text(f'fixture = false\nenabled_transfers = ["{platform.ISO}"]\n')
+    monkeypatch.setattr(platform, "DATABASE", database)
+    monkeypatch.setattr(platform, "ISO_CONFIG", config)
+    monkeypatch.setattr(
+        platform,
+        "run",
+        lambda *args, **kwargs: b"Result=exit-code\nExecMainCode=1\nExecMainStatus=1\n",
+    )
+    return (
+        database,
+        queue,
+        {"jobs": {"completed": completed, "running": running, "queued": queued}},
+        target,
+    )
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Real ISO worker filesystem locking requires Linux")
+def test_refill_continues_actual_disabled_fixture_attempts_but_rejects_upstream_failure(
+    refill_queue, tmp_path, monkeypatch
+):
+    from sudo_mirror.iso.config import IsoSettings
+    from sudo_mirror.iso.worker import IsoWorker
+
+    database, _, expected, target = refill_queue
+    settings = IsoSettings(
+        staging_root=tmp_path / "staging",
+        published_root=tmp_path / "published",
+        lock_root=tmp_path / "locks",
+        keyrings={"Ubuntu": tmp_path / "ubuntu.gpg", "Debian": tmp_path / "debian.gpg"},
+        public_base_url="https://dev.sudo.kevin.moe",
+        enabled_transfers=(platform.ISO,),
+    )
+    worker = IsoWorker(database, settings)
+    results = []
+
+    def execute(arguments, **kwargs):
+        assert arguments == ["systemctl", "start", "sudo-iso-worker.service"]
+        result = worker.once()
+        results.append(result)
+        return subprocess.CompletedProcess(
+            arguments, 1 if result["status"] == "failed" else 0, b"", b""
+        )
+
+    monkeypatch.setattr(platform.subprocess, "run", execute)
+    previous = platform.queue_evidence()
+    for wanted in ("queued", "running"):
+        evidence = platform.refill_worker_once(expected)
+        assert evidence["job_id"] == expected["jobs"][wanted]
+        assert evidence["result"] == "expected_disabled_fixture_rejected"
+        assert evidence["previous_history_unchanged"]
+    with pytest.raises(platform.recovery.RecoveryError, match="official_iso_worker_failed"):
+        platform.refill_worker_once(expected)
+    assert results[-1] == {
+        "status": "failed",
+        "job_id": target,
+        "release_id": platform.ISO,
+        "reason": "integrity_failed",
+    }
+    after = platform.queue_evidence()
+    assert all(
+        after["job_attempts"][key] == value for key, value in previous["job_attempts"].items()
+    )
+    assert set(after["jobs"]) == set(previous["jobs"])
+    assert len(after["job_attempts"]) == len(previous["job_attempts"]) + 3
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "none",
+        "no_attempt",
+        "unit_failed",
+        "nonzero_other",
+        "wrong_reason",
+        "unexpected_id",
+        "changed_old_attempt",
+        "changed_other_job",
+        "extra_attempt",
+        "enabled_fixture",
+        "fixture_mode",
+    ],
+)
+def test_refill_accepts_only_complete_expected_failure_evidence(refill_queue, monkeypatch, fault):
+    database, queue, expected, _ = refill_queue
+    if fault == "enabled_fixture":
+        platform.ISO_CONFIG.write_text(
+            'fixture = false\nenabled_transfers = ["debian-13-dvd-1-amd64"]\n'
+        )
+    if fault == "fixture_mode":
+        platform.ISO_CONFIG.write_text(f'fixture = true\nenabled_transfers = ["{platform.ISO}"]\n')
+    if fault == "unexpected_id":
+        expected["jobs"]["queued"] = 99999
+    if fault == "unit_failed":
+        monkeypatch.setattr(
+            platform,
+            "run",
+            lambda *args, **kwargs: b"Result=timeout\nExecMainCode=2\nExecMainStatus=9\n",
+        )
+    calls = []
+
+    def execute(arguments, **kwargs):
+        calls.append(arguments)
+        if fault != "no_attempt":
+            job = queue.claim("iso-worker")
+            queue.fail(
+                job["id"],
+                job["lease_token"],
+                "integrity_failed" if fault == "wrong_reason" else "transfer_failed",
+            )
+            with sqlite3.connect(database) as connection:
+                if fault == "changed_old_attempt":
+                    connection.execute("UPDATE job_attempts SET error_code='changed' WHERE id=1")
+                if fault == "changed_other_job":
+                    connection.execute(
+                        "UPDATE jobs SET last_error='changed' WHERE id=?",
+                        (expected["jobs"]["completed"],),
+                    )
+            if fault == "extra_attempt":
+                other = queue.claim("iso-worker")
+                queue.fail(other["id"], other["lease_token"], "transfer_failed")
+        return subprocess.CompletedProcess(
+            arguments, 3 if fault == "nonzero_other" else 1, b"private", b"private"
+        )
+
+    monkeypatch.setattr(platform.subprocess, "run", execute)
+    if fault == "none":
+        result = platform.refill_worker_once(expected)
+        assert result["job_id"] == expected["jobs"]["queued"]
+        assert "private" not in json.dumps(result)
+        assert result["state"] == "retry_wait"
+    else:
+        with pytest.raises(
+            platform.recovery.RecoveryError,
+            match="official_iso_worker_failed|unexpected_refill_worker_policy",
+        ):
+            platform.refill_worker_once(expected)
+    if fault in ("enabled_fixture", "fixture_mode"):
+        assert calls == []
 
 
 @pytest.mark.parametrize("logical,allocated", [(4096, 3584), (3584, 4096)])
