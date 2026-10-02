@@ -283,6 +283,33 @@ def prepare(guest, archive, artifact, commit, password):
     return guest.json(['/opt/sudo/current/.venv/bin/python', GUEST + '/source/scripts/ci_recovery_fixture.py', 'identity', '--expected', GUEST + '/expected.json'])
 
 
+def prepare_guest(name, work, base, key, accelerator, allow_fallback, guests,
+                  archive, artifact, commit, password, stage):
+    """Auto may use TCG when hosted nested KVM cannot initialize a fresh VM."""
+    attempts = stage['boot_attempts'] = []
+    choices = [accelerator, 'tcg'] if accelerator == 'kvm' and allow_fallback else [accelerator]
+    for selected in choices:
+        guest = Guest(name, work, base, key, selected)
+        guests.append(guest)
+        try:
+            identity = prepare(guest, archive, artifact, commit, password)
+        except HarnessFailure as error:
+            # Never retry application/SSH failures or a VM that reached startup.
+            # Explicit KVM requests fail rather than silently changing engines.
+            fallback = (selected == 'kvm' and allow_fallback
+                        and error.details.get('reason') == 'guest_exited_before_ssh'
+                        and error.details.get('qemu_reason') in ('kvm_initialization_failed', 'kvm_access_failed'))
+            attempts.append({'accelerator': selected, 'result': 'failed', 'diagnostic': error.details})
+            if not fallback:
+                raise
+            guest.destroy()
+            continue
+        attempts.append({'accelerator': selected, 'result': 'passed'})
+        stage.update(accelerator=selected, guest=identity)
+        return guest
+    raise RuntimeError('guest_boot_attempts_exhausted')
+
+
 def https_check(guest, password, work, commit):
     ca = work / ('ca-' + guest.name + '.pem')
     if not ca.exists():
@@ -401,9 +428,8 @@ def run(args):
             make_source(archive)
             password = secrets.token_urlsafe(32)
             with rehearsal.stage('guest_A_real_systemd_setup') as stage:
-                a = Guest('A', work, base, key, accelerator)
-                guests.append(a)
-                stage['guest'] = prepare(a, archive, artifact, args.commit, password)
+                a = prepare_guest('A', work, base, key, accelerator, args.acceleration == 'auto', guests,
+                                  archive, artifact, args.commit, password, stage)
                 stage['https'] = https_check(a, password, work, args.commit)
             with rehearsal.stage('guest_A_fixture_and_encrypted_export') as stage:
                 stage['fixture'] = a.fixture('seed')
@@ -423,9 +449,8 @@ def run(args):
                 stage.update(process_exited=a.process.poll() is not None, overlay_removed=not a.image.exists())
                 assert stage['process_exited'] and stage['overlay_removed']
             with rehearsal.stage('guest_B_clean_real_systemd_setup') as stage:
-                b = Guest('B', work, base, key, accelerator)
-                guests.append(b)
-                stage['guest'] = prepare(b, archive, artifact, args.commit, secrets.token_urlsafe(32))
+                b = prepare_guest('B', work, base, key, accelerator, args.acceleration == 'auto', guests,
+                                  archive, artifact, args.commit, secrets.token_urlsafe(32), stage)
                 if stage['guest']['boot_id'] == rehearsal.report['stages'][2]['guest']['boot_id']:
                     raise RuntimeError('new_guest_identity_not_independent')
             with rehearsal.stage('guest_B_reject_invalid_encrypted_backups') as stage:

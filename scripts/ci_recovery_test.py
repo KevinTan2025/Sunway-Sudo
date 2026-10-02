@@ -15,6 +15,39 @@ import ci_recovery as ci
 
 
 class RecoveryRunnerBoundaryTests(unittest.TestCase):
+    def test_auto_falls_back_only_after_destroying_failed_kvm_guest(self):
+        failed, replacement = Mock(), Mock()
+        stage, guests = {}, []
+        failure = ci.HarnessFailure('guest_exited_before_ssh', 1, phase='qemu_boot',
+                                    diagnostic={'qemu_reason': 'kvm_initialization_failed'})
+        events = []
+        failed.destroy.side_effect = lambda: events.append('destroy_failed')
+
+        def create(*args):
+            events.append('create_' + args[-1])
+            return failed if args[-1] == 'kvm' else replacement
+
+        with patch.object(ci, 'Guest', side_effect=create), patch.object(ci, 'prepare', side_effect=[failure, {'virt': 'qemu'}]):
+            result = ci.prepare_guest('B', None, None, None, 'kvm', True, guests,
+                                      None, None, 'a' * 40, 'private-password', stage)
+        self.assertIs(result, replacement)
+        self.assertEqual(events, ['create_kvm', 'destroy_failed', 'create_tcg'])
+        self.assertEqual(stage['accelerator'], 'tcg')
+        self.assertEqual([v['result'] for v in stage['boot_attempts']], ['failed', 'passed'])
+        self.assertNotIn('private-password', json.dumps(stage))
+
+    def test_explicit_kvm_and_application_errors_never_fall_back(self):
+        cases = [(False, ci.HarnessFailure('guest_exited_before_ssh', 1,
+                                          diagnostic={'qemu_reason': 'kvm_initialization_failed'})),
+                 (True, ci.HarnessFailure('guest_command_failed', 1, phase='guest_setup'))]
+        for automatic, failure in cases:
+            with patch.object(ci, 'Guest') as constructor, patch.object(ci, 'prepare', side_effect=failure):
+                with self.assertRaises(ci.HarnessFailure):
+                    ci.prepare_guest('B', None, None, None, 'kvm', automatic, [],
+                                     None, None, 'a' * 40, 'private-password', {})
+                self.assertEqual(constructor.call_count, 1)
+                constructor.return_value.destroy.assert_not_called()
+
     def test_forwarded_ports_are_distinct_while_reserved_together(self):
         ssh, https = ci.free_ports()
         self.assertGreater(ssh, 0)
