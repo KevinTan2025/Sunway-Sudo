@@ -24,7 +24,9 @@ ProtectHome=true
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true
-RestrictSUIDSGID=true
+# Publication directories use the non-privileged shared group's setgid bit.
+# The data filesystem remains nosuid/noexec and this process has no capabilities.
+RestrictSUIDSGID=false
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TasksMax=48
