@@ -1,0 +1,60 @@
+name: Probe development HTTPS
+
+on:
+  schedule:
+    - cron: '7 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: independent-development-probe
+  cancel-in-progress: false
+
+jobs:
+  observe:
+    if: github.repository == 'KevinTan2025/Sunway-Sudo' && github.event.repository.private == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment:
+      name: development-probe
+      url: https://dev.sudo.kevin.moe
+    steps:
+      - name: Initialize a truthful fallback report
+        run: |
+          python3 - <<'PY'
+          import json
+          from datetime import datetime, timezone
+          from pathlib import Path
+          output = Path('probe-artifacts')
+          output.mkdir()
+          report = {'format': 1, 'origin': 'https://dev.sudo.kevin.moe', 'state': 'not_run',
+                    'observed_at': datetime.now(timezone.utc).isoformat(),
+                    'checks': [{'name': 'probe_execution', 'state': 'failed', 'reason': 'runner_did_not_complete_probe'}],
+                    'schedule': {'requested_interval_seconds': 3600, 'actual_cadence_guaranteed': False, 'continuous_monitoring': False},
+                    'publication': 'Private artifact; no public independent status page is configured.'}
+          (output / 'status.json').write_text(json.dumps(report, indent=2) + '\n')
+          (output / 'status.html').write_text('<!doctype html><html lang=en><meta charset=utf-8><title>Development probe incomplete</title><h1>No completed observation</h1><p>The runner did not complete this probe. Missing data is not success.</p><p>This is a private workflow artifact.</p></html>')
+          PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+          path: source
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - name: Observe the fixed development origin
+        env:
+          SUDO_PROBE_USERNAME: ${{ secrets.DEV_PROBE_BASIC_USERNAME }}
+          SUDO_PROBE_PASSWORD: ${{ secrets.DEV_PROBE_BASIC_PASSWORD }}
+        run: python source/scripts/probe_development.py --output probe-artifacts
+      - name: Preserve the private status report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: development-probe-${{ github.run_id }}-${{ github.run_attempt }}
+          path: probe-artifacts/
+          if-no-files-found: error
+          retention-days: 14
