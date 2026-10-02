@@ -223,6 +223,18 @@ def test_failed_publication_is_reported_even_when_metadata_is_fresh():
     assert row["state"] == "degraded" and row["reason"] == "publication_requires_attention"
 
 
+def test_storage_hidden_publication_is_degraded_despite_fresh_upstream_metadata():
+    data = healthy_catalog()
+    published = data["releases"][0]
+    published.update(state="unknown", published_at=probe.utc(NOW - 60),
+                     verified_at=probe.utc(NOW - 61), bytes=1024,
+                     warning="Storage availability is unconfirmed; downloads are hidden.")
+    _, checks = probe.catalog_status(data, now=NOW)
+    row = next(value for value in checks if value["name"] == published["id"])
+    assert row["state"] == "degraded" and row["reason"] == "publication_requires_attention"
+    assert all(value["state"] == "ok" for value in checks if value["name"] != published["id"])
+
+
 def test_version_disagreement_and_unprotected_api_fail_the_probe(certificates):
     data = healthy_catalog()
     base = responder_for(data)

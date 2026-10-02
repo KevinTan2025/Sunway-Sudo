@@ -1,0 +1,118 @@
+"""Local boundary tests; these are not QEMU recovery execution evidence."""
+import contextlib
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+import ci_recovery as ci
+
+
+class RecoveryRunnerBoundaryTests(unittest.TestCase):
+    def test_failed_child_output_and_arguments_are_not_disclosed(self):
+        result = subprocess.CompletedProcess(['tool', 'private-value'], 9, b'private-value', b'private-value')
+        with patch.object(ci.subprocess, 'run', return_value=result):
+            with self.assertRaisesRegex(RuntimeError, '^subprocess_failed_9$'):
+                ci.command(['tool', 'private-value'])
+
+    def test_requires_disposable_runner_before_any_command(self):
+        with patch.dict(ci.os.environ, {}, clear=True), patch.object(ci, 'command') as child:
+            with self.assertRaisesRegex(RuntimeError, 'disposable_linux'):
+                ci.run(Mock())
+            child.assert_not_called()
+
+    def test_https_authentication_stays_on_forwarded_loopback_and_stdin(self):
+        commit = 'a' * 40
+        payload = {'version': {'commit': commit}, 'packages': [None] * 6, 'releases': [None] * 9}
+        calls = []
+
+        def execute(args, **kwargs):
+            calls.append((args, kwargs))
+            return subprocess.CompletedProcess(args, 0, b'401' if len(calls) == 1 else json.dumps(payload).encode(), b'')
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'ca-B.pem').write_text('public test certificate')
+            guest = Mock(name='guest')
+            guest.name, guest.https_port = 'B', 23443
+            with patch.object(ci, 'command', side_effect=execute):
+                result = ci.https_check(guest, 'secret-fixture-password', root, commit)
+        self.assertTrue(result['tls_verified_with_temporary_ca'])
+        for args, _ in calls:
+            self.assertIn('dev.sudo.kevin.moe:443:127.0.0.1:23443', args)
+            self.assertNotIn('--insecure', args)
+            self.assertNotIn('secret-fixture-password', ' '.join(args))
+        self.assertIn(b'secret-fixture-password', calls[1][1]['input'])
+
+    def test_unprotected_https_fails_closed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'ca-B.pem').write_text('certificate')
+            guest = Mock()
+            guest.name, guest.https_port = 'B', 23443
+            with patch.object(ci, 'command', return_value=subprocess.CompletedProcess([], 0, b'200', b'')):
+                with self.assertRaisesRegex(RuntimeError, 'authentication_boundary'):
+                    ci.https_check(guest, 'private-password', root, 'a' * 40)
+
+    def test_guest_cleanup_cannot_delete_arbitrary_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'unrelated'
+            path.mkdir()
+            protected = path / 'keep.txt'
+            protected.write_text('keep')
+            guest = object.__new__(ci.Guest)
+            guest.work, guest.process = path, None
+            with self.assertRaisesRegex(RuntimeError, 'cleanup_path'):
+                guest.destroy()
+            self.assertTrue(protected.exists())
+
+    def test_failed_stage_evidence_contains_no_exception_text(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            recorder = ci.Rehearsal(root, root)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(RuntimeError):
+                    with recorder.stage('test'):
+                        raise RuntimeError('private-value-not-for-evidence')
+            report = (root / 'recovery-result.json').read_text()
+            self.assertNotIn('private-value', report)
+            self.assertEqual(json.loads(report)['result'], 'failed')
+
+    def test_age_negatives_reach_authentication_with_recomputed_digest(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            original = bytes(range(256))
+            (root / 'backup.age').write_bytes(original)
+            guest = Mock()
+            guest.execute.return_value = subprocess.CompletedProcess([], 1, json.dumps(
+                {'operation': 'restore', 'result': 'failed', 'reason': 'age_operation_failed'}).encode(), b'')
+
+            def create_wrong_key(arguments):
+                Path(arguments[-1]).write_text('temporary test key')
+
+            with patch.object(ci, 'command', side_effect=create_wrong_key):
+                result = ci.negative_restore_checks(guest, root, 'a' * 40, 'b' * 64)
+            self.assertEqual(len(result), 2)
+            restores = [call.args[0] for call in guest.execute.call_args_list if 'restore' in call.args[0]]
+            altered = (root / 'tampered.age').read_bytes()
+            self.assertNotEqual(altered, original)
+            self.assertEqual(restores[0][restores[0].index('--expected-sha256') + 1], 'b' * 64)
+            self.assertEqual(restores[1][restores[1].index('--expected-sha256') + 1], ci.hashlib.sha256(altered).hexdigest())
+
+    def test_transport_failure_is_not_accepted_as_age_rejection(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / 'backup.age').write_bytes(b'x' * 256)
+            guest = Mock()
+            guest.execute.return_value = subprocess.CompletedProcess([], 255, json.dumps(
+                {'operation': 'restore', 'result': 'failed', 'reason': 'age_operation_failed'}).encode(), b'')
+            with patch.object(ci, 'command', side_effect=lambda arguments: Path(arguments[-1]).write_text('test key')):
+                with self.assertRaisesRegex(RuntimeError, 'did_not_fail_at_age'):
+                    ci.negative_restore_checks(guest, root, 'a' * 40, 'b' * 64)
+
+
+if __name__ == '__main__':
+    unittest.main()

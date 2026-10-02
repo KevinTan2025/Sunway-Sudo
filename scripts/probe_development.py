@@ -226,7 +226,10 @@ def catalog_status(payload, *, now):
                 healthy = row["consecutive_check_failures"] == 0 and row["provenance"] == "upstream"
             age = None if stamp is None else now - parsed_time(stamp)
             fresh = age is not None and -30 <= age < max_age
-            publication_fault = key == "releases" and row["state"] in {"FAILED", "RETRY_SCHEDULED", "DELAYED"}
+            publication_fault = key == "releases" and (
+                row["state"] in {"FAILED", "RETRY_SCHEDULED", "DELAYED"}
+                or (row["published_at"] is not None and row["download_url"] is None)
+            )
             checks.append(check(row["id"], "ok" if healthy and fresh and not publication_fault else "degraded",
                                 "publication_requires_attention" if publication_fault else "metadata_healthy_and_fresh"
                                 if healthy and fresh else "metadata_unhealthy_or_stale",
