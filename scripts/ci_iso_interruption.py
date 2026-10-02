@@ -257,17 +257,17 @@ def published_path(value):
     return row[0].removeprefix("https://mirror.invalid")
 
 
-def concurrent_http(value, original):
-    old_path = published_path(value)
+def nginx_configuration(value, old_path):
     access_log = BASE / "nginx-completion.log"
-    config = BASE / "nginx.conf"
-    config.write_text(f'''user root;
+    return f'''user root;
 pid {BASE}/nginx.pid;
 error_log {BASE}/nginx-error.log warn;
 events {{ worker_connections 32; }}
 http {{
  log_format continuity '$msec $request_method $status $body_bytes_sent $uri';
  access_log {access_log} continuity;
+ # Immutable generation URLs exceed the default cache-line-sized map bucket.
+ map_hash_bucket_size 512;
  map $uri $fixture_rate {{ default 0; "{old_path}" 8k; }}
  server {{ listen 127.0.0.1:18089;
  location ~ "^/iso/fixtures/(?<release>ubuntu-24[.]04-server-amd64)/versions/(?<revision>[a-f0-9]{{64}}-[a-f0-9]{{12}})/(?<filename>[A-Za-z0-9][A-Za-z0-9._-]*[.]iso|SHA256SUMS|SHA256SUMS[.]gpg)$" {{
@@ -276,8 +276,35 @@ http {{
  }}
  location / {{ return 404; }}
 }} }}
-''')
-    run(["/usr/sbin/nginx", "-t", "-c", str(config)], reason="iso_http_nginx_configuration_invalid")
+'''
+
+
+def check_nginx_configuration(config):
+    result = subprocess.run(
+        ["/usr/sbin/nginx", "-t", "-c", str(config)], capture_output=True, timeout=30
+    )
+    if result.returncode:
+        # Expose fixed diagnostic categories only; never raw command output or paths.
+        stderr = result.stderr[:65536].lower()
+        for token, reason in (
+            (b"map_hash_bucket_size", "map_bucket_too_small"),
+            (b"unknown directive", "unknown_directive"),
+            (b"pcre2_compile", "invalid_regex"),
+            (b"pcre_compile", "invalid_regex"),
+            (b"permission denied", "permission_denied"),
+            (b"no such file or directory", "missing_path"),
+        ):
+            if token in stderr:
+                raise recovery.RecoveryError("iso_http_nginx_" + reason)
+        raise recovery.RecoveryError("iso_http_nginx_configuration_invalid")
+
+
+def concurrent_http(value, original):
+    old_path = published_path(value)
+    access_log = BASE / "nginx-completion.log"
+    config = BASE / "nginx.conf"
+    config.write_text(nginx_configuration(value, old_path))
+    check_nginx_configuration(config)
     process = subprocess.Popen(
         ["/usr/sbin/nginx", "-c", str(config), "-g", "daemon off;"],
         stdout=subprocess.DEVNULL,
