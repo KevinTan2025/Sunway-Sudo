@@ -32,6 +32,8 @@ def build(output: Path, wheels: Path, commit: str, version: str, run_id: int) ->
     applications = [name for name in files if re.fullmatch(r"wheels/sudo_mirror-[^/]+\.whl", name)]
     if len(applications) != 1:
         raise ValueError("build must contain exactly one local sudo-mirror application wheel")
+    if "frontend/third-party-notices.txt" not in files or not files["frontend/third-party-notices.txt"].stat().st_size:
+        raise ValueError("build must preserve generated third-party notices")
     lock = ROOT / "backend" / "requirements.txt"
     files["requirements.txt"] = lock
     manifest = {
