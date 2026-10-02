@@ -1,0 +1,38 @@
+# Managed by SUDO development observability.
+[Unit]
+Description=SUDO private Prometheus
+After=network.target var-lib-sudometrics.mount
+Requires=var-lib-sudometrics.mount
+BindsTo=var-lib-sudometrics.mount
+ConditionPathIsMountPoint=/var/lib/sudometrics
+
+[Service]
+Type=simple
+User=prometheus
+Group=prometheus
+ExecStart=/usr/bin/prometheus --config.file=/etc/sudo-observability/prometheus.yml --storage.tsdb.path=/var/lib/sudometrics/prometheus --storage.tsdb.retention.time=30d --storage.tsdb.retention.size=192MB --storage.tsdb.wal-segment-size=16MB --web.listen-address=127.0.0.1:9090 --web.max-connections=32 --query.max-concurrency=2 --query.max-samples=1000000 --query.timeout=15s
+Environment=GOMAXPROCS=1
+Environment=GOMEMLIMIT=192MiB
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sudometrics/prometheus
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryHigh=160M
+MemoryMax=256M
+TasksMax=64
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
+
+[Install]
+WantedBy=multi-user.target
