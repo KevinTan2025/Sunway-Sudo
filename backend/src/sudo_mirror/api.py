@@ -4,6 +4,7 @@ from ipaddress import ip_address
 import re
 import sqlite3
 from typing import Literal
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
@@ -13,6 +14,7 @@ from .alerts import AlertNotFound, AlertResolved, AlertStore
 from .config import Settings
 from .database import check_schema, connect, ready
 from .status import build_status
+from .browse import Browser, BrowseError, listing
 
 
 class AcknowledgeBody(BaseModel):
@@ -41,14 +43,38 @@ def _proxy_actor(request: Request, settings: Settings) -> str:
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     configured = settings or Settings.from_env()
+    browser = Browser()
+
+    @asynccontextmanager
+    async def lifespan(_):
+        try:
+            yield
+        finally:
+            browser.close()
+
     application = FastAPI(
         title="SUDO mirror",
         version=configured.version,
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=lifespan,
     )
     application.state.settings = configured
+    application.state.browser = browser
+
+    @application.get("/api/v1/browse")
+    def browse_directory(
+        path: str = Query(default="/", min_length=1, max_length=1024),
+        offset: int = Query(default=0, ge=0, le=10000),
+        limit: int = Query(default=200, ge=1, le=200),
+    ) -> dict:
+        try:
+            return listing(browser, configured, path, offset, limit)
+        except BrowseError as error:
+            raise HTTPException(status_code=error.status, detail=error.message) from None
+        except (sqlite3.Error, RuntimeError, OSError, ValueError):
+            raise HTTPException(status_code=503, detail="Directory data is unavailable") from None
 
     @application.get("/healthz")
     def healthz() -> dict:

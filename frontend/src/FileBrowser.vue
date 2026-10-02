@@ -1,0 +1,257 @@
+<script setup lang="ts">
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
+import {
+  directoryHref,
+  parentPath,
+  parseBrowse,
+  type BrowseDocument,
+  type BrowseEntry,
+} from './browse'
+import { formatBytes, formatTime } from './status'
+
+const props = defineProps<{ path: string }>()
+const listing = ref<BrowseDocument | null>(null)
+const loading = ref(false)
+const error = ref('')
+const offset = ref(0)
+const table = ref<HTMLElement | null>(null)
+let controller: AbortController | undefined
+let generation = 0
+const crumbs = computed(() => {
+  let path = '/'
+  return [
+    { name: 'Files', href: '/files/' },
+    ...props.path
+      .split('/')
+      .filter(Boolean)
+      .map((name) => {
+        path += name + '/'
+        return { name, href: path }
+      }),
+  ]
+})
+const parent = computed(() => parentPath(props.path))
+const compareNames = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
+const entries = computed(() =>
+  [...(listing.value?.entries ?? [])].sort(
+    (a, b) =>
+      Number(b.type === 'directory') - Number(a.type === 'directory') ||
+      compareNames(a.name.toLowerCase(), b.name.toLowerCase()) ||
+      compareNames(a.name, b.name),
+  ),
+)
+function size(entry: BrowseEntry): string {
+  if (entry.type === 'directory') return '—'
+  return entry.size_bytes !== null
+    ? formatBytes(entry.size_bytes)
+    : entry.size_label || 'Not provided'
+}
+async function load(nextOffset = offset.value) {
+  const shouldFocus = generation > 0
+  controller?.abort()
+  controller = new AbortController()
+  const signal = controller.signal,
+    token = ++generation
+  const timeout = window.setTimeout(
+    () => controller?.signal === signal && controller.abort(),
+    15_000,
+  )
+  offset.value = nextOffset
+  listing.value = null
+  loading.value = true
+  error.value = ''
+  try {
+    const query = new URLSearchParams({
+      path: props.path,
+      offset: String(nextOffset),
+      limit: '200',
+    })
+    const response = await fetch(`/api/v1/browse?${query}`, {
+      signal,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      headers: { Accept: 'application/json' },
+    })
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403)
+        throw new Error('Directory access requires your development login.')
+      if (response.status === 404 || response.status === 400)
+        throw new Error('This directory is not available in the supported catalog.')
+      throw new Error('The directory source is unavailable. Try again shortly.')
+    }
+    if (!response.headers.get('content-type')?.includes('application/json'))
+      throw new Error('The directory response is invalid.')
+    const data = parseBrowse(await response.json())
+    if (data.path !== props.path || data.offset !== nextOffset || data.limit !== 200)
+      throw new Error('The directory response does not match this page.')
+    if (token === generation) {
+      listing.value = data
+      if (shouldFocus) {
+        await nextTick()
+        if (token === generation) table.value?.focus({ preventScroll: true })
+      }
+    }
+  } catch (failure) {
+    if (token === generation)
+      error.value = signal.aborted
+        ? 'The directory request timed out. Try again.'
+        : failure instanceof Error
+          ? failure.message
+          : 'The directory could not be loaded.'
+  } finally {
+    window.clearTimeout(timeout)
+    if (token === generation) loading.value = false
+  }
+}
+watch(
+  () => props.path,
+  () => load(0),
+  { immediate: true },
+)
+onUnmounted(() => {
+  generation++
+  controller?.abort()
+})
+</script>
+
+<template>
+  <section class="file-browser" aria-labelledby="directory-title" :aria-busy="loading">
+    <nav class="directory-breadcrumbs" aria-label="Directory breadcrumbs">
+      <ol>
+        <li v-for="(crumb, index) in crumbs" :key="crumb.href">
+          <a :href="crumb.href" :aria-current="index === crumbs.length - 1 ? 'page' : undefined">{{
+            crumb.name
+          }}</a>
+        </li>
+      </ol>
+    </nav>
+    <div class="directory-heading">
+      <div>
+        <p class="eyebrow">Mirror files</p>
+        <h1 id="directory-title">
+          Index of <span>{{ path }}</span>
+        </h1>
+      </div>
+      <a href="/">Service overview</a>
+    </div>
+    <p class="directory-scope">
+      <template v-if="path.startsWith('/iso/')"
+        >Only verified, currently published ISO files are listed. Staging files are never
+        browsable.</template
+      >
+      <template v-else-if="path !== '/'"
+        >Supported upstream directory entries are shown here. Package files are cached on demand; a
+        listing does not mean they are already stored locally. Keep APT signature verification
+        enabled.</template
+      >
+      <template v-else
+        >Browse supported package repositories and verified ISO publications. APT content is cached
+        on demand.</template
+      >
+    </p>
+    <p v-if="loading" role="status" class="directory-feedback">Loading directory…</p>
+    <div v-else-if="error" role="alert" class="notice notice-error">
+      <p>{{ error }}</p>
+      <button class="text-button" @click="load()">Try again</button>
+    </div>
+    <template v-if="listing">
+      <p class="directory-notice">{{ listing.notice }}</p>
+      <div
+        ref="table"
+        class="table-wrap directory-table"
+        tabindex="0"
+        role="region"
+        aria-label="Directory entries, scroll horizontally on small screens"
+      >
+        <table>
+          <caption class="sr-only">
+            Files in
+            {{
+              path
+            }}
+          </caption>
+          <thead>
+            <tr>
+              <th scope="col">Name</th>
+              <th scope="col">Size</th>
+              <th scope="col">Last modified</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-if="parent !== null" class="directory-parent">
+              <th scope="row">
+                <a :href="directoryHref(parent)"
+                  ><span aria-hidden="true">↰</span> Parent directory</a
+                >
+              </th>
+              <td>—</td>
+              <td>—</td>
+            </tr>
+            <tr v-for="entry in entries" :key="entry.href">
+              <th scope="row">
+                <a :href="entry.href"
+                  ><span class="entry-kind" aria-hidden="true">{{
+                    entry.type === 'directory' ? '▰' : '≡'
+                  }}</span
+                  >{{ entry.name }}{{ entry.type === 'directory' ? '/' : ''
+                  }}<span class="sr-only"> ({{ entry.type }})</span></a
+                >
+              </th>
+              <td
+                :title="
+                  entry.size_bytes !== null
+                    ? `${entry.size_bytes.toLocaleString('en')} bytes`
+                    : undefined
+                "
+              >
+                {{ size(entry) }}
+              </td>
+              <td>{{ entry.modified_label || 'Not provided' }}</td>
+            </tr>
+            <tr v-if="!entries.length">
+              <td colspan="3" class="directory-empty">
+                {{
+                  listing.total
+                    ? 'No entries on this page.'
+                    : 'No published or supported entries in this directory.'
+                }}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="directory-pagination">
+        <p role="status">
+          {{
+            listing.entries.length
+              ? `${listing.offset + 1}–${listing.offset + listing.entries.length} of ${listing.total} entries`
+              : listing.total
+                ? `No entries on this page (${listing.total} total).`
+                : '0 entries'
+          }}
+        </p>
+        <nav aria-label="Directory pages">
+          <button
+            :disabled="loading || listing.offset === 0"
+            @click="load(Math.max(0, listing.offset - listing.limit))"
+          >
+            Previous page</button
+          ><button
+            :disabled="loading || !listing.has_more"
+            @click="load(listing.offset + listing.limit)"
+          >
+            Next page
+          </button>
+        </nav>
+      </div>
+      <p class="directory-observed">
+        Directory observed:
+        {{ listing.observed_at ? formatTime(listing.observed_at) : 'Not provided' }}. Sizes and
+        dates are shown only when supplied by the source.
+      </p>
+    </template>
+    <p v-if="parent !== null && !listing" class="directory-back">
+      <a :href="directoryHref(parent)">↰ Parent directory</a>
+    </p>
+  </section>
+</template>

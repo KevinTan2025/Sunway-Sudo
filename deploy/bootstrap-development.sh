@@ -240,7 +240,8 @@ server {
     auth_basic_user_file /etc/nginx/sudo-development.htpasswd;
 
     access_log /var/log/sudo-development/access.log sudo_development;
-    error_log /var/log/sudo-development/error.log warn;
+    # Request errors may contain client identifiers; keep anonymous status counts only.
+    error_log /dev/null warn;
 
     add_header X-Content-Type-Options nosniff always;
     add_header X-Robots-Tag "noindex, nofollow" always;
@@ -301,27 +302,10 @@ cat >/etc/logrotate.d/sudo-development <<'LOGROTATE'
     endscript
 }
 
-# Keep no more than six completed daily periods plus the current day for
-# private diagnostics, which can contain client IP addresses.
-/var/log/sudo-development/error.log {
-    daily
-    rotate 6
-    maxage 6
-    compress
-    missingok
-    ifempty
-    create 0640 www-data adm
-    sharedscripts
-    postrotate
-        if [ -r /run/nginx.pid ]; then
-            kill -USR1 "$(cat /run/nginx.pid)"
-        fi
-    endscript
-}
 LOGROTATE
 chmod 0644 /etc/logrotate.d/sudo-development
 install -d -m 0750 -o root -g adm /var/log/sudo-development
-for log_file in /var/log/sudo-development/access.log /var/log/sudo-development/error.log; do
+for log_file in /var/log/sudo-development/access.log; do
     [[ ! -L "$log_file" ]] || die "Refusing a symbolic link at $log_file"
     if [[ ! -e "$log_file" ]]; then
         install -m 0640 -o www-data -g adm /dev/null "$log_file"
