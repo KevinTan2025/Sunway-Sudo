@@ -138,6 +138,15 @@ nginx -t
 systemd-analyze verify "$service" /etc/systemd/system/var-cache-sudoapt.mount /etc/systemd/system/sudo-apt-maintenance.service /etc/systemd/system/sudo-apt-maintenance.timer
 systemctl daemon-reload
 systemctl enable --now apt-cacher-ng.service sudo-apt-maintenance.timer
-systemctl is-active --quiet apt-cacher-ng.service
+# cfgdump skips complex options, so it cannot establish daemon readiness.
+ready=0
+for attempt in {1..20}; do
+    if systemctl is-active --quiet apt-cacher-ng.service && ss -lntH 'sport = :3142' | grep -Fq '127.0.0.1:3142'; then
+        ready=1
+        break
+    fi
+    sleep 1
+done
+[[ $ready == 1 ]] || die 'APT daemon did not bind its loopback listener; inspect its journal.'
 printf 'Private APT cache configured. Backup: %s\n' "$backup"
 printf 'Nginx routes are staged under sudo-routes. Validate the application server include with nginx -t, then reload centrally.\n'
