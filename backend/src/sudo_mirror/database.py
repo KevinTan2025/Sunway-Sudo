@@ -1,0 +1,164 @@
+"""SQLite schema and connection boundaries."""
+
+from contextlib import contextmanager
+from pathlib import Path
+import sqlite3
+from typing import Iterator
+
+SCHEMA_VERSION = 1
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS packages (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    version TEXT NOT NULL,
+    architecture TEXT NOT NULL,
+    health TEXT NOT NULL DEFAULT 'not_configured',
+    last_check REAL,
+    description TEXT NOT NULL,
+    base_url TEXT
+);
+CREATE TABLE IF NOT EXISTS releases (
+    id TEXT PRIMARY KEY,
+    distribution TEXT NOT NULL,
+    version TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    architecture TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'not_configured',
+    last_check REAL,
+    last_successful_check REAL,
+    consecutive_check_failures INTEGER NOT NULL DEFAULT 0,
+    detected_at REAL,
+    queued_at REAL,
+    started_at REAL,
+    verified_at REAL,
+    published_at REAL,
+    checksum_url TEXT,
+    signature_url TEXT,
+    download_url TEXT,
+    bytes INTEGER CHECK (bytes IS NULL OR bytes >= 0),
+    warning_code TEXT DEFAULT 'not_configured',
+    provenance TEXT NOT NULL DEFAULT 'unobserved'
+        CHECK (provenance IN ('unobserved', 'fixture', 'upstream')),
+    resync_required INTEGER NOT NULL DEFAULT 0 CHECK (resync_required IN (0, 1)),
+    pending_fingerprint TEXT,
+    pending_provenance TEXT,
+    CHECK ((resync_required = 0 AND pending_fingerprint IS NULL AND pending_provenance IS NULL)
+        OR (resync_required = 1 AND pending_fingerprint IS NOT NULL AND pending_provenance IS NOT NULL))
+);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY,
+    release_id TEXT NOT NULL REFERENCES releases(id),
+    fingerprint TEXT NOT NULL,
+    provenance TEXT NOT NULL CHECK (provenance IN ('fixture', 'upstream')),
+    state TEXT NOT NULL CHECK (state IN ('queued', 'running', 'retry_wait', 'succeeded', 'failed', 'superseded')),
+    queued_at REAL NOT NULL,
+    available_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    lease_owner TEXT,
+    lease_token TEXT,
+    lease_expires_at REAL,
+    heartbeat_at REAL,
+    last_error TEXT,
+    UNIQUE (release_id, fingerprint),
+    CHECK ((state = 'running' AND lease_owner IS NOT NULL AND lease_token IS NOT NULL
+                AND lease_expires_at IS NOT NULL AND heartbeat_at IS NOT NULL)
+        OR (state != 'running' AND lease_owner IS NULL AND lease_token IS NULL
+                AND lease_expires_at IS NULL AND heartbeat_at IS NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_single_running ON jobs ((1)) WHERE state = 'running';
+CREATE UNIQUE INDEX IF NOT EXISTS jobs_one_active_per_release ON jobs (release_id)
+    WHERE state IN ('queued', 'running', 'retry_wait');
+CREATE INDEX IF NOT EXISTS jobs_due ON jobs (available_at, id) WHERE state IN ('queued', 'retry_wait');
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY,
+    fingerprint TEXT NOT NULL UNIQUE,
+    severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
+    code TEXT NOT NULL,
+    release_id TEXT REFERENCES releases(id),
+    first_seen REAL NOT NULL,
+    last_seen REAL NOT NULL,
+    resolved_at REAL,
+    details TEXT
+);
+"""
+
+
+@contextmanager
+def connect(path: Path, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
+    if readonly:
+        connection = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+    else:
+        connection = sqlite3.connect(path, timeout=10)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA busy_timeout = 10000")
+    if readonly:
+        connection.execute("PRAGMA query_only = ON")
+    try:
+        yield connection
+    finally:
+        connection.close()
+
+
+@contextmanager
+def transaction(path: Path) -> Iterator[sqlite3.Connection]:
+    with connect(path) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            yield connection
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
+
+def initialize(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with connect(path) as connection:
+        version = connection.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, SCHEMA_VERSION):
+            raise RuntimeError("Unsupported database schema version")
+        connection.execute("PRAGMA journal_mode = WAL")
+        connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+        try:
+            for distribution, versions in (("Ubuntu", ("22.04", "24.04", "26.04")),
+                                           ("Debian", ("11", "12", "13"))):
+                for version_name in versions:
+                    package_id = f"{distribution.lower()}-{version_name}-amd64"
+                    connection.execute(
+                        "INSERT OR IGNORE INTO packages (id, name, version, architecture, description) VALUES (?, ?, ?, ?, ?)",
+                        (package_id, distribution, version_name, "amd64", "On-demand binary package cache is not configured."),
+                    )
+                    variants = ("desktop", "server") if distribution == "Ubuntu" else ("dvd-1",)
+                    for variant in variants:
+                        connection.execute(
+                            "INSERT OR IGNORE INTO releases (id, distribution, version, variant, architecture) VALUES (?, ?, ?, ?, ?)",
+                            (f"{distribution.lower()}-{version_name}-{variant}-amd64", distribution,
+                             version_name, variant, "amd64"),
+                        )
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            connection.commit()
+        except BaseException:
+            connection.rollback()
+            raise
+
+
+def check_schema(connection: sqlite3.Connection) -> None:
+    if connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+        raise RuntimeError("Unsupported database schema version")
+    connection.execute("SELECT id, health FROM packages LIMIT 1").fetchone()
+    connection.execute("SELECT id, state, provenance FROM releases LIMIT 1").fetchone()
+    connection.execute("SELECT id, state, lease_token FROM jobs LIMIT 1").fetchone()
+    connection.execute("SELECT id, code FROM alerts LIMIT 1").fetchone()
+
+
+def ready(path: Path) -> bool:
+    try:
+        with connect(path, readonly=True) as connection:
+            check_schema(connection)
+        return True
+    except (sqlite3.Error, RuntimeError, OSError):
+        return False
