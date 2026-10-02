@@ -93,6 +93,13 @@ else
     temporary=
 fi
 chmod 0600 "$image"
+# Filesystem creation or a prior trim may leave holes in the backing file.
+# Reserving the existing logical length preserves its contents and UUID.
+allocated=$(( $(stat -c %b "$image") * 512 ))
+missing=$(( 1073741824 > allocated ? 1073741824 - allocated : 0 ))
+free_bytes=$(df --output=avail -B1 "$image_dir" | tail -n 1 | tr -d ' ')
+(( free_bytes >= missing + 2147483648 )) || die 'Cache backing allocation would consume the 2 GiB system reserve.'
+fallocate -l 1073741824 "$image"
 if ! mountpoint -q "$mount_dir"; then
     if [[ -d $mount_dir ]] && [[ -n $(find "$mount_dir" -mindepth 1 -maxdepth 1 -print -quit) ]]; then
         die 'Unmounted cache mountpoint is not empty; refusing to hide existing data.'

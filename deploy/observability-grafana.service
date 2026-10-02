@@ -1,0 +1,45 @@
+# Managed by SUDO development observability.
+[Unit]
+Description=SUDO private Grafana
+After=network.target var-lib-sudometrics.mount prometheus.service
+Requires=var-lib-sudometrics.mount
+BindsTo=var-lib-sudometrics.mount
+ConditionPathIsMountPoint=/var/lib/sudometrics
+
+[Service]
+Type=simple
+User=grafana
+Group=grafana
+WorkingDirectory=/usr/share/grafana
+ExecStart=/usr/share/grafana/bin/grafana server --homepath=/usr/share/grafana --config=/etc/sudo-observability/grafana.ini --packaging=deb
+LoadCredential=admin-password:/etc/sudo-observability/secrets/grafana-admin-password
+LoadCredential=secret-key:/etc/sudo-observability/secrets/grafana-secret-key
+Environment=GOMAXPROCS=1
+Environment=GOMEMLIMIT=384MiB
+Environment=PLUGIN_UNIX_SOCKET_DIR=/run/sudo-grafana
+RuntimeDirectory=sudo-grafana
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sudometrics/grafana /run/sudo-grafana
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+MemoryHigh=256M
+MemoryMax=512M
+TasksMax=128
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=100
+
+[Install]
+WantedBy=multi-user.target

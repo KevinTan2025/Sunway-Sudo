@@ -1,0 +1,12 @@
+# Managed by SUDO development observability.
+apiVersion: 1
+providers:
+  - name: sudo-development
+    orgId: 1
+    folder: SUDO development
+    type: file
+    disableDeletion: true
+    updateIntervalSeconds: 60
+    allowUiUpdates: false
+    options:
+      path: /etc/sudo-observability/dashboards

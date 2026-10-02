@@ -1,0 +1,14 @@
+# Managed by SUDO development observability.
+apiVersion: 1
+datasources:
+  - name: SUDO private Prometheus
+    uid: sudo-prometheus
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:9090
+    isDefault: true
+    editable: false
+    jsonData:
+      httpMethod: POST
+      timeInterval: 60s
+      queryTimeout: 15s

@@ -1,0 +1,21 @@
+# Managed by SUDO development observability.
+global:
+  scrape_interval: 60s
+  scrape_timeout: 10s
+  evaluation_interval: 60s
+
+scrape_configs:
+  - job_name: node
+    sample_limit: 2000
+    label_limit: 15
+    static_configs:
+      - targets: ['127.0.0.1:9100']
+        labels:
+          environment: development
+  - job_name: prometheus
+    sample_limit: 2000
+    label_limit: 15
+    static_configs:
+      - targets: ['127.0.0.1:9090']
+        labels:
+          environment: development
