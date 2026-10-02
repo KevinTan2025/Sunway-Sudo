@@ -7,7 +7,7 @@ export interface Release {
   id: string; distribution: string; version: string; variant: string; architecture: string
   state: string; last_check: string | null; published_at: string | null
   checksum_url: string | null; signature_url: string | null; download_url: string | null
-  queued_at: string | null; bytes: number | null; warning: string | null; provenance: string | null
+  queued_at: string | null; bytes: number | null; warning: string | null; provenance: string | null; support_notice?: string | null
 }
 export interface MeasurementSource {
   state: string; coverage: string | null; last_event_at: string | null
@@ -84,7 +84,7 @@ export function parseStatus(value: unknown): StatusDocument {
     }),
     releases: array(data.releases).map((entry) => {
       const r = object(entry)
-      return { id: text(r.id), distribution: text(r.distribution), version: text(r.version), variant: text(r.variant), architecture: text(r.architecture), state: text(r.state), last_check: timestamp(r.last_check), published_at: timestamp(r.published_at), checksum_url: optionalText(r.checksum_url), signature_url: optionalText(r.signature_url), download_url: optionalText(r.download_url), queued_at: timestamp(r.queued_at), bytes: number(r.bytes), warning: optionalText(r.warning), provenance: optionalText(r.provenance) }
+      return { id: text(r.id), distribution: text(r.distribution), version: text(r.version), variant: text(r.variant), architecture: text(r.architecture), state: text(r.state), last_check: timestamp(r.last_check), published_at: timestamp(r.published_at), checksum_url: optionalText(r.checksum_url), signature_url: optionalText(r.signature_url), download_url: optionalText(r.download_url), queued_at: timestamp(r.queued_at), bytes: number(r.bytes), warning: optionalText(r.warning), provenance: optionalText(r.provenance), support_notice: optionalText(r.support_notice) }
     }),
     stats: { download_bytes: number(stats.download_bytes), cache_hit_ratio: ratio, storage_total_bytes: number(stats.storage_total_bytes), storage_free_bytes: number(stats.storage_free_bytes) },
     metrics: parseMeasurements(data.metrics),
