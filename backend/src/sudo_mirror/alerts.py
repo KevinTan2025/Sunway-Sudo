@@ -17,6 +17,7 @@ MESSAGES = {
     "integrity_failed": "An integrity check failed; the candidate was not published.",
     "service_unavailable": "A monitored service is unavailable.",
     "publication_delayed": "An observed update has not been published within four hours.",
+    "tls_certificate": "The HTTPS certificate or local TLS endpoint requires attention. Check certificate validity and automated renewal.",
 }
 SEVERITY = {"info": 0, "warning": 1, "critical": 2}
 STORAGE_LABELS = {"mirror-storage": "ISO mirror storage", "system-storage": "System storage", "apt-cache": "APT cache storage"}
@@ -46,6 +47,8 @@ def project(row: sqlite3.Row) -> dict:
         message = f"{STORAGE_LABELS[row['subject']]} is below its configured free-space threshold."
     if row["code"] == "storage_unavailable" and row["subject"] in STORAGE_LABELS:
         message = f"{STORAGE_LABELS[row['subject']]} is unavailable. Restore its required mount and verify storage before retrying work."
+    if row["code"] == "tls_certificate" and row["severity"] == "warning":
+        message = "The HTTPS certificate is within its configured expiry warning window. Check automated renewal before it expires."
     return {
         "id": row["id"], "fingerprint": row["fingerprint"], "severity": row["severity"],
         "code": row["code"], "release_id": row["release_id"], "message": message,

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import sqlite3
 import time
+from urllib.parse import urlsplit
 
 from .config import Settings
 from .alerts import AlertStore
@@ -42,6 +43,9 @@ def main() -> int:
     monitor_commands = monitor_parser.add_subparsers(dest="monitor_command", required=True)
     monitor_once = monitor_commands.add_parser("once")
     monitor_once.add_argument("--service", action="append", default=[])
+    monitor_once.add_argument("--tls-certificate", action="store_true",
+                              help="Check the configured HTTPS name on fixed loopback port 443")
+    monitor_once.add_argument("--tls-warning-days", type=int, default=14)
     monitor_once.add_argument("--disk-path", type=Path)
     monitor_once.add_argument("--disk-require-mount", action="store_true", default=None)
     monitor_once.add_argument("--apt-disk-require-mount", action="store_true", default=None)
@@ -97,6 +101,12 @@ def main() -> int:
             else:
                 result = {"alert": alerts.acknowledge(arguments.id, actor=arguments.actor)}
         elif arguments.command == "monitor":
+            tls_hostname = None
+            if arguments.tls_certificate:
+                origin = urlsplit(settings.public_base_url or "")
+                if origin.scheme != "https" or not origin.hostname or origin.port not in (None, 443):
+                    raise ValueError("TLS monitoring requires the configured HTTPS origin on port 443")
+                tls_hostname = origin.hostname
             result = Monitor(settings.db_path).collect_once(
                 services=tuple(arguments.service), disk_path=arguments.disk_path,
                 thresholds=StorageThresholds(arguments.disk_min_free_bytes, arguments.disk_min_free_ratio),
@@ -105,6 +115,7 @@ def main() -> int:
                 apt_thresholds=StorageThresholds(arguments.apt_disk_min_free_bytes, arguments.apt_disk_min_free_ratio),
                 disk_require_mount=settings.iso_storage_required if arguments.disk_require_mount is None else arguments.disk_require_mount,
                 apt_disk_require_mount=settings.apt_storage_required if arguments.apt_disk_require_mount is None else arguments.apt_disk_require_mount,
+                tls_hostname=tls_hostname, tls_warning_days=arguments.tls_warning_days,
             )
         elif arguments.command == "iso":
             from .iso.config import IsoSettings
