@@ -29,6 +29,9 @@ def build(output: Path, wheels: Path, commit: str, version: str, run_id: int) ->
                 files[prefix + "/" + path.relative_to(folder).as_posix()] = path
     if "frontend/index.html" not in files or not any(name.endswith(".whl") for name in files):
         raise ValueError("build must contain the frontend and Python wheels")
+    applications = [name for name in files if re.fullmatch(r"wheels/sudo_mirror-[^/]+\.whl", name)]
+    if len(applications) != 1:
+        raise ValueError("build must contain exactly one local sudo-mirror application wheel")
     lock = ROOT / "backend" / "requirements.txt"
     files["requirements.txt"] = lock
     manifest = {
