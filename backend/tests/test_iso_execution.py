@@ -238,6 +238,8 @@ def test_parent_sigkill_releases_transfer_locks_and_competing_worker_stays_out(d
                 assert time.monotonic() < deadline, "real tunasync did not begin its transfer"
                 time.sleep(0.05)
             assert IsoWorker(db_path, settings).once()["status"] == "busy"
+            with connect(db_path, readonly=True) as connection:
+                interrupted = dict(connection.execute("SELECT * FROM jobs WHERE state='running'").fetchone())
             process.kill()
             process.wait(timeout=5)
             deadline = time.monotonic() + 10
@@ -255,6 +257,34 @@ def test_parent_sigkill_releases_transfer_locks_and_competing_worker_stays_out(d
             assert size < len(fixture["payload"])
             assert not (Publisher(db_path, settings).release_root(RELEASE) / "current").exists()
             assert Queue(db_path).recover_expired(now=time.time() + settings.lease_seconds + 1) == 1
+            with transaction(db_path) as connection:
+                failed = connection.execute("SELECT outcome,error_code FROM job_attempts WHERE lease_token=?",
+                                            (interrupted["lease_token"],)).fetchone()
+                assert tuple(failed) == ("failed", "lease_expired")
+                # Advance only this fixture's retry eligibility; the interrupted
+                # process, expired lease, cleanup and next transfer stay real.
+                connection.execute("UPDATE jobs SET available_at=0 WHERE id=? AND state='retry_wait'",
+                                   (interrupted["id"],))
+            result = IsoWorker(db_path, settings).once()
+            assert result["status"] == "published", result
+            assert result["job_id"] == interrupted["id"]
+            assert result["executor"]["attempts"] == 1
+            assert not partial.exists()
+            current = Publisher(db_path, settings).release_root(RELEASE) / "current"
+            item = candidate(db_path)
+            verify_content(item, current.resolve(), settings, item["distribution"], lambda: None, metadata=True)
+            assert sha256((current / FILENAME).read_bytes()).hexdigest() == sha256(fixture["payload"]).hexdigest()
+            assert fixture["requests"].count(("GET", "/" + FILENAME)) == 2
+            with connect(db_path, readonly=True) as connection:
+                attempts = connection.execute("SELECT lease_token,outcome,verified_at FROM job_attempts WHERE job_id=? ORDER BY id",
+                                              (interrupted["id"],)).fetchall()
+                assert len(attempts) == 2
+                assert attempts[1]["lease_token"] != interrupted["lease_token"]
+                assert attempts[1]["outcome"] == "published"
+                assert attempts[1]["verified_at"] is not None
+                release = connection.execute("SELECT state,provenance,download_url FROM releases WHERE id=?", (RELEASE,)).fetchone()
+                assert release["state"] == "UP_TO_DATE" and release["provenance"] == "fixture"
+                assert "/iso/fixtures/" in release["download_url"]
         finally:
             if process.poll() is None:
                 process.kill()

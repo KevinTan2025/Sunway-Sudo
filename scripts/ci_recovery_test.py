@@ -15,6 +15,20 @@ import ci_recovery as ci
 
 
 class RecoveryRunnerBoundaryTests(unittest.TestCase):
+    def test_power_cycle_kills_vm_then_reuses_identical_overlay_arguments(self):
+        guest = object.__new__(ci.Guest)
+        guest.process = Mock()
+        guest.process.poll.return_value = None
+        original = ['qemu', '-drive', 'file=unchanged-root.qcow2']
+        guest.qemu_args = original
+        events = []
+        guest.process.kill.side_effect = lambda: events.append('kill')
+        guest.process.wait.side_effect = lambda **_: events.append('wait')
+        guest.launch = lambda: events.append('launch')
+        guest.power_cycle()
+        self.assertEqual(events, ['kill', 'wait', 'launch'])
+        self.assertIs(guest.qemu_args, original)
+
     def test_auto_falls_back_only_after_destroying_failed_kvm_guest(self):
         failed, replacement = Mock(), Mock()
         stage, guests = {}, []
