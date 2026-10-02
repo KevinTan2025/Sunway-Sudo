@@ -15,6 +15,7 @@ class Settings:
     version: str = __version__
     commit: str = "unknown"
     public_base_url: str | None = None
+    trust_proxy_auth: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "db_path", Path(self.db_path))
@@ -37,4 +38,5 @@ class Settings:
             version=os.environ.get("SUDO_VERSION", __version__),
             commit=os.environ.get("SUDO_COMMIT", "unknown"),
             public_base_url=os.environ.get("SUDO_PUBLIC_BASE_URL") or None,
+            trust_proxy_auth=os.environ.get("SUDO_TRUST_PROXY_AUTH", "0") == "1",
         )

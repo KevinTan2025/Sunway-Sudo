@@ -79,7 +79,11 @@ class Queue:
                 "SELECT * FROM jobs WHERE release_id = ? AND state IN ('queued', 'running', 'retry_wait')",
                 (release_id,),
             ).fetchone()
-            connection.execute("UPDATE releases SET detected_at = ? WHERE id = ?", (stamp, release_id))
+            connection.execute(
+                "UPDATE releases SET detected_at = ?, observed_fingerprint = ? "
+                "WHERE id = ? AND (observed_fingerprint IS NULL OR observed_fingerprint != ?)",
+                (stamp, fingerprint, release_id, fingerprint),
+            )
             if active and active["state"] == "running":
                 if active["fingerprint"] == fingerprint or (existing and existing["state"] != "superseded"):
                     connection.execute(

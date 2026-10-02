@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 from typing import Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS packages (
@@ -83,7 +83,34 @@ CREATE TABLE IF NOT EXISTS alerts (
     resolved_at REAL,
     details TEXT
 );
+CREATE TABLE IF NOT EXISTS alert_events (
+    id INTEGER PRIMARY KEY,
+    alert_id INTEGER NOT NULL REFERENCES alerts(id),
+    event TEXT NOT NULL CHECK (event IN ('raised', 'acknowledged', 'resolved', 'reopened', 'escalated')),
+    occurred_at REAL NOT NULL,
+    actor TEXT
+);
+CREATE TABLE IF NOT EXISTS monitor_observations (
+    fingerprint TEXT PRIMARY KEY,
+    code TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    release_id TEXT REFERENCES releases(id),
+    outcome TEXT NOT NULL CHECK (outcome IN ('healthy', 'unhealthy', 'unknown')),
+    observed_at REAL NOT NULL,
+    provenance TEXT NOT NULL CHECK (provenance IN ('runtime', 'fixture', 'unobserved')),
+    data TEXT
+);
 """
+
+ALERT_COLUMNS = {
+    "subject": "TEXT NOT NULL DEFAULT ''",
+    "acknowledged_at": "REAL",
+    "acknowledged_by": "TEXT",
+    "occurrences": "INTEGER NOT NULL DEFAULT 1 CHECK (occurrences >= 1)",
+    "reopened_count": "INTEGER NOT NULL DEFAULT 0 CHECK (reopened_count >= 0)",
+    "provenance": "TEXT NOT NULL DEFAULT 'unobserved' CHECK (provenance IN ('runtime', 'fixture', 'unobserved'))",
+}
+RELEASE_COLUMNS = {"observed_fingerprint": "TEXT", "published_fingerprint": "TEXT"}
 
 
 @contextmanager
@@ -119,11 +146,20 @@ def initialize(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with connect(path) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, SCHEMA_VERSION):
+        if version not in (0, 1, SCHEMA_VERSION):
             raise RuntimeError("Unsupported database schema version")
         connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
         try:
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(alerts)")}
+            for name, definition in ALERT_COLUMNS.items():
+                if name not in columns:
+                    connection.execute(f"ALTER TABLE alerts ADD COLUMN {name} {definition}")
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(releases)")}
+            for name, definition in RELEASE_COLUMNS.items():
+                if name not in columns:
+                    connection.execute(f"ALTER TABLE releases ADD COLUMN {name} {definition}")
+            connection.execute("CREATE INDEX IF NOT EXISTS alerts_lifecycle ON alerts (resolved_at, acknowledged_at, last_seen)")
             for distribution, versions in (("Ubuntu", ("22.04", "24.04", "26.04")),
                                            ("Debian", ("11", "12", "13"))):
                 for version_name in versions:
@@ -150,9 +186,11 @@ def check_schema(connection: sqlite3.Connection) -> None:
     if connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
         raise RuntimeError("Unsupported database schema version")
     connection.execute("SELECT id, health FROM packages LIMIT 1").fetchone()
-    connection.execute("SELECT id, state, provenance FROM releases LIMIT 1").fetchone()
+    connection.execute("SELECT id, state, provenance, observed_fingerprint, published_fingerprint FROM releases LIMIT 1").fetchone()
     connection.execute("SELECT id, state, lease_token FROM jobs LIMIT 1").fetchone()
-    connection.execute("SELECT id, code FROM alerts LIMIT 1").fetchone()
+    connection.execute("SELECT id, code, acknowledged_at FROM alerts LIMIT 1").fetchone()
+    connection.execute("SELECT fingerprint, outcome FROM monitor_observations LIMIT 1").fetchone()
+    connection.execute("SELECT alert_id, event FROM alert_events LIMIT 1").fetchone()
 
 
 def ready(path: Path) -> bool:

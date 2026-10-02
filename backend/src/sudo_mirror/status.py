@@ -1,11 +1,13 @@
 """Public status projections; internal diagnostics never leave this boundary."""
 
-from datetime import datetime, timezone
 import time
 from urllib.parse import urlsplit
 
 from .config import Settings
 from .database import check_schema, connect
+from .alerts import list_public
+from .monitor import storage_snapshot
+from .timestamps import utc
 
 WARNINGS = {
     "not_configured": "Mirror synchronization is not configured.",
@@ -14,21 +16,6 @@ WARNINGS = {
     "publication_unverified": "No verified publication has been recorded for this work.",
     "delayed": "An observed update has not been published within four hours.",
 }
-ALERT_MESSAGES = {
-    "synchronization_failed": "Mirror synchronization requires attention.",
-    "disk_low": "Available mirror storage is below its configured threshold.",
-    "upstream_check_failed": "The upstream metadata check requires attention.",
-    "integrity_failed": "An integrity check failed; the candidate was not published.",
-    "service_unavailable": "A monitored service is unavailable.",
-}
-
-
-def utc(value: float | None) -> str | None:
-    if value is None:
-        return None
-    return datetime.fromtimestamp(value, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
-
-
 def public_url(value: str | None, settings: Settings) -> str | None:
     if value is None or settings.public_base_url is None:
         return None
@@ -90,19 +77,14 @@ def build_status(settings: Settings, *, now: float | None = None) -> dict:
                 "queued_at": utc(row["queued_at"]), "bytes": row["bytes"],
                 "warning": WARNINGS.get(row["warning_code"]), "provenance": row["provenance"],
             })
-        alerts = [{
-            "id": row["id"], "fingerprint": row["fingerprint"], "severity": row["severity"],
-            "code": row["code"], "release_id": row["release_id"],
-            "message": ALERT_MESSAGES.get(row["code"], "An operational condition requires attention."),
-            "first_seen": utc(row["first_seen"]), "last_seen": utc(row["last_seen"]),
-            "resolved": row["resolved_at"] is not None, "resolved_at": utc(row["resolved_at"]),
-        } for row in connection.execute("SELECT * FROM alerts ORDER BY last_seen DESC, id DESC LIMIT 100")]
+        alerts = list_public(connection)
+        storage_total, storage_free = storage_snapshot(connection, now=stamp)
     return {
         "environment": settings.environment, "generated_at": utc(stamp),
         "version": {"version": settings.version, "commit": settings.commit},
         "summary": {"package_state": _package_summary(packages), "iso_state": _iso_summary(releases)},
         "packages": packages, "releases": releases,
         "stats": {"download_bytes": None, "cache_hit_ratio": None,
-                  "storage_total_bytes": None, "storage_free_bytes": None},
+                  "storage_total_bytes": storage_total, "storage_free_bytes": storage_free},
         "alerts": alerts,
     }
