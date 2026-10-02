@@ -14,6 +14,15 @@ function snapshot() {
   }
 }
 const response = (data: unknown) => Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => data } as Response)
+function measurements() {
+  return {
+    state: 'observed', generated_at: '2026-10-02T06:00:00Z', window_start: '2026-10-01T06:00:00Z', window_seconds: 86400,
+    sources: {
+      nginx: { state: 'observed', coverage: 'partial_log_window', last_event_at: '2026-10-02T05:59:00Z', download_bytes: 1024 },
+      acng: { state: 'observed', coverage: 'bounded_log_window', last_event_at: '2026-10-02T05:58:00Z', cache_hit_ratio: 0.5, cache_hit_ratio_basis: 'acng_log_request_efficiency_estimate' },
+    },
+  }
+}
 let wrapper: VueWrapper | undefined
 beforeEach(() => {
   vi.useFakeTimers()
@@ -23,6 +32,61 @@ beforeEach(() => {
 afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('development dashboard API behavior', () => {
+  it('shows source-specific measurements with their requested window and incomplete coverage', async () => {
+    const data = { ...snapshot(), metrics: measurements() }
+    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)))
+    wrapper = mount(App)
+    await flushPromises()
+    const cards = wrapper.findAll('.metric-card')
+    expect(cards[0].text()).toContain('1 KiB')
+    expect(cards[1].text()).toContain('ACNG request efficiency')
+    expect(cards[1].text()).toContain('50%')
+    expect(wrapper.find('.measurement-context').text()).toContain('2026-10-01 06:00:00 UTC')
+    expect(wrapper.find('.measurement-context').text()).toContain('Partial log window; coverage is incomplete')
+    expect(wrapper.find('.measurement-context').text()).toContain('continuity is not verified')
+    expect(wrapper.find('.measurement-context').text()).toContain('not a measured hit rate for individual requests')
+    expect(wrapper.find('.measurement-context').text()).toContain('include local metadata probes')
+  })
+  it('does not display a percentage with an unknown measurement basis', async () => {
+    const measured = measurements()
+    measured.sources.acng.cache_hit_ratio_basis = 'undocumented_counter'
+    const data = { ...snapshot(), metrics: measured }
+    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)))
+    wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.findAll('.metric-card')[1].text()).toContain('Not measured')
+    expect(wrapper.findAll('.metric-card')[0].text()).toContain('1 KiB')
+  })
+  it('suppresses stale collector values even inside a fresh API response', async () => {
+    const data = { ...snapshot(), metrics: { ...measurements(), state: 'stale' } }
+    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)))
+    wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.findAll('.metric-card')[0].text()).toContain('Not measured')
+    expect(wrapper.findAll('.metric-card')[1].text()).toContain('Not measured')
+    expect(wrapper.find('.measurement-context').text()).toContain('Collection stale')
+  })
+  it('keeps legacy unqualified totals hidden and reports absent measurement context', async () => {
+    const data = { ...snapshot(), stats: { ...snapshot().stats, download_bytes: 123456, cache_hit_ratio: 0.8 } }
+    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)))
+    wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.findAll('.metric-card')[0].text()).toContain('Not measured')
+    expect(wrapper.findAll('.metric-card')[1].text()).toContain('Not measured')
+    expect(wrapper.find('.measurement-context').text()).toContain('coverage have not been reported')
+  })
+  it('distinguishes a recorded zero-byte sample from an empty log window', async () => {
+    const measured = measurements()
+    measured.sources.nginx.download_bytes = 0
+    measured.sources.acng.state = 'no_samples'
+    const data = { ...snapshot(), metrics: measured }
+    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)))
+    wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.findAll('.metric-card')[0].text()).toContain('0 B')
+    expect(wrapper.findAll('.metric-card')[1].text()).toContain('Not measured')
+    expect(wrapper.find('.measurement-context').text()).toContain('traffic is unknown')
+  })
   it('renders real unconfigured entries without fabricated health, downloads or statistics', async () => {
     vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? snapshot().version : snapshot())))
     wrapper = mount(App)
