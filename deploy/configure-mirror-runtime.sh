@@ -5,6 +5,7 @@ umask 027
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [[ $EUID == 0 && $# == 1 && ( $1 == --apply || $1 == --activate ) ]] || die 'Usage: configure-mirror-runtime.sh --apply|--activate as root'
 ip -4 -o addr show scope global | grep -Fq ' 45.77.174.139/' || die 'Expected development host is missing.'
+[[ -f /etc/sudo-mirror/app.env && ! -L /etc/sudo-mirror/app.env ]] || die 'Configure the application environment before mirror storage.'
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 exec 9>/run/lock/sudo-mirror-runtime.lock
 flock -n 9 || die 'Another runtime configuration is running.'
@@ -104,4 +105,30 @@ nginx -t
 systemctl daemon-reload
 systemd-analyze verify /etc/systemd/system/sudo-packages.service /etc/systemd/system/sudo-metrics.service /etc/systemd/system/sudo-iso-*.service "$mount_unit"
 systemctl reload nginx.service
+exec 8>/run/lock/sudo-app-environment.lock
+flock -x 8
+python3 - <<'PY'
+import os
+from pathlib import Path
+import stat
+import tempfile
+path = Path('/etc/sudo-mirror/app.env')
+with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as stream:
+    identity = os.fstat(stream.fileno())
+    if not stat.S_ISREG(identity.st_mode) or identity.st_uid != 0:
+        raise SystemExit('Application environment must be a root-owned regular file.')
+    lines = [line for line in stream.read().splitlines() if line.split('=', 1)[0].strip() != 'SUDO_ISO_STORAGE_REQUIRED']
+descriptor, temporary = tempfile.mkstemp(prefix='.iso-storage-policy-', dir=path.parent)
+try:
+    with os.fdopen(descriptor, 'w') as stream:
+        os.fchown(stream.fileno(), identity.st_uid, identity.st_gid)
+        os.fchmod(stream.fileno(), 0o640)
+        stream.write('\n'.join([*lines, 'SUDO_ISO_STORAGE_REQUIRED=1']) + '\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+PY
 printf 'Bounded ISO storage and runtime units staged. Activate after releasing schema 3.\n'

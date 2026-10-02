@@ -13,6 +13,7 @@ for command in flock stat findmnt mountpoint fallocate mkfs.ext4 blkid losetup s
 done
 [[ -x /usr/sbin/apt-cacher-ng && -x /usr/lib/apt-cacher-ng/acngtool ]] || die 'Install apt-cacher-ng while its vendor service is masked before running this script.'
 getent passwd apt-cacher-ng >/dev/null || die 'Package account is missing.'
+[[ -f /etc/sudo-mirror/app.env && ! -L /etc/sudo-mirror/app.env ]] || die 'Configure the application environment before APT storage.'
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 image_dir=/var/lib/sudo-storage
 image=$image_dir/apt-cache.ext4
@@ -155,5 +156,32 @@ for attempt in {1..20}; do
     sleep 1
 done
 [[ $ready == 1 ]] || die 'APT daemon did not bind its loopback listener; inspect its journal.'
+exec 8>/run/lock/sudo-app-environment.lock
+flock -x 8
+cp -a -- /etc/sudo-mirror/app.env "$backup/app.env"
+python3 - <<'PY'
+import os
+from pathlib import Path
+import stat
+import tempfile
+path = Path('/etc/sudo-mirror/app.env')
+with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW)) as stream:
+    identity = os.fstat(stream.fileno())
+    if not stat.S_ISREG(identity.st_mode) or identity.st_uid != 0:
+        raise SystemExit('Application environment must be a root-owned regular file.')
+    lines = [line for line in stream.read().splitlines() if line.split('=', 1)[0].strip() != 'SUDO_APT_STORAGE_REQUIRED']
+descriptor, temporary = tempfile.mkstemp(prefix='.apt-storage-policy-', dir=path.parent)
+try:
+    with os.fdopen(descriptor, 'w') as stream:
+        os.fchown(stream.fileno(), identity.st_uid, identity.st_gid)
+        os.fchmod(stream.fileno(), 0o640)
+        stream.write('\n'.join([*lines, 'SUDO_APT_STORAGE_REQUIRED=1']) + '\n')
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+finally:
+    if os.path.exists(temporary):
+        os.unlink(temporary)
+PY
 printf 'Private APT cache configured. Backup: %s\n' "$backup"
 printf 'Nginx routes are staged under sudo-routes. Validate the application server include with nginx -t, then reload centrally.\n'

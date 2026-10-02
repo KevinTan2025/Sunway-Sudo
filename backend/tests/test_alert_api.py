@@ -68,3 +68,26 @@ def test_missing_or_recovered_alert_is_not_acknowledged(db_path, alert_id):
         assert client.post(f"/api/v1/alerts/{alert_id}/acknowledge", json={}, headers=HEADERS).status_code == 409
         assert client.get("/api/v1/alerts?state=invalid").status_code == 422
         assert client.get("/api/v1/alerts?limit=501").status_code == 422
+
+
+def test_required_storage_mount_failure_is_publicly_clear_and_does_not_mutate_release(db_path):
+    from sudo_mirror.database import connect, transaction
+    from sudo_mirror.monitor import Monitor
+    import time
+    with transaction(db_path) as connection:
+        connection.execute("UPDATE releases SET state='UP_TO_DATE',download_url=?,checksum_url=?,signature_url=?",
+                           (ORIGIN + "/image.iso", ORIGIN + "/SHA256SUMS", ORIGIN + "/SHA256SUMS.gpg"))
+    Monitor(db_path).storage_mount("mirror-storage", False, observed_at=time.time())
+    app = create_app(Settings(db_path, public_base_url=ORIGIN, iso_storage_required=True))
+    with TestClient(app) as client:
+        response = client.get("/api/v1/status")
+        assert response.status_code == 200
+        body = response.json()
+        assert {row["state"] for row in body["releases"]} == {"unknown"}
+        assert all(row["download_url"] is None for row in body["releases"])
+        assert all("storage is unavailable" in row["warning"] for row in body["releases"])
+        assert body["alerts"][0]["code"] == "storage_unavailable"
+        assert "Restore" in body["alerts"][0]["message"]
+        assert str(db_path.parent) not in response.text
+    with connect(db_path, readonly=True) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM releases WHERE state='UP_TO_DATE' AND download_url IS NOT NULL").fetchone()[0] == 9

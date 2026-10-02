@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -10,6 +11,24 @@ import subprocess
 from .alerts import AlertStore, STORAGE_LABELS
 from .database import check_schema, connect
 from .timestamps import timestamp
+
+
+def required_mount_usage(path: Path) -> tuple[int, int]:
+    """Read the exact mounted directory, never its fallback parent filesystem."""
+    path = Path(path)
+    if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_mount():
+        raise OSError("Required mount is unavailable")
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        identity = os.fstat(descriptor)
+        usage = os.fstatvfs(descriptor)
+        current = path.stat()
+        if (not path.is_mount() or path.resolve(strict=True) != path
+                or (identity.st_dev, identity.st_ino) != (current.st_dev, current.st_ino)):
+            raise OSError("Required mount changed during observation")
+        return usage.f_blocks * usage.f_frsize, usage.f_bavail * usage.f_frsize
+    finally:
+        os.close(descriptor)
 
 
 @dataclass(frozen=True)
@@ -37,6 +56,14 @@ class Monitor:
                                    outcome="unknown" if available is None else "healthy" if available else "unhealthy",
                                    provenance=provenance, observed_at=observed_at,
                                    data={"available": available})
+
+    def storage_mount(self, subject: str, available: bool | None, *, observed_at: float | None = None) -> int | None:
+        if subject not in STORAGE_LABELS or (available is not None and type(available) is not bool):
+            raise ValueError("Use a fixed storage identity and an observed mount status")
+        return self.alerts.observe(code="storage_unavailable", subject=subject, severity="critical",
+                                   outcome="unknown" if available is None else "healthy" if available else "unhealthy",
+                                   observed_at=observed_at, provenance="runtime",
+                                   data={"required_mount": True, "available": available})
 
     def storage(self, *, total_bytes: int | None, free_bytes: int | None,
                 thresholds: StorageThresholds = StorageThresholds(),
@@ -117,7 +144,12 @@ class Monitor:
     def collect_once(self, *, services: tuple[str, ...] = (), disk_path: Path | None = None,
                      thresholds: StorageThresholds = StorageThresholds(), system_disk_path: Path | None = None,
                      apt_disk_path: Path | None = None, system_thresholds: StorageThresholds = StorageThresholds(),
-                     apt_thresholds: StorageThresholds = StorageThresholds()) -> dict:
+                     apt_thresholds: StorageThresholds = StorageThresholds(), disk_require_mount: bool = False,
+                     apt_disk_require_mount: bool = False) -> dict:
+        if type(disk_require_mount) is not bool or type(apt_disk_require_mount) is not bool:
+            raise ValueError("Mount requirements must be explicit booleans")
+        if (disk_require_mount and disk_path is None) or (apt_disk_require_mount and apt_disk_path is None):
+            raise ValueError("A required mount needs an explicit path")
         stamp = timestamp()
         collected = {}
         for unit in services:
@@ -136,19 +168,45 @@ class Monitor:
                 pass
             self.service(unit, available, observed_at=stamp)
             collected[unit] = "unknown" if available is None else "available" if available else "unavailable"
-        for path, subject, limits, label in ((disk_path, "mirror-storage", thresholds, "storage"),
-                                            (system_disk_path, "system-storage", system_thresholds, "system-storage"),
-                                            (apt_disk_path, "apt-cache", apt_thresholds, "apt-cache")):
+        for path, subject, limits, label, required in ((disk_path, "mirror-storage", thresholds, "storage", disk_require_mount),
+                                            (system_disk_path, "system-storage", system_thresholds, "system-storage", False),
+                                            (apt_disk_path, "apt-cache", apt_thresholds, "apt-cache", apt_disk_require_mount)):
             if path is None:
                 continue
             try:
-                usage = shutil.disk_usage(path)
-                total, free = usage.total, usage.free
+                if required:
+                    total, free = required_mount_usage(path)
+                else:
+                    usage = shutil.disk_usage(path)
+                    total, free = usage.total, usage.free
             except OSError:
                 total, free = None, None
+            if required:
+                self.storage_mount(subject, total is not None, observed_at=stamp)
             self.storage(total_bytes=total, free_bytes=free, thresholds=limits, observed_at=stamp, subject=subject)
-            collected[label] = "observed" if total is not None else "unknown"
+            collected[label] = "observed" if total is not None else "unavailable" if required else "unknown"
         return {"collected": collected, "synchronization_rules_evaluated": self.synchronization(observed_at=stamp)}
+
+
+def storage_mount_state(connection, subject: str, *, now: float, max_age: float = 180) -> str:
+    """Required targets fail closed until a fresh, real mount observation exists."""
+    row = connection.execute(
+        "SELECT outcome,observed_at,data FROM monitor_observations "
+        "WHERE code='storage_unavailable' AND subject=? AND provenance='runtime'", (subject,),
+    ).fetchone()
+    if row is None or not 0 <= now - row["observed_at"] <= max_age:
+        return "unknown"
+    try:
+        data = json.loads(row["data"])
+        if data.get("required_mount") is not True:
+            return "unknown"
+        if row["outcome"] == "healthy" and data.get("available") is True:
+            return "available"
+        if row["outcome"] == "unhealthy" and data.get("available") is False:
+            return "unavailable"
+    except (TypeError, ValueError, AttributeError):
+        pass
+    return "unknown"
 
 
 def storage_snapshot(connection, *, now: float, max_age: float = 180) -> tuple[int | None, int | None]:
