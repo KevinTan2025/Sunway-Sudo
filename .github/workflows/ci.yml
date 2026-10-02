@@ -69,8 +69,15 @@ jobs:
           BUILD_VERSION: ${{ steps.identity.outputs.version }}
         run: |
           python -m pip wheel --wheel-dir artifacts/wheels -r backend/requirements.txt
-          python -m pip wheel --no-deps --no-build-isolation --wheel-dir artifacts/wheels backend
+          python -m pip wheel --no-deps --no-build-isolation --wheel-dir artifacts/wheels ./backend
           python scripts/build_release.py --commit "$BUILD_COMMIT" --version "$BUILD_VERSION" --run-id "$GITHUB_RUN_ID"
+      - name: Verify offline application installation
+        run: |
+          python -m venv artifacts/smoke
+          artifacts/smoke/bin/python -m pip install --no-index --no-deps --find-links artifacts/wheels -r backend/requirements.txt artifacts/wheels/sudo_mirror-*.whl
+          artifacts/smoke/bin/python -m pip check
+          SUDO_DB_PATH="$RUNNER_TEMP/package-smoke.sqlite3" artifacts/smoke/bin/python -m sudo_mirror init-db
+          SUDO_DB_PATH="$RUNNER_TEMP/package-smoke.sqlite3" artifacts/smoke/bin/python -m sudo_mirror status
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ steps.identity.outputs.artifact_name }}
