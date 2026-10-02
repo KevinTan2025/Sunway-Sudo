@@ -60,6 +60,11 @@ else
     temporary=
 fi
 chmod 0600 "$image"
+allocated=$(( $(stat -c %b "$image") * 512 ))
+missing=$(( size > allocated ? size - allocated : 0 ))
+free_bytes=$(df --output=avail -B1 "$image_dir" | tail -n 1 | tr -d ' ')
+(( free_bytes >= missing + 2147483648 )) || die 'ISO backing allocation would consume the 2 GiB system reserve.'
+fallocate -l "$size" "$image"
 if ! mountpoint -q /srv/mirror; then
     # Existing empty directories are retained underneath, but neither the app nor
     # Nginx can traverse them if the bounded filesystem disappears.
