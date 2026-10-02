@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import StateBadge from './StateBadge.vue'
+import AlertCenter from './AlertCenter.vue'
 import { formatBytes, formatTime, isFixture, publishedLinks, safeUrl } from './status'
 import { useStatus } from './useStatus'
 
@@ -21,7 +22,7 @@ const metrics = computed(() => [
   <header class="site-header">
     <div class="header-inner">
       <a class="brand" href="#main" aria-label="SUDO home"><span class="brand-mark" aria-hidden="true">S/</span><span>SUDO<span class="brand-subtitle">Open source distribution</span></span></a>
-      <nav aria-label="Main navigation"><a href="#packages">Packages</a><a href="#releases">ISO images</a><a href="#guidance">Get started</a></nav>
+      <nav aria-label="Main navigation"><a href="#packages">Packages</a><a href="#releases">ISO images</a><a href="#alerts">Alerts</a><a href="#guidance">Get started</a></nav>
       <span class="environment-badge"><span aria-hidden="true"></span>Development</span>
     </div>
   </header>
@@ -48,7 +49,7 @@ const metrics = computed(() => [
     <section class="metrics" aria-label="Measured statistics" :class="{ 'stale-data': stale }"><article v-for="metric in metrics" :key="metric.label" class="metric-card"><p class="small-label">{{ metric.label }}</p><p class="metric-value">{{ metric.value }}</p><p class="metric-description">{{ metric.description }}</p></article></section>
     <p class="measurement-note">Unreported measurements remain “Not measured”; they are not counted as zero. All times are UTC.</p>
 
-    <section v-if="data?.alerts.length" class="alerts-section" aria-labelledby="alerts-title"><h2 id="alerts-title">Service notices</h2><ul class="alert-list"><li v-for="(alert, index) in data.alerts" :key="index"><span class="small-label">{{ alert.severity }}</span><p>{{ alert.message }}</p></li></ul></section>
+    <AlertCenter />
 
     <section id="packages" class="data-section" aria-labelledby="packages-title">
       <div class="section-heading"><div><p class="eyebrow">01 / On-demand delivery</p><h2 id="packages-title">Package cache</h2><p>Supported routes and their health. A working cache does not mean a complete archive is stored locally.</p></div><span class="section-count">{{ data ? `${data.packages.length} package entries` : 'Awaiting report' }}</span></div>

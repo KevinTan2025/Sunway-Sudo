@@ -2,6 +2,8 @@ import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.vue'
 
+vi.mock('../src/AlertCenter.vue', () => ({ default: { template: '<section aria-label="Alert center stub"></section>' } }))
+
 function snapshot() {
   return {
     environment: 'development', generated_at: new Date().toISOString(), version: { version: '0.1.0-dev.1', commit: 'a'.repeat(40) },
