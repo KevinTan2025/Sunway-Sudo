@@ -4,6 +4,8 @@ import StateBadge from './StateBadge.vue'
 import AlertCenter from './AlertCenter.vue'
 import PackageGuide from './PackageGuide.vue'
 import TrafficHistory from './TrafficHistory.vue'
+import FileBrowser from './FileBrowser.vue'
+import { directoryPath } from './browse'
 import {
   formatBytes,
   formatTime,
@@ -14,8 +16,17 @@ import {
 } from './status'
 import { useStatus } from './useStatus'
 
-const { data, version, loading, error, versionError, paused, observedAt, stale, refresh } =
-  useStatus()
+const browsePath = directoryPath(window.location.pathname)
+const status = browsePath === null ? useStatus() : null
+const data = computed(() => status?.data.value ?? null)
+const version = computed(() => status?.version.value ?? null)
+const loading = computed(() => status?.loading.value ?? false)
+const error = computed(() => status?.error.value ?? '')
+const versionError = computed(() => status?.versionError.value ?? false)
+const paused = computed(() => status?.paused.value ?? false)
+const observedAt = computed(() => status?.observedAt.value ?? null)
+const stale = computed(() => status?.stale.value ?? false)
+const refresh = () => status?.refresh()
 const currentVersion = computed(() => version.value || data.value?.version)
 const observation = computed(() => data.value?.metrics)
 const usableMeasurements = computed(
@@ -89,20 +100,23 @@ const metrics = computed(() => [
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="site-header">
     <div class="header-inner">
-      <a class="brand" href="#main" aria-label="SUDO home"
+      <a class="brand" href="/" aria-label="SUDO home"
         ><span class="brand-mark" aria-hidden="true">S/</span
         ><span>SUDO<span class="brand-subtitle">Open source distribution</span></span></a
       >
       <nav aria-label="Main navigation">
-        <a href="#packages">Packages</a><a href="#releases">ISO images</a
-        ><a href="#alerts">Alerts</a><a href="#history">History</a
-        ><a href="#guidance">Get started</a>
+        <a href="/#packages">Packages</a><a href="/#releases">ISO images</a
+        ><a href="/files/">Browse files</a><a href="/#alerts">Alerts</a
+        ><a href="/#history">History</a><a href="/#guidance">Get started</a>
       </nav>
       <span class="environment-badge"><span aria-hidden="true"></span>Development</span>
     </div>
   </header>
 
-  <main id="main" tabindex="-1">
+  <main v-if="browsePath !== null" id="main" tabindex="-1">
+    <FileBrowser :path="browsePath" />
+  </main>
+  <main v-else id="main" tabindex="-1">
     <section class="hero" aria-labelledby="page-title">
       <div class="hero-text">
         <p class="eyebrow">Service overview</p>
@@ -491,8 +505,9 @@ const metrics = computed(() => [
       </div>
       <p class="privacy-note">
         Traffic statistics use aggregate request counts and byte totals. Download access logs omit
-        client IP addresses and requested paths. Restricted Nginx error logs may include connection
-        details; they rotate daily with six retained archives.
+        client IP addresses and requested paths. Request error logs are discarded because they can
+        include client identifiers. Anonymous HTTP status counts and service startup diagnostics
+        remain available.
       </p>
       <PackageGuide :packages="data?.packages || []" :stale="stale || !!error" />
     </section>
@@ -500,7 +515,7 @@ const metrics = computed(() => [
 
   <footer class="site-footer">
     <div>
-      <a class="footer-brand" href="#main">SUDO<span aria-hidden="true"> / </span></a>
+      <a class="footer-brand" href="/">SUDO<span aria-hidden="true"> / </span></a>
       <p>
         A student-operated mirror project for university network environments.<br />Development
         service · Best effort · No SLA<br /><a
@@ -512,8 +527,9 @@ const metrics = computed(() => [
       </p>
     </div>
     <p class="footer-note">
-      This is not an official university mirror.<br /><span v-if="data"
-        >API snapshot: {{ formatTime(data.generated_at) }}</span
+      This is not an official university mirror.<br /><span v-if="browsePath !== null"
+        >Directory information is supplied by the browsing API.</span
+      ><span v-else-if="data">API snapshot: {{ formatTime(data.generated_at) }}</span
       ><span v-else>No API snapshot received.</span>
     </p>
   </footer>

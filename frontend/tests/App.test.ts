@@ -96,9 +96,36 @@ afterEach(() => {
   wrapper = undefined
   vi.useRealTimers()
   vi.unstubAllGlobals()
+  window.history.replaceState({}, '', '/')
 })
 
 describe('development dashboard API behavior', () => {
+  it('opens the root file index without starting dashboard polling', async () => {
+    window.history.replaceState({}, '', '/files/')
+    const fetch = vi.fn((_path: string, _options?: RequestInit) =>
+      response({
+        path: '/',
+        parent: null,
+        kind: 'root',
+        observed_at: null,
+        entries: [],
+        total: 0,
+        offset: 0,
+        limit: 200,
+        has_more: false,
+        notice: 'Supported repositories.',
+      }),
+    )
+    vi.stubGlobal('fetch', fetch)
+    wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.get('h1').text()).toBe('Index of /')
+    expect(wrapper.find('a[href="/files/"]').exists()).toBe(true)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(fetch.mock.calls[0][0]).toBe('/api/v1/browse?path=%2F&offset=0&limit=200')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(fetch).toHaveBeenCalledTimes(1)
+  })
   it('shows source-specific measurements with their requested window and incomplete coverage', async () => {
     const data = { ...snapshot(), metrics: measurements() }
     vi.stubGlobal(

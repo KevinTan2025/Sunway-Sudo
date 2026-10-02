@@ -1165,7 +1165,123 @@ td a {
 .history-metrics {
   margin-top: 18px;
 }
+.traffic-history table {
+  min-width: 740px;
+}
 .traffic-history :is(select, input, summary):focus-visible {
   outline: 3px solid #ca7629;
   outline-offset: 4px;
+}
+
+.file-browser {
+  padding: 34px 0 56px;
+  min-height: 62vh;
+}
+.directory-breadcrumbs ol {
+  list-style: none;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0;
+  margin: 0 0 26px;
+  font-size: 0.85rem;
+}
+.directory-breadcrumbs li + li::before {
+  content: '/';
+  color: #51674f;
+  margin-right: 8px;
+}
+.directory-breadcrumbs [aria-current='page'] {
+  color: #17313c;
+  font-weight: 600;
+  text-decoration: none;
+}
+.directory-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 20px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+.directory-heading h1 {
+  font-size: clamp(1.6rem, 3.5vw, 2.4rem);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+.directory-heading h1 span,
+.directory-table th {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  letter-spacing: normal;
+}
+.directory-scope,
+.directory-notice,
+.directory-feedback,
+.directory-observed,
+.directory-back {
+  color: #425c4c;
+  font-size: 0.86rem;
+  line-height: 1.7;
+  margin: 14px 0;
+  max-width: 960px;
+}
+.directory-table {
+  margin-top: 20px;
+}
+.directory-table table {
+  min-width: 650px;
+}
+.directory-table th,
+.directory-table td {
+  padding: 13px 18px;
+}
+.directory-table th:first-child {
+  width: 60%;
+}
+.directory-table tbody th {
+  font-weight: 400;
+  overflow-wrap: anywhere;
+}
+.directory-table td {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.directory-table tbody tr:hover {
+  background: #edf3eb;
+}
+.entry-kind {
+  display: inline-block;
+  width: 24px;
+  color: #58755e;
+}
+.directory-empty {
+  text-align: center;
+}
+.directory-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin: 18px 0;
+  color: #425c4c;
+  font-size: 0.82rem;
+}
+.directory-pagination nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.directory-pagination button {
+  padding: 9px 13px;
+  background: #fcfcf9;
+  color: #17313c;
+  border: 1px solid #9aac9a;
+  border-radius: 5px;
+}
+.directory-pagination button:disabled {
+  cursor: default;
+}
+.directory-observed {
+  font-size: 0.75rem;
 }

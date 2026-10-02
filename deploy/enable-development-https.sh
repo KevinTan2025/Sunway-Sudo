@@ -36,7 +36,7 @@ site_digest=$(sha256sum "$site"); site_digest=${site_digest%% *}
 # interrupted ACME setup. A marker alone never permits overwriting app routes.
 if [[ "$existing_tls" == no ]]; then
     case "$site_digest" in
-        a4504d2b972f279b670677acda9e285dec3a07ffa2513e6ddc8ede4181350136|583e4caaa044fe2d4e63833215072e1d69479dffe165c58491d96421ae4c29b5) ;;
+        a4504d2b972f279b670677acda9e285dec3a07ffa2513e6ddc8ede4181350136|583e4caaa044fe2d4e63833215072e1d69479dffe165c58491d96421ae4c29b5|7b09b839bb81911c02899df352ecd40b5a857d330ce4d6e0d7011603121c05d5|71050e3dbcda47f0f0ed81b621a7680ecbc1aad617d08379a01232e221dbc6fe) ;;
         *) die 'Non-TLS site differs from the reviewed baseline; preserve it and review the migration.' ;;
     esac
 fi
@@ -100,7 +100,8 @@ server {
     listen [::]:80 default_server;
     server_name _;
     access_log /var/log/sudo-development/access.log sudo_development;
-    error_log /var/log/sudo-development/error.log warn;
+    # Request errors may contain client identifiers; keep anonymous status counts only.
+    error_log /dev/null warn;
     return 444;
 }
 server {
@@ -109,7 +110,8 @@ server {
     server_name dev.sudo.kevin.moe;
     server_tokens off;
     access_log /var/log/sudo-development/access.log sudo_development;
-    error_log /var/log/sudo-development/error.log warn;
+    # Request errors may contain client identifiers; keep anonymous status counts only.
+    error_log /dev/null warn;
     location ^~ /.well-known/acme-challenge/ {
         root /var/lib/letsencrypt;
         default_type text/plain;
@@ -145,7 +147,8 @@ NGINX
     auth_basic "SUDO development";
     auth_basic_user_file /etc/nginx/sudo-development.htpasswd;
     access_log /var/log/sudo-development/access.log sudo_development;
-    error_log /var/log/sudo-development/error.log warn;
+    # Request errors may contain client identifiers; keep anonymous status counts only.
+    error_log /dev/null warn;
     add_header X-Content-Type-Options nosniff always;
     add_header X-Robots-Tag "noindex, nofollow" always;
     add_header Cache-Control "private, no-store" always;
@@ -164,7 +167,8 @@ server {
     ssl_protocols TLSv1.2 TLSv1.3;
     ssl_reject_handshake on;
     access_log /var/log/sudo-development/access.log sudo_development;
-    error_log /var/log/sudo-development/error.log warn;
+    # Request errors may contain client identifiers; keep anonymous status counts only.
+    error_log /dev/null warn;
     return 444;
 }
 NGINX
