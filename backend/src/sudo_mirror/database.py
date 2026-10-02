@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 from typing import Iterator
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS packages (
@@ -100,6 +100,54 @@ CREATE TABLE IF NOT EXISTS monitor_observations (
     provenance TEXT NOT NULL CHECK (provenance IN ('runtime', 'fixture', 'unobserved')),
     data TEXT
 );
+CREATE TABLE IF NOT EXISTS iso_candidates (
+    release_id TEXT NOT NULL REFERENCES releases(id),
+    fingerprint TEXT NOT NULL,
+    manifest BLOB NOT NULL,
+    signature BLOB NOT NULL,
+    signature_name TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    point_version TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    declared_bytes INTEGER NOT NULL CHECK (declared_bytes > 0),
+    source_url TEXT NOT NULL,
+    manifest_url TEXT NOT NULL,
+    signer_fingerprint TEXT NOT NULL,
+    provenance TEXT NOT NULL CHECK (provenance IN ('upstream', 'fixture')),
+    checked_at REAL NOT NULL,
+    PRIMARY KEY (release_id, fingerprint)
+);
+CREATE TABLE IF NOT EXISTS job_attempts (
+    id INTEGER PRIMARY KEY,
+    job_id INTEGER NOT NULL REFERENCES jobs(id),
+    lease_token TEXT NOT NULL UNIQUE,
+    started_at REAL NOT NULL,
+    transferred_at REAL,
+    verified_at REAL,
+    publishing_at REAL,
+    finished_at REAL,
+    outcome TEXT,
+    error_code TEXT,
+    engine TEXT
+);
+CREATE TABLE IF NOT EXISTS iso_publications (
+    id INTEGER PRIMARY KEY,
+    release_id TEXT NOT NULL REFERENCES releases(id),
+    fingerprint TEXT NOT NULL,
+    job_id INTEGER NOT NULL REFERENCES jobs(id),
+    lease_token TEXT NOT NULL,
+    directory_name TEXT NOT NULL,
+    previous_directory TEXT,
+    state TEXT NOT NULL CHECK (state IN ('prepared', 'committed', 'abandoned')),
+    verified_at REAL NOT NULL,
+    published_at REAL,
+    UNIQUE (release_id, fingerprint)
+);
+CREATE TABLE IF NOT EXISTS runtime_snapshots (
+    name TEXT PRIMARY KEY CHECK (name IN ('packages', 'metrics')),
+    observed_at REAL NOT NULL,
+    payload TEXT NOT NULL
+);
 """
 
 ALERT_COLUMNS = {
@@ -110,7 +158,8 @@ ALERT_COLUMNS = {
     "reopened_count": "INTEGER NOT NULL DEFAULT 0 CHECK (reopened_count >= 0)",
     "provenance": "TEXT NOT NULL DEFAULT 'unobserved' CHECK (provenance IN ('runtime', 'fixture', 'unobserved'))",
 }
-RELEASE_COLUMNS = {"observed_fingerprint": "TEXT", "published_fingerprint": "TEXT"}
+RELEASE_COLUMNS = {"observed_fingerprint": "TEXT", "published_fingerprint": "TEXT", "discovery_token": "TEXT",
+                   "transfer_enabled": "INTEGER NOT NULL DEFAULT 0 CHECK (transfer_enabled IN (0, 1))"}
 
 
 @contextmanager
@@ -146,7 +195,7 @@ def initialize(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with connect(path) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, SCHEMA_VERSION):
+        if version not in (0, 1, 2, SCHEMA_VERSION):
             raise RuntimeError("Unsupported database schema version")
         connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
@@ -191,6 +240,8 @@ def check_schema(connection: sqlite3.Connection) -> None:
     connection.execute("SELECT id, code, acknowledged_at FROM alerts LIMIT 1").fetchone()
     connection.execute("SELECT fingerprint, outcome FROM monitor_observations LIMIT 1").fetchone()
     connection.execute("SELECT alert_id, event FROM alert_events LIMIT 1").fetchone()
+    connection.execute("SELECT release_id, fingerprint FROM iso_candidates LIMIT 1").fetchone()
+    connection.execute("SELECT name, observed_at FROM runtime_snapshots LIMIT 1").fetchone()
 
 
 def ready(path: Path) -> bool:

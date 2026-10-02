@@ -4,6 +4,8 @@ from sudo_mirror.database import connect, transaction
 from sudo_mirror.monitor import Monitor, StorageThresholds
 from sudo_mirror.queue import Queue
 from sudo_mirror.status import build_status
+import json
+import pytest
 
 RELEASE = "ubuntu-24.04-desktop-amd64"
 
@@ -123,3 +125,51 @@ def test_sync_rule_reads_restored_active_job_instead_of_newest_historical_id(db_
     alert = AlertStore(db_path).public_list()["alerts"][0]
     assert alert["code"] == "synchronization_failed"
     assert alert["state"] == "open"
+
+
+def test_disabled_discovery_does_not_create_a_publication_delay_alert(db_path):
+    with transaction(db_path) as connection:
+        connection.execute("UPDATE releases SET observed_fingerprint=?,detected_at=100,last_successful_check=14500,"
+                           "warning_code='transfer_not_enabled',transfer_enabled=0 WHERE id=?", ("a" * 64, RELEASE))
+    Monitor(db_path).synchronization(observed_at=14501)
+    assert AlertStore(db_path).public_list()["alerts"] == []
+
+
+def test_two_missed_hourly_runs_alert_from_age_without_failure_counter(db_path):
+    with transaction(db_path) as connection:
+        connection.execute("UPDATE releases SET last_successful_check=100,consecutive_check_failures=0 WHERE id=?", (RELEASE,))
+    monitor = Monitor(db_path)
+    monitor.synchronization(observed_at=7299)
+    assert AlertStore(db_path).public_list()["alerts"] == []
+    monitor.synchronization(observed_at=7300)
+    alert = AlertStore(db_path).public_list()["alerts"][0]
+    assert alert["code"] == "upstream_check_failed" and alert["state"] == "open"
+    with transaction(db_path) as connection:
+        connection.execute("UPDATE releases SET last_successful_check=7400 WHERE id=?", (RELEASE,))
+    monitor.synchronization(observed_at=7401)
+    assert AlertStore(db_path).public_list()["alerts"][0]["state"] == "resolved"
+
+
+def test_storage_targets_are_independent_labeled_and_paths_remain_private(db_path):
+    limits = StorageThresholds(2**63, 0)
+    result = Monitor(db_path).collect_once(disk_path=db_path.parent, thresholds=limits,
+                                          system_disk_path=db_path.parent, system_thresholds=limits,
+                                          apt_disk_path=db_path.parent, apt_thresholds=limits)
+    assert result["collected"] == {"storage": "observed", "system-storage": "observed", "apt-cache": "observed"}
+    alerts = AlertStore(db_path).public_list()["alerts"]
+    assert len(alerts) == 3
+    assert len({row["fingerprint"] for row in alerts}) == 3
+    assert {row["message"].split(" is below")[0] for row in alerts} == {"ISO mirror storage", "System storage", "APT cache storage"}
+    assert str(db_path.parent) not in json.dumps(alerts)
+    assert build_status(Settings(db_path))["stats"]["storage_total_bytes"] > 0
+    with pytest.raises(ValueError):
+        Monitor(db_path).storage(total_bytes=100, free_bytes=50, subject="/private/path")
+
+
+def test_other_storage_targets_never_replace_public_mirror_capacity(db_path):
+    monitor = Monitor(db_path)
+    monitor.storage(total_bytes=1000, free_bytes=800, observed_at=100)
+    monitor.storage(total_bytes=2000, free_bytes=1500, observed_at=101, subject="system-storage")
+    monitor.storage(total_bytes=3000, free_bytes=2500, observed_at=101, subject="apt-cache")
+    stats = build_status(Settings(db_path), now=102)["stats"]
+    assert stats["storage_total_bytes"] == 1000 and stats["storage_free_bytes"] == 800
