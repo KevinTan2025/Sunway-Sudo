@@ -71,7 +71,7 @@ def rewrite_archive(path, *, member_change=None, extra=None):
 def test_archive_roundtrip_preserves_only_allowlisted_bytes(archive, contents):
     manifest, restored = recovery.validate_archive(archive, "ci-reduced", COMMIT)
     assert restored == contents
-    assert manifest["schema_version"] == 4
+    assert manifest["schema_version"] == 5
     assert "without_cached_or_published_content" in manifest["scope"]
 
 
@@ -141,6 +141,31 @@ def test_configuration_cannot_redirect_state_or_disable_proxy_boundary(contents,
 def test_configuration_accepts_explicit_storage_requirements(contents):
     contents["app.env"] += b"\nSUDO_ISO_STORAGE_REQUIRED=1\nSUDO_APT_STORAGE_REQUIRED=1\n"
     recovery.validate_configuration(contents, "ci-reduced")
+
+
+@pytest.mark.parametrize("interfaces", ["", "enp1s0", "eth0,eth1"])
+def test_configuration_accepts_bounded_network_interface_selection(contents, interfaces):
+    contents["app.env"] += f"\nSUDO_NETWORK_INTERFACES={interfaces}\n".encode()
+    recovery.validate_configuration(contents, "development")
+
+
+@pytest.mark.parametrize(
+    "interfaces",
+    [
+        "lo",
+        "eth0,lo",
+        "eth0,eth0",
+        "eth0,",
+        "../eth0",
+        "https://example.invalid",
+        "x" * 16,
+        ",".join(f"eth{i}" for i in range(9)),
+    ],
+)
+def test_configuration_rejects_invalid_or_double_counted_network_sources(contents, interfaces):
+    contents["app.env"] += f"\nSUDO_NETWORK_INTERFACES={interfaces}\n".encode()
+    with pytest.raises(recovery.RecoveryError, match="application_configuration_invalid"):
+        recovery.validate_configuration(contents, "development")
 
 
 def test_configuration_rejects_arbitrary_transfer_executable(contents):
@@ -249,7 +274,7 @@ def test_restore_keeps_queue_and_alert_history_but_requires_new_observations(dat
     assert Queue(database).claim("new-host", now=32)["id"] == queued.job_id
 
 
-@pytest.mark.parametrize("version", [3, 5])
+@pytest.mark.parametrize("version", [4, 6])
 def test_recovery_refuses_older_or_newer_schema_instead_of_silent_upgrade(database, version):
     with sqlite3.connect(database) as connection:
         connection.execute(f"PRAGMA user_version={version}")
@@ -257,6 +282,25 @@ def test_recovery_refuses_older_or_newer_schema_instead_of_silent_upgrade(databa
         recovery.normalize_restored_database(database)
     with sqlite3.connect(database) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == version
+
+
+def test_restore_preserves_sampled_network_history_but_discards_host_baseline(database):
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            "INSERT INTO network_daily(day,samples,covered_seconds,coverage_start,coverage_end,"
+            "peak_egress,peak_ingress,reasons) VALUES('2026-10-01',2,120,100,220,1000.5,2000.25,'[]')"
+        )
+        connection.execute(
+            "INSERT INTO network_baseline(id,last_attempt,state,sampled_at,monotonic_at,boot_time,"
+            "boot_id,interfaces,counters,last_sample_at) VALUES(1,220,'observed',220,120,100,"
+            "'00000000-0000-4000-8000-000000000001',"
+            '\'["eth0"]\',\'{"eth0":{"rx":240000,"tx":120000}}\',220)'
+        )
+        daily = connection.execute("SELECT * FROM network_daily").fetchall()
+    recovery.normalize_restored_database(database)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute("SELECT * FROM network_daily").fetchall() == daily
+        assert connection.execute("SELECT * FROM network_baseline").fetchall() == []
 
 
 def test_restore_preserves_daily_history_and_baselines_each_source_once(database, tmp_path):

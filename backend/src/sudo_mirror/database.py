@@ -5,7 +5,7 @@ from pathlib import Path
 import sqlite3
 from typing import Iterator
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS packages (
@@ -175,6 +175,29 @@ CREATE TABLE IF NOT EXISTS metric_rollup_state (
     sealed_before INTEGER,
     recovery_pending INTEGER NOT NULL DEFAULT 0 CHECK (recovery_pending IN (0,1))
 );
+CREATE TABLE IF NOT EXISTS network_baseline (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    last_attempt REAL NOT NULL,
+    state TEXT NOT NULL CHECK (state IN ('not_configured','baseline','observed','unavailable')),
+    reason TEXT,
+    sampled_at REAL,
+    monotonic_at REAL,
+    boot_time REAL,
+    boot_id TEXT,
+    interfaces TEXT,
+    counters TEXT,
+    last_sample_at REAL
+);
+CREATE TABLE IF NOT EXISTS network_daily (
+    day TEXT PRIMARY KEY,
+    samples INTEGER NOT NULL DEFAULT 0 CHECK (samples >= 0),
+    covered_seconds REAL NOT NULL DEFAULT 0 CHECK (covered_seconds >= 0),
+    coverage_start REAL,
+    coverage_end REAL,
+    peak_egress REAL CHECK (peak_egress IS NULL OR peak_egress >= 0),
+    peak_ingress REAL CHECK (peak_ingress IS NULL OR peak_ingress >= 0),
+    reasons TEXT NOT NULL DEFAULT '[]'
+);
 """
 
 ALERT_COLUMNS = {
@@ -226,7 +249,7 @@ def initialize(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with connect(path) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 1, 2, 3, SCHEMA_VERSION):
+        if version not in (0, 1, 2, 3, 4, SCHEMA_VERSION):
             raise RuntimeError("Unsupported database schema version")
         connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
@@ -294,6 +317,8 @@ def check_schema(connection: sqlite3.Connection) -> None:
     connection.execute("SELECT day, source FROM metric_daily LIMIT 1").fetchone()
     connection.execute("SELECT second, bytes FROM metric_peak_buckets LIMIT 1").fetchone()
     connection.execute("SELECT id, last_collected FROM metric_rollup_state LIMIT 1").fetchone()
+    connection.execute("SELECT id, last_attempt, boot_id FROM network_baseline LIMIT 1").fetchone()
+    connection.execute("SELECT day, samples FROM network_daily LIMIT 1").fetchone()
 
 
 def ready(path: Path) -> bool:

@@ -57,6 +57,40 @@ def metric_history(connection) -> list:
     ]
 
 
+def network_history(connection) -> list:
+    return [
+        list(row)
+        for row in connection.execute(
+            "SELECT day,samples,covered_seconds,coverage_start,coverage_end,"
+            "peak_egress,peak_ingress,reasons FROM network_daily ORDER BY day"
+        )
+    ]
+
+
+def seed_network(path: Path, stamp: float) -> list:
+    """Explicit counter-history fixtures, never claimed as real network traffic."""
+    day = datetime.fromtimestamp(stamp, timezone.utc).date().isoformat()
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            "INSERT INTO network_daily(day,samples,covered_seconds,coverage_start,coverage_end,"
+            "peak_egress,peak_ingress,reasons) VALUES(?,2,120,?,?,1250000.5,2500000.25,?)",
+            (day, stamp - 120, stamp, '["fixture_partial"]'),
+        )
+        connection.execute(
+            "INSERT INTO network_baseline(id,last_attempt,state,reason,sampled_at,monotonic_at,"
+            "boot_time,boot_id,interfaces,counters,last_sample_at) "
+            "VALUES(1,?,'observed',NULL,?,1234,1,'00000000-0000-4000-8000-000000000001',?,?,?)",
+            (
+                stamp,
+                stamp,
+                '["fixture0"]',
+                '{"fixture0":{"rx":300000000,"tx":150000000}}',
+                stamp,
+            ),
+        )
+        return network_history(connection)
+
+
 def seed_metrics(path: Path, stamp: float) -> dict:
     """Use the real cursor collector on explicit anonymous fixture records."""
     current = datetime.fromtimestamp(stamp, timezone.utc)
@@ -183,6 +217,7 @@ def seed_database(path: Path) -> dict:
             "events": events(connection),
         }
     expected["metrics"] = seed_metrics(path, stamp)
+    expected["network_daily"] = seed_network(path, stamp)
     expected["counts"] = recovery.validate_database(path)
     return expected
 
@@ -230,6 +265,14 @@ def assert_restored_state(path: Path, expected: dict, *, recovered=False) -> dic
         require(
             metric_history(connection) == expected["metrics"]["daily_after_restore"],
             "daily_metric_history_not_preserved",
+        )
+        require(
+            network_history(connection) == expected["network_daily"],
+            "daily_network_throughput_not_preserved",
+        )
+        require(
+            connection.execute("SELECT count(*) FROM network_baseline").fetchone()[0] == 0,
+            "old_network_baseline_retained",
         )
         require(
             connection.execute("SELECT count(*) FROM metric_cursors").fetchone()[0] == 0,
@@ -281,6 +324,8 @@ def assert_restored_state(path: Path, expected: dict, *, recovered=False) -> dic
             "missing_download_urls_removed",
             "old_observations_removed",
             "daily_metric_history_preserved",
+            "daily_network_throughput_preserved",
+            "old_network_baseline_removed",
             "old_metric_cursors_removed",
             "open_peak_completeness_invalidated",
             "metric_collector_not_configured",
@@ -384,7 +429,7 @@ def local_api_check(commit: str, expected: dict) -> list[str]:
     query = f"api/v1/metrics/history?period={metric['period']}&year={metric['year']}&month={metric['month']}"
     with urllib.request.urlopen("http://127.0.0.1:8000/" + query, timeout=5) as response:
         require(response.status == 200, "restored_history_api_http_failure")
-        document = json.loads(response.read(256 * 1024))
+        document = json.loads(response.read(512 * 1024))
     require(
         document.get("collector", {}).get("state") == "not_configured",
         "restored_history_collector_claims_live_health",
@@ -396,6 +441,16 @@ def local_api_check(commit: str, expected: dict) -> list[str]:
         ),
         "restored_history_api_totals_differ",
     )
+    network = document.get("network", {})
+    require(
+        network.get("collector", {}).get("state") == "not_configured",
+        "restored_network_collector_claims_live_health",
+    )
+    require(
+        network.get("summary", {}).get("peak_egress_bytes_per_second") == 1250000.5
+        and network.get("summary", {}).get("peak_ingress_bytes_per_second") == 2500000.25,
+        "restored_network_api_peaks_differ",
+    )
     return [
         "real_api_readiness",
         "real_api_version",
@@ -403,6 +458,8 @@ def local_api_check(commit: str, expected: dict) -> list[str]:
         "real_api_missing_content_hidden",
         "real_api_historical_totals_preserved",
         "real_api_collector_not_configured",
+        "real_api_network_history_preserved",
+        "real_api_network_baseline_not_reused",
     ]
 
 

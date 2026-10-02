@@ -276,6 +276,27 @@ class RecoveryRunnerBoundaryTests(unittest.TestCase):
             ci.safe_guest_diagnostic(b"", b"SUDO_CI_DIAGNOSTIC phase=/private/key line=1 exit=1"),
             {},
         )
+        result = ci.safe_guest_diagnostic(
+            json.dumps(
+                {
+                    "result": "failed",
+                    "reason": "platform_validation_failed",
+                    "error_type": "ValueError",
+                    "script_line": 123,
+                    "private_stderr": "secret value",
+                }
+            ).encode(),
+            b"private stderr",
+        )
+        self.assertEqual(
+            result,
+            {
+                "guest_reason": "platform_validation_failed",
+                "guest_error_type": "ValueError",
+                "guest_script_line": 123,
+            },
+        )
+        self.assertNotIn("secret", json.dumps(result))
 
     def test_cloud_init_host_keys_use_schema_valid_configuration(self):
         with tempfile.TemporaryDirectory(prefix="sudo-recovery-") as folder:

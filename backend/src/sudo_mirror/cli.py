@@ -133,6 +133,7 @@ def main() -> int:
                 )
                 if arguments.rollup:
                     from .rollups import save_with_rollups
+                    from .network import collect as collect_network
 
                     logs = {path.name: path for path in arguments.nginx_log}
                     if (
@@ -151,6 +152,7 @@ def main() -> int:
                             "nginx-iso": logs["iso.log"],
                             "acng": arguments.acng_log[0],
                         },
+                        network_sample=collect_network(settings.network_interfaces),
                     )
                 else:
                     save_metrics(settings.db_path, result)

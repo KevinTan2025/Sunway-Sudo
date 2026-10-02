@@ -4,18 +4,27 @@ set -Eeuo pipefail
 umask 027
 export LC_ALL=C
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-[[ ${1:-} == --apply && $# == 1 ]] || die 'Usage: observability-bootstrap.sh --apply'
-[[ $EUID == 0 ]] || die 'Run as root.'
-. /etc/os-release
-[[ $ID == debian && $VERSION_ID == 13 ]] || die 'This script targets Debian 13.'
-[[ $(dpkg --print-architecture) == amd64 ]] || die 'This development baseline targets amd64.'
-ip -4 -o addr show scope global | grep -Fq ' 45.77.174.139/' || die 'Development IPv4 does not match.'
+mode=${1:-}; shift || true
+[[ $mode == --apply || $mode == --configure || $mode == --activate ]] || die 'Usage: observability-bootstrap.sh --apply|--configure|--activate [--profile development|ci-reduced] [--commit SHA]'
+profile=development commit=''
+while (($#)); do
+    case "$1" in
+        --profile|--commit)
+            (($# >= 2)) || die 'Missing profile option value.'
+            if [[ $1 == --profile ]]; then profile=$2; else commit=$2; fi
+            shift 2 ;;
+        *) die 'Unknown profile option.' ;;
+    esac
+done
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+guard=(--profile "$profile")
+[[ -z $commit ]] || guard+=(--commit "$commit")
+python3 "$script_dir/runtime_profile.py" "${guard[@]}"
 for command in apt-get apt-cache dpkg-query curl gpg openssl python3 flock fallocate mkfs.ext4 blkid findmnt losetup systemctl systemd-analyze; do
     command -v "$command" >/dev/null || die "Missing prerequisite: $command"
 done
 exec 9>/run/lock/sudo-observability-bootstrap.lock
 flock -n 9 || die 'Another observability bootstrap is running.'
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 config=/etc/sudo-observability
 image_dir=/var/lib/sudo-storage
 image=$image_dir/metrics.ext4
@@ -23,6 +32,73 @@ mount_dir=/var/lib/sudometrics
 marker='Managed by SUDO development observability'
 grafana_version=13.2.3
 units=(prometheus.service prometheus-node-exporter.service grafana-server.service)
+activate_observability() {
+    for path in "$config" "$config/secrets" "$image_dir" "$image" "$mount_dir"; do
+        [[ ! -L $path ]] || die 'Monitoring activation refuses symbolic-link paths.'
+    done
+    [[ $(stat -c '%U:%G:%a' "$config/secrets") == root:root:700 ]] || die 'Invalid Grafana secret directory.'
+    [[ -f $image && $(stat -c '%u:%s' "$image") == 0:536870912 ]] || die 'Metrics image identity differs.'
+    (( $(stat -c %b "$image") * 512 >= 536870912 )) || die 'Metrics image is not physically reserved.'
+    [[ -f $config/.managed && ! -L $config/.managed ]] && grep -Fxq "$marker" "$config/.managed" || die 'Managed monitoring configuration is missing.'
+    [[ $(findmnt -n -o FSTYPE --mountpoint "$mount_dir") == ext4 ]] || die 'Metrics filesystem is not mounted.'
+    local device name path
+    device=$(findmnt -n -o SOURCE --mountpoint "$mount_dir")
+    [[ $device == /dev/loop* && $(losetup -n -O BACK-FILE "$device" | xargs) == "$image" ]] || die 'Metrics filesystem backing mismatch.'
+    for option in nodev nosuid noexec; do
+        findmnt -n -o OPTIONS --mountpoint "$mount_dir" | tr ',' '\n' | grep -Fxq "$option" || die "Metrics mount lacks $option."
+    done
+    for name in grafana-admin-password grafana-secret-key; do
+        path=$config/secrets/$name
+        [[ -f $path && ! -L $path && $(stat -c '%U:%G:%a' "$path") == root:root:600 ]] || die 'Invalid restored Grafana credentials.'
+        [[ $(wc -c <"$path") == 65 ]] && grep -Eq '^[0-9a-f]{64}$' "$path" || die 'Invalid Grafana credential format.'
+    done
+    cmp -s "$script_dir/observability-prometheus.service" /etc/systemd/system/prometheus.service || die 'Prometheus unit differs from reviewed source.'
+    cmp -s "$script_dir/observability-node-exporter.service" /etc/systemd/system/prometheus-node-exporter.service || die 'Exporter unit differs from reviewed source.'
+    cmp -s "$script_dir/observability-grafana.service" /etc/systemd/system/grafana-server.service || die 'Grafana unit differs from reviewed source.'
+    /usr/bin/promtool check config "$config/prometheus.yml"
+    systemctl enable --now "${units[@]}"
+    ready=0
+    for attempt in {1..45}; do
+        if curl -fsS --max-time 2 http://127.0.0.1:9090/-/ready >/dev/null && curl -fsS --max-time 2 http://127.0.0.1:9100/metrics >/dev/null && curl -fsS --max-time 2 -H 'Host: localhost:3000' http://127.0.0.1:3000/api/health >/dev/null; then ready=1; break; fi
+        sleep 1
+    done
+    [[ $ready == 1 ]] || die 'Monitoring services did not become ready; inspect their journals.'
+    python3 - <<'PY'
+import subprocess
+lines=subprocess.run(['ss','-lntH'],capture_output=True,text=True,check=True).stdout.splitlines()
+for port in (9090,9100,3000):
+    addresses=[line.split()[3] for line in lines if line.split()[3].endswith(':'+str(port))]
+    if addresses != ['127.0.0.1:'+str(port)]:
+        raise SystemExit(f'Unexpected listener scope for monitoring port {port}')
+print('All monitoring listeners are loopback-only.')
+PY
+    python3 - <<'PY'
+import base64, json, pathlib, urllib.error, urllib.request
+base='http://127.0.0.1:3000'
+headers={'Host':'localhost:3000'}
+opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
+try:
+    opener.open(urllib.request.Request(base+'/api/search',headers=headers),timeout=10)
+except urllib.error.HTTPError as error:
+    if error.code != 401:
+        raise SystemExit('Unexpected Grafana unauthenticated response')
+else:
+    raise SystemExit('Grafana unexpectedly permits unauthenticated API access')
+password=pathlib.Path('/etc/sudo-observability/secrets/grafana-admin-password').read_text().strip()
+headers['Authorization']='Basic '+base64.b64encode(('sudo-admin:'+password).encode()).decode()
+for endpoint in ('/api/datasources/uid/sudo-prometheus','/api/dashboards/uid/sudo-development-node'):
+    with opener.open(urllib.request.Request(base+endpoint,headers=headers),timeout=10) as response:
+        document=json.load(response)
+        if response.status != 200:
+            raise SystemExit('Grafana provisioning verification failed')
+print('Grafana requires login; the private datasource and node dashboard are provisioned.')
+PY
+}
+if [[ $mode == --activate ]]; then
+    activate_observability
+    exit
+fi
+
 for path in "$config" "$image_dir" "$mount_dir" /etc/apt/keyrings/sudo-grafana.gpg /etc/apt/sources.list.d/sudo-grafana.list; do
     [[ ! -L $path ]] || die "Refusing symlink: $path"
 done
@@ -174,43 +250,12 @@ install -m 0644 "$script_dir/observability-node-exporter.service" /etc/systemd/s
 install -m 0644 "$script_dir/observability-grafana.service" /etc/systemd/system/grafana-server.service
 systemd-analyze verify /etc/systemd/system/prometheus.service /etc/systemd/system/prometheus-node-exporter.service /etc/systemd/system/grafana-server.service /etc/systemd/system/var-lib-sudometrics.mount
 systemctl daemon-reload
-systemctl enable --now "${units[@]}"
-ready=0
-for attempt in {1..45}; do
-    if curl -fsS --max-time 2 http://127.0.0.1:9090/-/ready >/dev/null && curl -fsS --max-time 2 http://127.0.0.1:9100/metrics >/dev/null && curl -fsS --max-time 2 -H 'Host: localhost:3000' http://127.0.0.1:3000/api/health >/dev/null; then ready=1; break; fi
-    sleep 1
-done
-[[ $ready == 1 ]] || die 'Monitoring services did not become ready; inspect their journals.'
-python3 - <<'PY'
-import subprocess
-lines=subprocess.run(['ss','-lntH'],capture_output=True,text=True,check=True).stdout.splitlines()
-for port in (9090,9100,3000):
-    addresses=[line.split()[3] for line in lines if line.split()[3].endswith(':'+str(port))]
-    if addresses != ['127.0.0.1:'+str(port)]:
-        raise SystemExit(f'Unexpected listener scope for monitoring port {port}')
-print('All monitoring listeners are loopback-only.')
-PY
-python3 - <<'PY'
-import base64, json, pathlib, urllib.error, urllib.request
-base='http://127.0.0.1:3000'
-headers={'Host':'localhost:3000'}
-opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-try:
-    opener.open(urllib.request.Request(base+'/api/search',headers=headers),timeout=10)
-except urllib.error.HTTPError as error:
-    if error.code != 401:
-        raise SystemExit('Unexpected Grafana unauthenticated response')
-else:
-    raise SystemExit('Grafana unexpectedly permits unauthenticated API access')
-password=pathlib.Path('/etc/sudo-observability/secrets/grafana-admin-password').read_text().strip()
-headers['Authorization']='Basic '+base64.b64encode(('sudo-admin:'+password).encode()).decode()
-for endpoint in ('/api/datasources/uid/sudo-prometheus','/api/dashboards/uid/sudo-development-node'):
-    with opener.open(urllib.request.Request(base+endpoint,headers=headers),timeout=10) as response:
-        document=json.load(response)
-        if response.status != 200:
-            raise SystemExit('Grafana provisioning verification failed')
-print('Grafana requires login; the private datasource and node dashboard are provisioned.')
-PY
-printf 'Private monitoring ready. Root-only Grafana credentials remain in %s/secrets; no password was printed.\n' "$config"
+if [[ $mode == --configure ]]; then
+    systemctl disable "${units[@]}"
+    printf 'Monitoring configured with all three daemons stopped and disabled. Restore credentials before first activation.\n'
+else
+    activate_observability
+fi
+printf 'Private monitoring configured. Root-only Grafana credentials remain in %s/secrets; no password was printed.\n' "$config"
 printf 'Backup and version evidence: %s\n' "$backup"
 printf 'The 512 MiB filesystem is the hard cap. 30d/192MB TSDB retention may shorten history and does not cap WAL/head. External access and resource measurements still require acceptance.\n'

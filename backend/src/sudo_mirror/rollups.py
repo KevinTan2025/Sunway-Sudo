@@ -16,6 +16,7 @@ import stat
 
 from .database import check_schema, transaction
 from .timestamps import timestamp, utc
+from .network import Sample, history as network_history, record as record_network
 
 SOURCES = ("nginx-apt", "nginx-iso", "acng")
 COUNTERS = (
@@ -330,12 +331,16 @@ def _source(connection, name, path, now, recovery):
             stream.close()
 
 
-def save_with_rollups(db_path: Path, snapshot: dict, sources: dict[str, Path]) -> None:
+def save_with_rollups(
+    db_path: Path, snapshot: dict, sources: dict[str, Path], *, network_sample: Sample | None = None
+) -> None:
     if set(sources) != set(SOURCES) or len(set(map(str, sources.values()))) != 3:
         raise ValueError("Rollups require the three distinct managed log sources")
     now = timestamp(snapshot["generated_at"])
     with transaction(db_path) as connection:
         check_schema(connection)
+        if network_sample is not None:
+            record_network(connection, network_sample)
         state = connection.execute("SELECT * FROM metric_rollup_state WHERE id=1").fetchone()
         if state and state["last_collected"] is not None and now <= state["last_collected"]:
             return
@@ -471,7 +476,9 @@ def history(
     for index in range(length):
         date = start + timedelta(days=index)
         key, begin = date.date().isoformat(), date.timestamp()
-        present = by_day.get(key, {})
+        # A backward clock correction can leave persisted rows in the future.
+        # Retain those rows, but exclude them from public values and totals.
+        present = by_day.get(key, {}) if begin <= stamp else {}
         observed = {name: row for name, row in present.items() if row["observed"]}
         download = [row for name, row in observed.items() if name.startswith("nginx-")]
         reasons = sorted(
@@ -568,6 +575,7 @@ def history(
         },
         "summary": summary,
         "days": days,
+        "network": network_history(connection, [day["date"] for day in days], stamp, max_age),
         "notes": {
             "peak": "Response-completion-second estimate; not sampled network throughput.",
             "coverage": "Counts include only observed dedicated download logs; missing days are not zero or uptime.",

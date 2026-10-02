@@ -3,21 +3,49 @@
 set -Eeuo pipefail
 umask 027
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-[[ $EUID == 0 && $# == 1 && ( $1 == --apply || $1 == --activate ) ]] || die 'Usage: configure-mirror-runtime.sh --apply|--activate as root'
-ip -4 -o addr show scope global | grep -Fq ' 45.77.174.139/' || die 'Expected development host is missing.'
-[[ -f /etc/sudo-mirror/app.env && ! -L /etc/sudo-mirror/app.env ]] || die 'Configure the application environment before mirror storage.'
+mode=${1:-}; shift || true
+[[ $mode == --apply || $mode == --activate ]] || die 'Usage: configure-mirror-runtime.sh --apply|--activate [--profile development|ci-reduced] [--commit SHA]'
+profile=development commit=''
+while (($#)); do
+    case "$1" in
+        --profile|--commit)
+            (($# >= 2)) || die 'Missing profile option value.'
+            if [[ $1 == --profile ]]; then profile=$2; else commit=$2; fi
+            shift 2 ;;
+        *) die 'Unknown profile option.' ;;
+    esac
+done
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+guard=(--profile "$profile")
+[[ -z $commit ]] || guard+=(--commit "$commit")
+profile_json=$(python3 "$source_dir/runtime_profile.py" "${guard[@]}")
+size=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["iso_size_bytes"])' "$profile_json")
+[[ -f /etc/sudo-mirror/app.env && ! -L /etc/sudo-mirror/app.env ]] || die 'Configure the application environment before mirror storage.'
 exec 9>/run/lock/sudo-mirror-runtime.lock
 flock -n 9 || die 'Another runtime configuration is running.'
 names=(sudo-packages sudo-metrics sudo-iso-discovery sudo-iso-worker sudo-iso-reconcile)
-if [[ $1 == --activate ]]; then
+if [[ $mode == --activate ]]; then
+    image=/var/lib/sudo-storage/iso.ext4
+    [[ -f $image && ! -L $image && $(stat -c '%u:%s' "$image") == "0:$size" ]] || die 'ISO activation image identity differs from its profile.'
+    (( $(stat -c %b "$image") * 512 >= size )) || die 'ISO backing capacity is not physically reserved.'
     mountpoint -q /srv/mirror || die 'ISO storage is not mounted.'
+    device=$(findmnt -n -o SOURCE --mountpoint /srv/mirror)
+    [[ $(findmnt -n -o FSTYPE --mountpoint /srv/mirror) == ext4 && $device == /dev/loop* ]] || die 'ISO filesystem identity differs.'
+    [[ $(losetup -n -O BACK-FILE "$device" | xargs) == "$image" ]] || die 'ISO filesystem backing mismatch.'
+    for option in nodev nosuid noexec; do
+        findmnt -n -o OPTIONS --mountpoint /srv/mirror | tr ',' '\n' | grep -Fxq "$option" || die "ISO mount lacks $option."
+    done
     /opt/sudo/current/.venv/bin/python -c 'from sudo_mirror.database import SCHEMA_VERSION; assert SCHEMA_VERSION >= 3'
     curl --fail --silent --max-time 5 http://127.0.0.1:8000/readyz
     install -m 0640 -o root -g sudo-app /dev/null /etc/sudo-mirror/runtime-enabled
-    systemctl start sudo-iso-reconcile.service sudo-packages.service sudo-metrics.service
-    for name in "${names[@]}"; do systemctl enable --now "$name.timer"; done
-    printf 'Mirror runtime schedules enabled. Transfer selection remains in iso.toml.\n'
+    systemctl start sudo-iso-reconcile.service
+    if [[ $profile == development ]]; then
+        systemctl start sudo-packages.service sudo-metrics.service
+        for name in "${names[@]}"; do systemctl enable --now "$name.timer"; done
+    else
+        printf 'CI runtime marker enabled and reconciled; samplers/workers/timers require explicit controlled execution.\n'
+    fi
+    printf 'Runtime activation complete. Transfer selection remains in iso.toml.\n'
     exit
 fi
 
@@ -33,7 +61,6 @@ for suffix in timer service; do
 done
 image_dir=/var/lib/sudo-storage
 image=$image_dir/iso.ext4
-size=10737418240
 for path in "$image_dir" "$image" /srv/mirror /srv/mirror/staging /srv/mirror/published; do
     [[ ! -L $path ]] || die "Refusing storage symlink: $path"
 done
@@ -51,7 +78,9 @@ else
         [[ -z $(find /srv/mirror -mindepth 1 ! -type d -print -quit) ]] || die 'Unexpected mirror content cannot be hidden.'
     fi
     free_bytes=$(df --output=avail -B1 "$image_dir" | tail -n 1 | tr -d ' ')
-    (( free_bytes >= size + 5368709120 )) || die 'ISO allocation must leave 5 GiB for the OS, monitoring install and its bounded storage.'
+    initial_reserve=5368709120
+    [[ $profile != ci-reduced ]] || initial_reserve=2147483648
+    (( free_bytes >= size + initial_reserve )) || die 'ISO allocation would consume the selected profile initial reserve.'
     temporary=$(mktemp "$image_dir/iso-new.XXXXXX")
     chmod 0600 "$temporary"
     fallocate -l "$size" "$temporary"
@@ -90,7 +119,21 @@ install -d -m 2700 -o sudo-app -g sudo-publish /srv/mirror/staging
 install -d -m 2750 -o sudo-app -g sudo-publish /srv/mirror/published
 install -d -m 0750 -o sudo-app -g sudo-app /var/lib/sudo-mirror/iso-locks
 install -d -m 0750 -o root -g sudo-app /etc/sudo-mirror
-if [[ ! -e /etc/sudo-mirror/iso.toml ]]; then install -m 0640 -o root -g sudo-app "$source_dir/iso-development.toml" /etc/sudo-mirror/iso.toml; fi
+if [[ ! -e /etc/sudo-mirror/iso.toml ]]; then
+    install -m 0640 -o root -g sudo-app "$source_dir/iso-development.toml" /etc/sudo-mirror/iso.toml
+    if [[ $profile == ci-reduced ]]; then
+        python3 - <<'PYCI'
+from pathlib import Path
+path = Path('/etc/sudo-mirror/iso.toml')
+limits = {'max_iso_bytes': 3 * 1024**3, 'max_staging_bytes': 3 * 1024**3, 'max_published_bytes': 3 * 1024**3}
+lines = []
+for line in path.read_text().splitlines():
+    name = line.split('=', 1)[0].strip()
+    lines.append(f'{name} = {limits[name]}' if name in limits else line)
+path.write_text('\n'.join(lines) + '\n')
+PYCI
+    fi
+fi
 [[ ! -L /etc/sudo-mirror/iso.toml ]] || die 'Unexpected ISO configuration symlink.'
 test -s /usr/share/keyrings/debian-role-keys.pgp || die 'Install the Debian-signed debian-keyring package first.'
 test -x /usr/local/bin/tunasync || die 'Install the pinned tunasync binary first.'
@@ -104,7 +147,7 @@ install -m 0644 "$source_dir/iso-nginx.conf" /etc/nginx/sudo-routes/iso.conf
 nginx -t
 systemctl daemon-reload
 systemd-analyze verify /etc/systemd/system/sudo-packages.service /etc/systemd/system/sudo-metrics.service /etc/systemd/system/sudo-iso-*.service "$mount_unit"
-systemctl reload nginx.service
+if systemctl is-active --quiet nginx.service; then systemctl reload nginx.service; fi
 exec 8>/run/lock/sudo-app-environment.lock
 flock -x 8
 python3 - <<'PY'
@@ -131,4 +174,7 @@ finally:
     if os.path.exists(temporary):
         os.unlink(temporary)
 PY
-printf 'Bounded ISO storage and runtime units staged. Activate after releasing schema 3.\n'
+if [[ $profile == ci-reduced ]]; then
+    for name in "${names[@]}"; do systemctl disable "$name.timer"; done
+fi
+printf 'Bounded ISO storage and runtime units staged. Activate explicitly after release and recovery checks.\n'
