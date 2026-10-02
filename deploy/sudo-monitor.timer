@@ -1,0 +1,13 @@
+[Unit]
+Description=Check mirror alerts every minute
+
+[Timer]
+OnBootSec=30s
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+RandomizedDelaySec=3s
+Persistent=true
+Unit=sudo-monitor.service
+
+[Install]
+WantedBy=timers.target

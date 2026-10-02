@@ -186,7 +186,8 @@ visudo -c >/dev/null
 log 'Prepared administrator, deployment and application accounts; administrator key installed.'
 
 install -d -m 0755 -o root -g root /opt/sudo /srv/mirror
-install -d -m 2750 -o sudo-deploy -g sudo-code /opt/sudo/releases
+# The trusted installer owns the release namespace; CI can only submit artifacts.
+install -d -m 0751 -o root -g sudo-code /opt/sudo/releases
 install -d -m 0750 -o root -g sudo-app /etc/sudo-mirror
 install -d -m 0750 -o sudo-app -g sudo-app /var/lib/sudo-mirror
 install -d -m 0700 -o sudo-app -g sudo-app /srv/mirror/staging
