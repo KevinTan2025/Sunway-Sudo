@@ -6,11 +6,69 @@ import os
 from pathlib import Path
 import re
 import shutil
+import socket
+import ssl
 import subprocess
+import time
 
 from .alerts import AlertStore, STORAGE_LABELS
 from .database import check_schema, connect
 from .timestamps import timestamp
+
+
+def local_certificate_status(hostname: str, *, warning_days: int = 14, now: float | None = None,
+                             _context: ssl.SSLContext | None = None, _port: int = 443) -> dict:
+    """Inspect the public certificate served on loopback; never open key files.
+
+    The origin name is used only for SNI/hostname verification, never for DNS or
+    selecting a destination. Underscored arguments support isolated TLS tests.
+    """
+    if (not isinstance(hostname, str) or len(hostname) > 253
+            or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?", hostname)
+            or any(not label or len(label) > 63 or label.startswith("-") or label.endswith("-")
+                   for label in hostname.split("."))):
+        raise ValueError("Use a valid configured HTTPS hostname")
+    if type(warning_days) is not int or not 1 <= warning_days <= 90:
+        raise ValueError("Certificate warning days must be between 1 and 90")
+    stamp = timestamp(now)
+    base = {"not_before": None, "expires_at": None, "warning_days": warning_days}
+    try:
+        # Construct explicitly so SSLKEYLOGFILE cannot enable key-material logs.
+        context = _context or ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        if _context is None:
+            context.load_default_certs()
+        if not context.check_hostname or context.verify_mode != ssl.CERT_REQUIRED:
+            raise ValueError("TLS verification must remain enabled")
+    except (OSError, ValueError):
+        return {**base, "outcome": "unknown", "severity": "warning", "reason": "trust_configuration_unavailable"}
+    deadline = time.monotonic() + 3.0
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as connection:
+            connection.settimeout(max(0.001, deadline - time.monotonic()))
+            connection.connect(("127.0.0.1", _port))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            connection.settimeout(remaining)
+            with context.wrap_socket(connection, server_hostname=hostname) as secure:
+                certificate = secure.getpeercert()
+    except ssl.SSLCertVerificationError:
+        return {**base, "outcome": "unhealthy", "severity": "critical", "reason": "certificate_rejected"}
+    except (OSError, TimeoutError):
+        return {**base, "outcome": "unhealthy", "severity": "critical", "reason": "local_tls_unavailable"}
+    try:
+        before = ssl.cert_time_to_seconds(certificate["notBefore"])
+        expires = ssl.cert_time_to_seconds(certificate["notAfter"])
+        if before >= expires:
+            raise ValueError("Invalid certificate period")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return {**base, "outcome": "unknown", "severity": "warning", "reason": "certificate_dates_unavailable"}
+    data = {**base, "not_before": before, "expires_at": expires}
+    if stamp < before or stamp >= expires:
+        return {**data, "outcome": "unhealthy", "severity": "critical", "reason": "certificate_outside_validity"}
+    if expires - stamp <= warning_days * 86400:
+        return {**data, "outcome": "unhealthy", "severity": "warning", "reason": "certificate_expiring"}
+    return {**data, "outcome": "healthy", "severity": "warning", "reason": "certificate_valid"}
 
 
 def required_mount_usage(path: Path) -> tuple[int, int]:
@@ -56,6 +114,20 @@ class Monitor:
                                    outcome="unknown" if available is None else "healthy" if available else "unhealthy",
                                    provenance=provenance, observed_at=observed_at,
                                    data={"available": available})
+
+    def certificate(self, hostname: str, *, warning_days: int = 14,
+                    observed_at: float | None = None) -> dict:
+        stamp = timestamp(observed_at)
+        try:
+            result = local_certificate_status(hostname, warning_days=warning_days, now=stamp)
+        except (RuntimeError, OSError):
+            # Failure of the observer does not prove recovery of an old alert.
+            result = {"outcome": "unknown", "severity": "warning", "reason": "certificate_observer_failed",
+                      "not_before": None, "expires_at": None, "warning_days": warning_days}
+        self.alerts.observe(code="tls_certificate", subject="development-https", outcome=result["outcome"],
+                            severity=result["severity"], observed_at=stamp, provenance="runtime",
+                            data={key: value for key, value in result.items() if key not in ("outcome", "severity")})
+        return {"outcome": result["outcome"], "reason": result["reason"]}
 
     def storage_mount(self, subject: str, available: bool | None, *, observed_at: float | None = None) -> int | None:
         if subject not in STORAGE_LABELS or (available is not None and type(available) is not bool):
@@ -145,13 +217,17 @@ class Monitor:
                      thresholds: StorageThresholds = StorageThresholds(), system_disk_path: Path | None = None,
                      apt_disk_path: Path | None = None, system_thresholds: StorageThresholds = StorageThresholds(),
                      apt_thresholds: StorageThresholds = StorageThresholds(), disk_require_mount: bool = False,
-                     apt_disk_require_mount: bool = False) -> dict:
+                     apt_disk_require_mount: bool = False, tls_hostname: str | None = None,
+                     tls_warning_days: int = 14) -> dict:
         if type(disk_require_mount) is not bool or type(apt_disk_require_mount) is not bool:
             raise ValueError("Mount requirements must be explicit booleans")
         if (disk_require_mount and disk_path is None) or (apt_disk_require_mount and apt_disk_path is None):
             raise ValueError("A required mount needs an explicit path")
         stamp = timestamp()
         collected = {}
+        if tls_hostname is not None:
+            collected["tls-certificate"] = self.certificate(tls_hostname, warning_days=tls_warning_days,
+                                                            observed_at=stamp)
         for unit in services:
             if not re.fullmatch(r"[A-Za-z0-9_.@-]{1,120}\.service", unit):
                 raise ValueError("Use explicit systemd service units")
