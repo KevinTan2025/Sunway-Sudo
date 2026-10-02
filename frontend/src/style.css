@@ -1186,6 +1186,11 @@ td a {
   margin: 0 0 26px;
   font-size: 0.85rem;
 }
+.directory-breadcrumbs li {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
 .directory-breadcrumbs li + li::before {
   content: '/';
   color: #51674f;
