@@ -23,7 +23,7 @@ marker='Managed by SUDO development APT'
 exec 9>/run/lock/sudo-apt-bootstrap.lock
 flock -n 9 || die 'Another APT bootstrap is running.'
 
-for path in "$image_dir" "$mount_dir" "$config_dir" /var/log/sudo-apt; do
+for path in "$image_dir" "$mount_dir" "$config_dir" /var/log/sudo-apt /var/log/sudo-downloads; do
     [[ ! -L $path ]] || die "Refusing symlink: $path"
 done
 for path in "$service" /etc/systemd/system/var-cache-sudoapt.mount /etc/systemd/system/sudo-apt-maintenance.service /etc/systemd/system/sudo-apt-maintenance.timer; do
@@ -44,7 +44,12 @@ fi
 
 install -d -m 0700 -o root -g root "$image_dir"
 install -d -m 0750 -o root -g apt-cacher-ng "$config_dir"
-install -d -m 0750 -o apt-cacher-ng -g apt-cacher-ng /var/log/sudo-apt
+install -d -m 2750 -o apt-cacher-ng -g sudo-app /var/log/sudo-apt
+install -d -m 2750 -o root -g sudo-app /var/log/sudo-downloads
+if [[ ! -e /var/log/sudo-downloads/apt.log ]]; then
+    install -m 0640 -o www-data -g sudo-app /dev/null /var/log/sudo-downloads/apt.log
+fi
+[[ ! -L /var/log/sudo-downloads/apt.log ]] || die 'Refusing a symlinked download log.'
 backup=$(mktemp -d /root/sudo-apt-backup.XXXXXX)
 chmod 0700 "$backup"
 for path in "$service" /etc/systemd/system/var-cache-sudoapt.mount /etc/systemd/system/sudo-apt-maintenance.service /etc/systemd/system/sudo-apt-maintenance.timer "$config_dir/acng.conf" /etc/default/apt-cacher-ng; do
@@ -124,6 +129,7 @@ install -m 0644 -o root -g root "$script_dir/apt-cache.service" "$service"
 install -m 0644 -o root -g root "$script_dir/apt-maintenance.service" /etc/systemd/system/sudo-apt-maintenance.service
 install -m 0644 -o root -g root "$script_dir/apt-maintenance.timer" /etc/systemd/system/sudo-apt-maintenance.timer
 install -m 0644 -o root -g root "$script_dir/apt-logrotate.conf" /etc/logrotate.d/sudo-apt
+install -m 0644 -o root -g root "$script_dir/download-logrotate.conf" /etc/logrotate.d/sudo-downloads
 install -d -m 0755 -o root -g root /etc/nginx/snippets /etc/nginx/sudo-routes
 install -m 0644 -o root -g root "$script_dir/apt-nginx-http.conf" /etc/nginx/conf.d/sudo-apt.conf
 install -m 0644 -o root -g root "$script_dir/apt-nginx-proxy.conf" /etc/nginx/snippets/sudo-apt-proxy.conf
