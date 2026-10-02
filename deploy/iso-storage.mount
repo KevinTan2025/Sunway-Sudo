@@ -1,0 +1,15 @@
+# Managed by SUDO mirror runtime.
+[Unit]
+Description=Bounded development ISO staging and publication storage
+Before=sudo-iso-discovery.service sudo-iso-worker.service sudo-iso-reconcile.service
+
+[Mount]
+What=/var/lib/sudo-storage/iso.ext4
+Where=/srv/mirror
+Type=ext4
+Options=loop,nodev,nosuid,noexec
+TimeoutSec=60
+
+[Install]
+WantedBy=multi-user.target
+

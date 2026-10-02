@@ -1,0 +1,15 @@
+# Managed by SUDO mirror runtime.
+[Unit]
+Description=Schedule discover trusted upstream iso revisions
+
+[Timer]
+OnBootSec=60s
+OnCalendar=hourly
+Persistent=true
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=sudo-iso-discovery.service
+
+[Install]
+WantedBy=timers.target
+

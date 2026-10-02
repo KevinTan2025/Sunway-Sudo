@@ -1,0 +1,15 @@
+# Managed by SUDO mirror runtime.
+[Unit]
+Description=Schedule reconcile verified iso publication and durable jobs
+
+[Timer]
+OnBootSec=60s
+OnCalendar=daily
+Persistent=true
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=sudo-iso-reconcile.service
+
+[Install]
+WantedBy=timers.target
+

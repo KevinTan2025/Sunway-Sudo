@@ -1,0 +1,14 @@
+# Managed by SUDO mirror runtime.
+[Unit]
+Description=Schedule execute one durable iso synchronization attempt
+
+[Timer]
+OnBootSec=120s
+OnUnitInactiveSec=30s
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=sudo-iso-worker.service
+
+[Install]
+WantedBy=timers.target
+

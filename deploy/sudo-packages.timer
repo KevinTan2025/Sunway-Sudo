@@ -1,0 +1,14 @@
+# Managed by SUDO mirror runtime.
+[Unit]
+Description=Schedule verify package metadata health
+
+[Timer]
+OnBootSec=60s
+OnUnitInactiveSec=5min
+AccuracySec=1s
+RandomizedDelaySec=0
+Unit=sudo-packages.service
+
+[Install]
+WantedBy=timers.target
+
