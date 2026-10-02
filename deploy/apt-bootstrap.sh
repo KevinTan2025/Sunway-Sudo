@@ -86,7 +86,7 @@ else
     temporary=$(mktemp "$image_dir/apt-new.XXXXXX")
     chmod 0600 "$temporary"
     fallocate -l 1073741824 "$temporary"
-    mkfs.ext4 -F -m 0 -L sudoapt "$temporary"
+    mkfs.ext4 -F -E nodiscard -m 0 -L sudoapt "$temporary"
     # Hard-link creation is atomic and cannot overwrite an existing target.
     ln -- "$temporary" "$image"
     rm -- "$temporary"
