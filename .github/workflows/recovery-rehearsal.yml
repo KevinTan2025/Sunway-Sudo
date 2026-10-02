@@ -1,0 +1,73 @@
+name: Disposable QEMU recovery rehearsal
+
+on:
+  workflow_dispatch:
+    inputs:
+      acceleration:
+        description: KVM if available, otherwise TCG; does not use any deployed VPS
+        required: true
+        default: auto
+        type: choice
+        options: [auto, kvm, tcg]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: disposable-recovery-rehearsal
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.event.repository.private == true
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_ref: ${{ github.sha }}
+      version: recovery-ci-${{ github.sha }}
+  recover:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: release
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - name: Install runner virtualization tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils age acl
+          if [[ -c /dev/kvm ]]; then sudo setfacl -m "u:$(id -un):rw" /dev/kvm; fi
+      - name: Exercise real age rejection and interrupted transactions
+        env:
+          SUDO_TEST_AGE: /usr/bin/age
+          SUDO_TEST_AGE_KEYGEN: /usr/bin/age-keygen
+          PYTHONPATH: ${{ github.workspace }}/backend/src
+        run: |
+          python -m pip install -r backend/requirements-dev.txt
+          python -m pytest tests/test_recovery_bundle.py -q
+      - name: Verify release and execute independent A to B recovery
+        env:
+          BUILD_COMMIT: ${{ github.sha }}
+          ACCELERATION: ${{ inputs.acceleration }}
+        run: |
+          set -euo pipefail
+          python3 scripts/ci_recovery_test.py
+          (cd release && sha256sum --check "sudo-$BUILD_COMMIT.tar.gz.sha256")
+          python3 scripts/ci_recovery.py --commit "$BUILD_COMMIT" \
+            --artifact "release/sudo-$BUILD_COMMIT.tar.gz" \
+            --evidence-dir "$RUNNER_TEMP/recovery-evidence" --acceleration "$ACCELERATION"
+      - name: Publish sanitized result only
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: recovery-evidence-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/recovery-evidence/recovery-result.json
+          if-no-files-found: warn
+          retention-days: 7

@@ -1,0 +1,421 @@
+"""Disposable Debian/QEMU recovery rehearsal. Never contacts a deployed mirror.
+
+Only explicitly selected, sanitized JSON is exported as evidence. VM images,
+serial/command logs, cloud-init data, passwords and age identities stay in the
+private runner temporary directory and are removed on exit.
+"""
+from __future__ import annotations
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.request
+
+IMAGE_BUILD = '20261001-2618'
+IMAGE_URL = ('https://cloud.debian.org/images/cloud/trixie/' + IMAGE_BUILD
+             + '/debian-13-genericcloud-amd64-' + IMAGE_BUILD + '.qcow2')
+IMAGE_SHA512 = ('f46f0671a6e5bdec5291ab8972bae2f10e5408c2f64a74078f11efc2f06a436a'
+                '9d0313ed50e0472542eeabf780e9f7c792ac0a314c6c20507fcd9fd81b468c3d')
+ROOT = Path(__file__).resolve().parents[1]
+GUEST = '/root/recovery-ci'
+
+
+def utc():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def private_write(path: Path, content: str | bytes):
+    with path.open('xb') as stream:
+        os.chmod(path, 0o600)
+        stream.write(content.encode() if isinstance(content, str) else content)
+
+
+def command(arguments, *, input=None, timeout=120, check=True):
+    result = subprocess.run(arguments, input=input, capture_output=True, timeout=timeout)
+    if check and result.returncode:
+        # Arguments and child output may contain private material; do not echo.
+        raise RuntimeError('subprocess_failed_' + str(result.returncode))
+    return result
+
+
+def free_port():
+    with socket.socket() as listener:
+        listener.bind(('127.0.0.1', 0))
+        return listener.getsockname()[1]
+
+
+class Rehearsal:
+    def __init__(self, evidence: Path, private: Path):
+        self.private = private
+        self.evidence = evidence
+        self.report = {'format': 1, 'started_at': utc(), 'profile': 'ci-reduced',
+                       'result': 'running', 'stages': [],
+                       'scope': 'QEMU A to encrypted runner backup to new QEMU B; application-state recovery with fixture content',
+                       'limitations': ['Not a production or original 1GiB VPS capacity test.',
+                                       'Temporary per-VM CA certificates; no ACME or historical TLS-key recovery.',
+                                       'Cached packages and published ISO bytes are not backed up; missing content must be revalidated and downloaded.',
+                                       'Fixture jobs and alerts test recovery semantics; they are not upstream synchronization evidence.']}
+
+    def save(self):
+        target = self.evidence / 'recovery-result.json'
+        target.write_text(json.dumps(self.report, indent=2) + '\n')
+
+    @contextmanager
+    def stage(self, name):
+        row = {'name': name, 'started_at': utc(), 'result': 'running'}
+        self.report['stages'].append(row)
+        self.save()
+        start = time.monotonic()
+        print(json.dumps({'stage': name, 'status': 'started'}), flush=True)
+        try:
+            yield row
+            row['result'] = 'passed'
+        except BaseException as error:
+            row['result'] = 'failed'
+            row['error_type'] = type(error).__name__
+            self.report['result'] = 'failed'
+            raise
+        finally:
+            row['duration_seconds'] = round(time.monotonic() - start, 3)
+            row['finished_at'] = utc()
+            self.save()
+            print(json.dumps({'stage': name, 'status': row['result']}), flush=True)
+
+
+class Guest:
+    def __init__(self, name, work, base, key, accelerator):
+        self.name, self.work, self.key = name, work / name, key
+        self.work.mkdir(mode=0o700)
+        self.port, self.https_port = free_port(), free_port()
+        self.image, self.seed = self.work / 'root.qcow2', self.work / 'seed.img'
+        self.process = None
+        self.log_index = 0
+        host_key = self.work / 'host-key'
+        command(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(host_key)])
+        private_write(self.work / 'known_hosts', f'[127.0.0.1]:{self.port} ' + host_key.with_suffix('.pub').read_text())
+        config = {'hostname': 'sudo-recovery-' + name.lower(), 'manage_etc_hosts': True,
+                  'disable_root': False, 'ssh_pwauth': False,
+                  'users': [{'name': 'root', 'lock_passwd': True,
+                             'ssh_authorized_keys': [key.with_suffix('.pub').read_text().strip()]}],
+                  'ssh_deletekeys': False, 'ssh_genkeytypes': [],
+                  'ssh_keys': {'ed25519_private': host_key.read_text(),
+                               'ed25519_public': host_key.with_suffix('.pub').read_text().strip()}}
+        private_write(self.work / 'user-data', '#cloud-config\n' + json.dumps(config))
+        private_write(self.work / 'meta-data', json.dumps({'instance-id': 'sudo-recovery-' + secrets.token_hex(12), 'local-hostname': 'sudo-recovery-' + name.lower()}))
+        command(['cloud-localds', str(self.seed), str(self.work / 'user-data'), str(self.work / 'meta-data')])
+        command(['qemu-img', 'create', '-q', '-f', 'qcow2', '-F', 'qcow2', '-b', str(base), str(self.image), '12G'])
+        args = ['qemu-system-x86_64', '-machine', 'q35', '-accel', accelerator,
+                '-cpu', 'host' if accelerator == 'kvm' else 'max', '-smp', '2', '-m', '2048',
+                '-display', 'none', '-monitor', 'none', '-serial', 'file:' + str(self.work / 'serial.log'),
+                '-drive', f'file={self.image},if=virtio,format=qcow2',
+                '-drive', f'file={self.seed},if=virtio,format=raw,readonly=on',
+                '-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{self.port}-:22,hostfwd=tcp:127.0.0.1:{self.https_port}-:443',
+                '-device', 'virtio-net-pci,netdev=net0']
+        self.process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=(self.work / 'qemu.stderr').open('wb'))
+
+    def ssh(self):
+        return ['ssh', '-p', str(self.port), '-i', str(self.key), '-o', 'BatchMode=yes',
+                '-o', 'ConnectTimeout=5', '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
+                '-o', 'StrictHostKeyChecking=yes', '-o', 'UserKnownHostsFile=' + str(self.work / 'known_hosts'), 'root@127.0.0.1']
+
+    def execute(self, args, *, input=None, timeout=180, check=True):
+        result = command([*self.ssh(), shlex.join(args)], input=input, timeout=timeout, check=False)
+        self.log_index += 1
+        private_write(self.work / f'command-{self.log_index}.stdout', result.stdout)
+        private_write(self.work / f'command-{self.log_index}.stderr', result.stderr)
+        if check and result.returncode:
+            raise RuntimeError('guest_command_failed_' + str(result.returncode))
+        return result
+
+    def wait(self, timeout=900):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.process.poll() is not None:
+                raise RuntimeError('guest_exited_before_ssh')
+            try:
+                result = self.execute(['true'], timeout=10, check=False)
+                if result.returncode == 0:
+                    self.execute(['cloud-init', 'status', '--wait'], timeout=900)
+                    return
+            except subprocess.TimeoutExpired:
+                pass
+            time.sleep(3)
+        raise TimeoutError('guest_boot_timeout')
+
+    def copy_to(self, local, remote):
+        self.execute(['bash', '-c', 'umask 077; cat > ' + shlex.quote(remote)], input=Path(local).read_bytes())
+
+    def copy_from(self, remote, local):
+        result = self.execute(['cat', remote])
+        private_write(Path(local), result.stdout)
+
+    def json(self, args, **kwargs):
+        return json.loads(self.execute(args, **kwargs).stdout)
+
+    def fixture(self, operation):
+        return self.json(['/opt/sudo/current/.venv/bin/python', GUEST + '/source/scripts/ci_recovery_fixture.py',
+                          operation, '--expected', GUEST + '/expected.json'])
+
+    def wait_api(self):
+        for _ in range(40):
+            if self.execute(['curl', '--fail', '--silent', '--max-time', '3',
+                             'http://127.0.0.1:8000/readyz'], check=False).returncode == 0:
+                return
+            time.sleep(1)
+        raise TimeoutError('restored_api_readiness_timeout')
+
+    def stop(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.terminate()
+            try:
+                self.process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait(timeout=10)
+
+    def destroy(self):
+        self.stop()
+        # This path was created by this instance inside its private tempfile.
+        if self.work.parent.name.startswith('sudo-recovery-') and self.work.name in ('A', 'B'):
+            shutil.rmtree(self.work)
+        else:
+            raise RuntimeError('unexpected_guest_cleanup_path')
+
+
+def make_source(output):
+    names = command(['git', '-C', str(ROOT), 'ls-files', 'deploy', 'scripts']).stdout.decode().splitlines()
+    with tarfile.open(output, 'w:gz') as archive:
+        for name in names:
+            path = ROOT / name
+            if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(ROOT):
+                raise ValueError('unsafe_source_file')
+            archive.add(path, arcname=name, recursive=False)
+
+
+def prepare(guest, archive, artifact, commit, password):
+    guest.wait()
+    guest.execute(['mkdir', '-p', GUEST + '/source'])
+    guest.copy_to(archive, GUEST + '/source.tar.gz')
+    guest.execute(['tar', '-xzf', GUEST + '/source.tar.gz', '-C', GUEST + '/source', '--no-same-owner'])
+    guest.copy_to(artifact, GUEST + '/release.tar.gz')
+    private_input = json.dumps({'username': 'kevin', 'password': password}).encode()
+    guest.execute(['bash', '-c', 'umask 077; cat > ' + GUEST + '/auth.json'], input=private_input)
+    guest.execute(['bash', GUEST + '/source/scripts/ci_recovery_guest.sh', 'setup', commit], timeout=1500)
+    return guest.json(['/opt/sudo/current/.venv/bin/python', GUEST + '/source/scripts/ci_recovery_fixture.py', 'identity', '--expected', GUEST + '/expected.json'])
+
+
+def https_check(guest, password, work, commit):
+    ca = work / ('ca-' + guest.name + '.pem')
+    if not ca.exists():
+        guest.copy_from('/root/recovery-ci/tls/ca.pem', ca)
+    # curl reads Basic credentials from stdin configuration, never process argv.
+    args = ['curl', '--silent', '--show-error', '--max-time', '30', '--noproxy', '*', '--cacert', str(ca),
+            '--connect-to', f'dev.sudo.kevin.moe:443:127.0.0.1:{guest.https_port}']
+    unauth = command([*args, '--output', '/dev/null', '--write-out', '%{http_code}', 'https://dev.sudo.kevin.moe/api/v1/status']).stdout.decode()
+    if unauth != '401':
+        raise RuntimeError('https_authentication_boundary_failed')
+    value = json.loads(command([*args, '--fail', '--config', '-', 'https://dev.sudo.kevin.moe/api/v1/status'],
+                              input=('user = "kevin:' + password + '"\n').encode()).stdout)
+    assert value['version']['commit'] == commit and len(value['packages']) == 6 and len(value['releases']) == 9
+    return {'tls_verified_with_temporary_ca': True, 'unauthenticated_status': 401,
+            'authenticated_status': 200, 'package_count': 6, 'release_count': 9, 'version_commit_matches': True}
+
+
+def negative_restore_checks(guest, work, commit, cipher_hash):
+    """Wrong key and modified ciphertext must fail in real age inside guest B."""
+    snapshot_code = (
+        "import hashlib,json,sys; from pathlib import Path; "
+        "sys.path.insert(0,'/root/recovery-ci/source/scripts'); import recovery_bundle as r; "
+        "state={name:hashlib.sha256(Path(e.path).read_bytes()).hexdigest() "
+        "for name,e in r.ENTRIES.items() if name!='state.sqlite3' and Path(e.path).exists()}; "
+        "Path('/root/recovery-ci/negative-state.json').write_text(json.dumps(state)); "
+        "assert not r.DATABASE.exists()")
+    guest.execute(['python3', '-c', snapshot_code])
+    wrong_key = work / 'wrong-age-identity'
+    command(['age-keygen', '-o', str(wrong_key)])
+    os.chmod(wrong_key, 0o600)
+    guest.copy_to(wrong_key, GUEST + '/wrong-age-identity')
+    altered = bytearray((work / 'backup.age').read_bytes())
+    if len(altered) < 256:
+        raise RuntimeError('encrypted_fixture_unexpectedly_short')
+    altered[-1] ^= 1
+    private_write(work / 'tampered.age', bytes(altered))
+    guest.copy_to(work / 'tampered.age', GUEST + '/tampered.age')
+    cases = [('wrong_identity', 'wrong-age-identity', 'backup.age', cipher_hash),
+             # Recompute the transport digest so the age authentication layer,
+             # not merely the outer download checksum, must reject the change.
+             ('tampered_ciphertext', 'age-identity', 'tampered.age', hashlib.sha256(altered).hexdigest())]
+    evidence = []
+    for name, key, bundle, digest in cases:
+        result = guest.execute(['python3', GUEST + '/source/scripts/recovery_bundle.py', 'restore', '--profile', 'ci-reduced',
+                                '--expected-commit', commit, '--expected-sha256', digest, '--identity', GUEST + '/' + key,
+                                '--bundle', GUEST + '/' + bundle, '--confirm-empty-state'], check=False)
+        response = json.loads(result.stdout)
+        if result.returncode != 1 or response != {'operation': 'restore', 'result': 'failed', 'reason': 'age_operation_failed'}:
+            raise RuntimeError('negative_restore_did_not_fail_at_age')
+        guest.execute(['python3', '-c',
+                       "import hashlib,json,sys; from pathlib import Path; "
+                       "sys.path.insert(0,'/root/recovery-ci/source/scripts'); import recovery_bundle as r; "
+                       "expected=json.loads(Path('/root/recovery-ci/negative-state.json').read_text()); "
+                       "actual={name:hashlib.sha256(Path(e.path).read_bytes()).hexdigest() "
+                       "for name,e in r.ENTRIES.items() if name!='state.sqlite3' and Path(e.path).exists()}; "
+                       "assert actual==expected; assert not r.DATABASE.exists(); "
+                       "assert not (r.BASE/'incomplete').exists(); assert not (r.BASE/'pending').exists(); "
+                       "assert not any(r.unit_states(r.RESTORE_UNITS).values())"])
+        evidence.append({'case': name, 'rejected_by_real_age': True, 'destination_database_absent': True,
+                         'allowlisted_configuration_unchanged': True, 'services_stopped': True})
+    guest.execute(['rm', '-f', GUEST + '/wrong-age-identity', GUEST + '/tampered.age', GUEST + '/negative-state.json'])
+    return evidence
+
+
+def run(args):
+    if sys.platform != 'linux' or os.environ.get('GITHUB_ACTIONS') != 'true':
+        raise RuntimeError('run_only_on_disposable_linux_GitHub_Actions_runner')
+    if not re.fullmatch('[0-9a-f]{40}', args.commit):
+        raise ValueError('full_commit_required')
+    if command(['git', '-C', str(ROOT), 'rev-parse', 'HEAD']).stdout.decode().strip() != args.commit:
+        raise ValueError('source_commit_mismatch')
+    artifact = args.artifact.resolve(strict=True)
+    args.evidence_dir.mkdir(parents=True, exist_ok=False)
+    os.umask(0o077)
+    guests = []
+    with tempfile.TemporaryDirectory(prefix='sudo-recovery-', dir=os.environ['RUNNER_TEMP']) as temporary:
+        work = Path(temporary)
+        rehearsal = Rehearsal(args.evidence_dir, work)
+        try:
+            with rehearsal.stage('runner_preflight') as stage:
+                for binary in ('qemu-system-x86_64', 'qemu-img', 'cloud-localds', 'ssh', 'ssh-keygen', 'age-keygen', 'curl'):
+                    if not shutil.which(binary):
+                        raise RuntimeError('missing_runner_dependency')
+                free = shutil.disk_usage(work).free
+                if free < 10 * 1024**3:
+                    raise RuntimeError('runner_requires_10GiB_free')
+                accelerator = 'kvm' if os.access('/dev/kvm', os.R_OK | os.W_OK) else 'tcg'
+                if args.acceleration != 'auto':
+                    if args.acceleration == 'kvm' and accelerator != 'kvm':
+                        raise RuntimeError('requested_kvm_unavailable')
+                    accelerator = args.acceleration
+                stage.update(accelerator=accelerator, runner_free_bytes=free, guest_ram_mib=2048,
+                             guest_vcpus=2, guest_root_virtual_gib=12, guest_iso_filesystem_mib=128)
+                rehearsal.report['commit'] = args.commit
+                rehearsal.report['release_archive_sha256'] = hashlib.file_digest(artifact.open('rb'), 'sha256').hexdigest()
+            with rehearsal.stage('official_pinned_cloud_image') as stage:
+                base = work / 'base.qcow2'
+                digest = hashlib.sha512()
+                with urllib.request.urlopen(IMAGE_URL, timeout=60) as response, base.open('xb') as target:
+                    if not response.url.startswith('https://'):
+                        raise RuntimeError('image_download_must_use_https')
+                    while data := response.read(1024**2):
+                        digest.update(data)
+                        target.write(data)
+                if digest.hexdigest() != IMAGE_SHA512:
+                    raise RuntimeError('official_image_checksum_mismatch')
+                os.chmod(base, 0o444)
+                stage.update(url=IMAGE_URL, sha512=IMAGE_SHA512, checksum_verified=True)
+            key = work / 'ssh-key'
+            command(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)])
+            identity = work / 'age-identity'
+            command(['age-keygen', '-o', str(identity)])
+            os.chmod(identity, 0o600)
+            recipient = command(['age-keygen', '-y', str(identity)]).stdout.decode().strip()
+            archive = work / 'source.tar.gz'
+            make_source(archive)
+            password = secrets.token_urlsafe(32)
+            with rehearsal.stage('guest_A_real_systemd_setup') as stage:
+                a = Guest('A', work, base, key, accelerator)
+                guests.append(a)
+                stage['guest'] = prepare(a, archive, artifact, args.commit, password)
+                stage['https'] = https_check(a, password, work, args.commit)
+            with rehearsal.stage('guest_A_fixture_and_encrypted_export') as stage:
+                stage['fixture'] = a.fixture('seed')
+                a.copy_from(GUEST + '/expected.json', work / 'expected.json')
+                exported = a.json(['python3', GUEST + '/source/scripts/recovery_bundle.py', 'export', '--profile', 'ci-reduced',
+                                   '--commit', args.commit, '--recipient', recipient, '--output', GUEST + '/backup.age'])
+                a.copy_from(GUEST + '/backup.age', work / 'backup.age')
+                cipher_hash = hashlib.file_digest((work / 'backup.age').open('rb'), 'sha256').hexdigest()
+                if exported['sha256'] != cipher_hash:
+                    raise RuntimeError('encrypted_backup_transfer_hash_mismatch')
+                stage.update(export=exported, encrypted_backup_sha256=cipher_hash,
+                             api_resumed=a.execute(['systemctl', 'is-active', '--quiet', 'sudo-api.service'], check=False).returncode == 0)
+                if not stage['api_resumed']:
+                    raise RuntimeError('export_did_not_resume_original_api')
+            with rehearsal.stage('destroy_guest_A') as stage:
+                a.destroy()
+                stage.update(process_exited=a.process.poll() is not None, overlay_removed=not a.image.exists())
+                assert stage['process_exited'] and stage['overlay_removed']
+            with rehearsal.stage('guest_B_clean_real_systemd_setup') as stage:
+                b = Guest('B', work, base, key, accelerator)
+                guests.append(b)
+                stage['guest'] = prepare(b, archive, artifact, args.commit, secrets.token_urlsafe(32))
+                if stage['guest']['boot_id'] == rehearsal.report['stages'][2]['guest']['boot_id']:
+                    raise RuntimeError('new_guest_identity_not_independent')
+            with rehearsal.stage('guest_B_reject_invalid_encrypted_backups') as stage:
+                for local, remote in [('backup.age', 'backup.age'), ('age-identity', 'age-identity'), ('expected.json', 'expected.json')]:
+                    b.copy_to(work / local, GUEST + '/' + remote)
+                b.execute(['bash', GUEST + '/source/scripts/ci_recovery_guest.sh', 'prepare-restore', args.commit])
+                stage['negative_cases'] = negative_restore_checks(b, work, args.commit, cipher_hash)
+            with rehearsal.stage('guest_B_restore_and_validate_stopped_state') as stage:
+                stage['restore'] = b.json(['python3', GUEST + '/source/scripts/recovery_bundle.py', 'restore', '--profile', 'ci-reduced',
+                                          '--expected-commit', args.commit, '--expected-sha256', cipher_hash,
+                                          '--identity', GUEST + '/age-identity', '--bundle', GUEST + '/backup.age', '--confirm-empty-state'])
+                stage['fixture'] = b.fixture('check-restored')
+                b.execute(['rm', '-f', GUEST + '/age-identity'])
+            with rehearsal.stage('guest_B_reconcile_and_serve') as stage:
+                b.execute(['bash', GUEST + '/source/scripts/ci_recovery_guest.sh', 'activate', args.commit])
+                b.wait_api()
+                stage['fixture'] = b.fixture('check-running')
+                stage['https'] = https_check(b, password, work, args.commit)
+            with rehearsal.stage('guest_B_reboot_and_verify') as stage:
+                old_boot = b.execute(['cat', '/proc/sys/kernel/random/boot_id']).stdout.strip()
+                b.execute(['systemctl', 'reboot'], check=False)
+                time.sleep(8)
+                b.wait()
+                new_boot = b.execute(['cat', '/proc/sys/kernel/random/boot_id']).stdout.strip()
+                if old_boot == new_boot:
+                    raise RuntimeError('guest_reboot_not_observed')
+                # /run is intentionally volatile. Reassert the same disposable
+                # guest marker after reboot, before invoking the guarded checker.
+                b.execute(['python3', '-c', "from pathlib import Path; p=Path('/run/sudo-recovery-ci.json'); p.write_text('{\"profile\":\"ci-reduced\",\"format\":1}'); p.chmod(0o600)"])
+                b.wait_api()
+                stage['boot_changed'] = True
+                stage['fixture'] = b.fixture('check-running')
+                stage['https'] = https_check(b, password, work, args.commit)
+            rehearsal.report['result'] = 'passed'
+        finally:
+            for guest in reversed(guests):
+                guest.stop()
+            rehearsal.report['finished_at'] = utc()
+            rehearsal.report['private_artifacts_uploaded'] = False
+            rehearsal.save()
+    # TemporaryDirectory removes every guest image, credential and raw log.
+    return 0
+
+
+if __name__ == '__main__':
+    # Cancellation must run the VM/credential cleanup path as well.
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--artifact', type=Path, required=True)
+    parser.add_argument('--commit', required=True)
+    parser.add_argument('--evidence-dir', type=Path, required=True)
+    parser.add_argument('--acceleration', choices=('auto', 'kvm', 'tcg'), default='auto')
+    try:
+        sys.exit(run(parser.parse_args()))
+    except Exception as error:
+        print(json.dumps({'result': 'failed', 'error_type': type(error).__name__}), file=sys.stderr)
+        sys.exit(1)
