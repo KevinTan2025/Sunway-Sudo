@@ -201,7 +201,8 @@ else
     temporary=$(mktemp "$image_dir/metrics-new.XXXXXX")
     chmod 0600 "$temporary"
     fallocate -l 536870912 "$temporary"
-    mkfs.ext4 -F -E nodiscard -m 0 -L sudometrics "$temporary"
+    # Lazy inode zeroing after loop mount can punch holes in a reserved file.
+    mkfs.ext4 -F -E nodiscard,lazy_itable_init=0,lazy_journal_init=0 -m 0 -L sudometrics "$temporary"
     # Re-reserve any holes punched by mkfs; keep size/content unchanged.
     fallocate -l 536870912 "$temporary"
     ln -- "$temporary" "$image"
@@ -220,6 +221,7 @@ systemctl enable --now var-lib-sudometrics.mount
 [[ $(findmnt -n -o FSTYPE --mountpoint "$mount_dir") == ext4 ]] || die 'Metrics mount is not ext4.'
 device=$(findmnt -n -o SOURCE --mountpoint "$mount_dir")
 [[ $device == /dev/loop* && $(losetup --noheadings --output BACK-FILE "$device" | xargs) == "$image" ]] || die 'Metrics mount uses an unexpected backing file.'
+(( $(stat -c %b "$image") * 512 >= 536870912 )) || die 'Metrics backing allocation changed after mounting.'
 for option in nodev nosuid noexec; do
     findmnt -n -o OPTIONS --mountpoint "$mount_dir" | tr ',' '\n' | grep -Fxq "$option" || die "Missing metrics mount option: $option"
 done

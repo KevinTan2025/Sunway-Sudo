@@ -17,6 +17,29 @@ import ci_recovery_apt as apt
 import ci_recovery_platform as platform
 
 
+@pytest.mark.parametrize("logical,allocated", [(4096, 3584), (3584, 4096)])
+def test_storage_refuses_sparse_or_wrong_size_image_with_path_free_diagnostic(
+    logical, allocated, monkeypatch
+):
+    image = SimpleNamespace(
+        stat=lambda: SimpleNamespace(st_size=logical, st_blocks=allocated // 512),
+        is_symlink=lambda: False,
+    )
+    monkeypatch.setattr(platform, "IMAGES", {"iso": (image, Path("/private-fixture"), 4096)})
+    monkeypatch.setattr(
+        platform.shutil, "disk_usage", lambda _: SimpleNamespace(free=3 * platform.GIB)
+    )
+    with pytest.raises(platform.StorageFailure, match="platform_image_not_reserved") as caught:
+        platform.storage()
+    assert caught.value.storage == {
+        "image": "iso",
+        "expected_bytes": 4096,
+        "logical_bytes": logical,
+        "allocated_bytes": allocated,
+    }
+    assert "private" not in json.dumps(caught.value.storage)
+
+
 @pytest.mark.parametrize(
     "filename",
     (

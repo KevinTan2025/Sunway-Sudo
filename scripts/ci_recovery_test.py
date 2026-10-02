@@ -298,6 +298,38 @@ class RecoveryRunnerBoundaryTests(unittest.TestCase):
         )
         self.assertNotIn("secret", json.dumps(result))
 
+    def test_storage_failure_diagnostics_allow_only_bounded_anonymous_capacity(self):
+        def diagnostic(storage):
+            return ci.safe_guest_diagnostic(
+                json.dumps(
+                    {
+                        "result": "failed",
+                        "reason": "platform_image_not_reserved",
+                        "storage": storage,
+                    }
+                ).encode(),
+                b"private raw stderr",
+            )
+
+        allowed = {
+            "image": "iso",
+            "expected_bytes": 4096,
+            "logical_bytes": 4096,
+            "allocated_bytes": 3584,
+        }
+        self.assertEqual(
+            diagnostic({**allowed, "private_path": "/private/key", "secret": "password"}),
+            {"guest_reason": "platform_image_not_reserved", "guest_storage": allowed},
+        )
+        for changes in (
+            {"image": "/private/key"},
+            {"allocated_bytes": -1},
+            {"allocated_bytes": True},
+            {"allocated_bytes": "secret"},
+            {"expected_bytes": 65 * 1024**3},
+        ):
+            self.assertNotIn("guest_storage", diagnostic({**allowed, **changes}))
+
     def test_cloud_init_host_keys_use_schema_valid_configuration(self):
         with tempfile.TemporaryDirectory(prefix="sudo-recovery-") as folder:
             root = Path(folder)

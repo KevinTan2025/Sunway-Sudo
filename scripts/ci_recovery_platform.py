@@ -39,6 +39,17 @@ IMAGES = {
 }
 
 
+class StorageFailure(recovery.RecoveryError):
+    def __init__(self, name, expected, identity):
+        super().__init__("platform_image_not_reserved")
+        self.storage = {
+            "image": name,
+            "expected_bytes": expected,
+            "logical_bytes": identity.st_size,
+            "allocated_bytes": identity.st_blocks * 512,
+        }
+
+
 def require(condition, reason):
     if not condition:
         raise recovery.RecoveryError(reason)
@@ -71,16 +82,16 @@ def storage():
     require(result["root_free_bytes"] >= 2 * GIB, "platform_system_reserve_consumed")
     for name, (image, mount, size) in IMAGES.items():
         identity = image.stat()
-        require(
-            not image.is_symlink()
-            and identity.st_size == size
-            and identity.st_blocks * 512 >= size,
-            "platform_image_not_reserved",
+        reserved = (
+            not image.is_symlink() and identity.st_size == size and identity.st_blocks * 512 >= size
         )
+        if not reserved:
+            raise StorageFailure(name, size, identity)
         require(os.path.ismount(mount), "platform_filesystem_not_mounted")
         used = shutil.disk_usage(mount)
         result["filesystems"][name] = {
             "image_bytes": size,
+            "allocated_bytes": identity.st_blocks * 512,
             "total_bytes": used.total,
             "free_bytes": used.free,
         }
@@ -576,6 +587,7 @@ def main():
                     "reason": reason,
                     "error_type": type(error).__name__,
                     "script_line": local[-1].lineno if local else None,
+                    **({"storage": error.storage} if isinstance(error, StorageFailure) else {}),
                 }
             )
         )
