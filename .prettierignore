@@ -1,0 +1,12 @@
+# Local evidence, credentials and generated output are never formatting input.
+**/docs/plans/**
+**/docs/logs/**
+**/private/**
+**/artifacts/**
+**/generated/**
+**/node_modules/**
+**/dist/**
+**/coverage/**
+**/.venv/**
+**/.env*
+**/pnpm-lock.yaml

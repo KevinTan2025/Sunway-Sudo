@@ -15,9 +15,14 @@ def nginx_line(offset=0, method="GET", status=200, amount=1000):
 
 def test_dedicated_download_bytes_exclude_head_redirect_and_errors(tmp_path):
     path = tmp_path / "apt.log"
-    path.write_text(nginx_line(-100, amount=20) + nginx_line(-100, status=206, amount=30)
-                    + nginx_line(-10, method="HEAD", amount=999) + nginx_line(-5, status=404, amount=999)
-                    + nginx_line(-3, status=502, amount=999) + nginx_line(-1, status=308, amount=999))
+    path.write_text(
+        nginx_line(-100, amount=20)
+        + nginx_line(-100, status=206, amount=30)
+        + nginx_line(-10, method="HEAD", amount=999)
+        + nginx_line(-5, status=404, amount=999)
+        + nginx_line(-3, status=502, amount=999)
+        + nginx_line(-1, status=308, amount=999)
+    )
     result = collect_metrics(MetricsSettings(nginx_logs=(path,)), now=NOW)
     source = result["sources"]["nginx"]
     assert source["requests"] == 6 and source["download_bytes"] == 50
@@ -28,7 +33,9 @@ def test_dedicated_download_bytes_exclude_head_redirect_and_errors(tmp_path):
 
 def test_acng_request_estimate_is_distinct_from_byte_reuse(tmp_path):
     path = tmp_path / "apt-cacher.log"
-    path.write_text(f"{int(NOW - 10)}|I|100\n{int(NOW - 9)}|O|100\n{int(NOW - 8)}|O|300\n{int(NOW - 5)}|E|10\n")
+    path.write_text(
+        f"{int(NOW - 10)}|I|100\n{int(NOW - 9)}|O|100\n{int(NOW - 8)}|O|300\n{int(NOW - 5)}|E|10\n"
+    )
     result = collect_metrics(MetricsSettings(acng_logs=(path,)), now=NOW)
     acng = result["sources"]["acng"]
     assert acng["cache_hit_ratio"] == 0.5
@@ -66,7 +73,15 @@ def test_rotations_and_window_boundaries(tmp_path):
     assert result["sources"]["nginx"]["coverage"] == "bounded_log_window"
 
 
-@pytest.mark.parametrize("line", ["1790927999|O|100|192.0.2.5|secret/url\n", "1790927999|O|-1\n", "1790927999|O|100", "invalid\n"])
+@pytest.mark.parametrize(
+    "line",
+    [
+        "1790927999|O|100|192.0.2.5|secret/url\n",
+        "1790927999|O|-1\n",
+        "1790927999|O|100",
+        "invalid\n",
+    ],
+)
 def test_private_malformed_or_partial_log_never_leaks_or_undercounts(tmp_path, line):
     path = tmp_path / "apt-cacher.log"
     path.write_text(line)

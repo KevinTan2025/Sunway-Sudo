@@ -28,10 +28,30 @@ def certificates(tmp_path_factory):
     if executable is None:
         pytest.skip("Real local TLS fixtures require OpenSSL")
     for name, days in (("healthy", 30), ("expiring", 1)):
-        subprocess.run([executable, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                        "-keyout", f"{name}.key", "-out", f"{name}.pem", "-days", str(days),
-                        "-subj", "/CN=mirror.test", "-addext", "subjectAltName=DNS:mirror.test"],
-                       cwd=directory, capture_output=True, check=True, timeout=30)
+        subprocess.run(
+            [
+                executable,
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                f"{name}.key",
+                "-out",
+                f"{name}.pem",
+                "-days",
+                str(days),
+                "-subj",
+                "/CN=mirror.test",
+                "-addext",
+                "subjectAltName=DNS:mirror.test",
+            ],
+            cwd=directory,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
     return directory
 
 
@@ -71,9 +91,15 @@ def certificate_server(directory, name="healthy"):
         thread.join(timeout=5)
 
 
-def test_real_tls_reads_public_certificate_with_sni_and_without_http_or_dns(certificates, monkeypatch, tmp_path):
+def test_real_tls_reads_public_certificate_with_sni_and_without_http_or_dns(
+    certificates, monkeypatch, tmp_path
+):
     with certificate_server(certificates) as (port, trusted, requests):
-        monkeypatch.setattr(socket, "getaddrinfo", lambda *_: (_ for _ in ()).throw(AssertionError("DNS is forbidden")))
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda *_: (_ for _ in ()).throw(AssertionError("DNS is forbidden")),
+        )
         monkeypatch.setenv("HTTPS_PROXY", "http://invalid-proxy.example:1234")
         keylog = tmp_path / "must-not-exist"
         monkeypatch.setenv("SSLKEYLOGFILE", str(keylog))
@@ -93,10 +119,30 @@ def test_real_expiring_certificate_has_warning_and_exact_threshold(certificates)
     with certificate_server(certificates) as (port, trusted, _):
         valid = local_certificate_status("mirror.test", _context=trusted, _port=port)
         threshold = valid["expires_at"] - 14 * 86400
-        assert local_certificate_status("mirror.test", now=threshold - 1, _context=trusted, _port=port)["outcome"] == "healthy"
-        assert local_certificate_status("mirror.test", now=threshold, _context=trusted, _port=port)["reason"] == "certificate_expiring"
-        assert local_certificate_status("mirror.test", now=valid["expires_at"], _context=trusted, _port=port)["severity"] == "critical"
-        assert local_certificate_status("mirror.test", now=valid["not_before"] - 1, _context=trusted, _port=port)["reason"] == "certificate_outside_validity"
+        assert (
+            local_certificate_status(
+                "mirror.test", now=threshold - 1, _context=trusted, _port=port
+            )["outcome"]
+            == "healthy"
+        )
+        assert (
+            local_certificate_status("mirror.test", now=threshold, _context=trusted, _port=port)[
+                "reason"
+            ]
+            == "certificate_expiring"
+        )
+        assert (
+            local_certificate_status(
+                "mirror.test", now=valid["expires_at"], _context=trusted, _port=port
+            )["severity"]
+            == "critical"
+        )
+        assert (
+            local_certificate_status(
+                "mirror.test", now=valid["not_before"] - 1, _context=trusted, _port=port
+            )["reason"]
+            == "certificate_outside_validity"
+        )
 
 
 def test_real_untrusted_certificate_and_wrong_hostname_are_critical(certificates):
@@ -141,9 +187,24 @@ def test_verification_cannot_be_disabled(certificates):
     assert result["outcome"] == "unknown" and result["reason"] == "trust_configuration_unavailable"
 
 
-@pytest.mark.parametrize("host", ["https://mirror.test", "name/path", "name:443", "bad..test", "-bad.test", "bad-.test", "a" * 64 + ".test", "a\x00b", ""])
+@pytest.mark.parametrize(
+    "host",
+    [
+        "https://mirror.test",
+        "name/path",
+        "name:443",
+        "bad..test",
+        "-bad.test",
+        "bad-.test",
+        "a" * 64 + ".test",
+        "a\x00b",
+        "",
+    ],
+)
 def test_invalid_hostname_never_reaches_network(host, monkeypatch):
-    monkeypatch.setattr(socket, "socket", lambda *_: (_ for _ in ()).throw(AssertionError("network")))
+    monkeypatch.setattr(
+        socket, "socket", lambda *_: (_ for _ in ()).throw(AssertionError("network"))
+    )
     with pytest.raises(ValueError):
         local_certificate_status(host)
 
@@ -154,9 +215,17 @@ def test_warning_window_is_bounded(days):
         local_certificate_status("mirror.test", warning_days=days)
 
 
-def test_certificate_alert_deduplicates_escalates_keeps_unknown_and_resolves_fresh_only(db_path, monkeypatch):
-    observation = {"outcome": "unhealthy", "severity": "warning", "reason": "certificate_expiring",
-                   "expires_at": 500, "not_before": 1, "warning_days": 14}
+def test_certificate_alert_deduplicates_escalates_keeps_unknown_and_resolves_fresh_only(
+    db_path, monkeypatch
+):
+    observation = {
+        "outcome": "unhealthy",
+        "severity": "warning",
+        "reason": "certificate_expiring",
+        "expires_at": 500,
+        "not_before": 1,
+        "warning_days": 14,
+    }
     monkeypatch.setattr(module, "local_certificate_status", lambda *a, **k: observation.copy())
     monitor = Monitor(db_path)
     monitor.certificate("mirror.test", observed_at=100)
@@ -168,7 +237,11 @@ def test_certificate_alert_deduplicates_escalates_keeps_unknown_and_resolves_fre
     monitor.certificate("mirror.test", observed_at=103)
     alert = AlertStore(db_path).public_list()["alerts"][0]
     assert alert["state"] == "open" and alert["severity"] == "critical"
-    monkeypatch.setattr(module, "local_certificate_status", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("private sampler detail")))
+    monkeypatch.setattr(
+        module,
+        "local_certificate_status",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("private sampler detail")),
+    )
     assert monitor.certificate("mirror.test", observed_at=104)["outcome"] == "unknown"
     assert AlertStore(db_path).public_list()["alerts"][0]["state"] == "open"
     observation.update(outcome="healthy", severity="warning", reason="certificate_valid")
@@ -178,19 +251,38 @@ def test_certificate_alert_deduplicates_escalates_keeps_unknown_and_resolves_fre
     monitor.certificate("mirror.test", observed_at=105)
     report = AlertStore(db_path).public_list()
     assert len(report["alerts"]) == 1 and report["alerts"][0]["state"] == "resolved"
-    assert "private sampler detail" not in json.dumps(report) and "mirror.test" not in json.dumps(report)
+    assert "private sampler detail" not in json.dumps(report) and "mirror.test" not in json.dumps(
+        report
+    )
     with connect(db_path, readonly=True) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM alert_events WHERE event='escalated'").fetchone()[0] == 1
-        assert connection.execute("SELECT COUNT(*) FROM monitor_observations WHERE code='tls_certificate'").fetchone()[0] == 1
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM alert_events WHERE event='escalated'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM monitor_observations WHERE code='tls_certificate'"
+            ).fetchone()[0]
+            == 1
+        )
 
 
 def test_collect_once_only_enables_tls_explicitly(db_path, monkeypatch):
     calls = []
-    monkeypatch.setattr(Monitor, "certificate", lambda self, host, **kw: calls.append((host, kw)) or {"outcome": "healthy"})
+    monkeypatch.setattr(
+        Monitor,
+        "certificate",
+        lambda self, host, **kw: calls.append((host, kw)) or {"outcome": "healthy"},
+    )
     Monitor(db_path).collect_once()
     assert calls == []
     result = Monitor(db_path).collect_once(tls_hostname="mirror.test", tls_warning_days=14)
-    assert calls[0][0] == "mirror.test" and result["collected"]["tls-certificate"]["outcome"] == "healthy"
+    assert (
+        calls[0][0] == "mirror.test"
+        and result["collected"]["tls-certificate"]["outcome"] == "healthy"
+    )
 
 
 def test_cli_uses_configured_hostname_and_cannot_select_remote_target(db_path, monkeypatch, capsys):

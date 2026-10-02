@@ -43,10 +43,12 @@ jobs:
           python -m pip install --no-deps --no-build-isolation -e backend
           npm install --global pnpm@11.25.0
           pnpm --dir frontend install --frozen-lockfile
-      - name: Check Python errors and dependency advisories
+      - name: Check formatting, Python errors and dependency advisories
         run: |
           python -m venv "$RUNNER_TEMP/quality-tools"
           "$RUNNER_TEMP/quality-tools/bin/pip" install ruff==0.16.10 pip-audit==2.10.1
+          "$RUNNER_TEMP/quality-tools/bin/ruff" format --check backend/src backend/tests scripts deploy tests
+          pnpm --dir frontend format:check
           "$RUNNER_TEMP/quality-tools/bin/ruff" check backend/src backend/tests scripts deploy tests --select E9,F63,F7,F82
           "$RUNNER_TEMP/quality-tools/bin/pip-audit" -r backend/requirements-dev.txt --no-deps --disable-pip
           pnpm --dir frontend audit

@@ -10,8 +10,14 @@ from sudo_mirror.database import SCHEMA_VERSION, connect, initialize, ready
 
 
 def observe(store, outcome, now, **kwargs):
-    return store.observe(code="service_unavailable", subject="sudo-api.service", outcome=outcome,
-                         provenance="fixture", observed_at=now, **kwargs)
+    return store.observe(
+        code="service_unavailable",
+        subject="sudo-api.service",
+        outcome=outcome,
+        provenance="fixture",
+        observed_at=now,
+        **kwargs,
+    )
 
 
 def test_alert_lifecycle_is_deduplicated_acknowledged_and_reopened(db_path):
@@ -22,7 +28,10 @@ def test_alert_lifecycle_is_deduplicated_acknowledged_and_reopened(db_path):
     acknowledged = store.acknowledge(alert_id, actor="operator", now=120)
     assert acknowledged["state"] == "acknowledged"
     assert acknowledged["resolved"] is False
-    assert store.acknowledge(alert_id, actor="other-operator", now=125)["acknowledged_at"] == acknowledged["acknowledged_at"]
+    assert (
+        store.acknowledge(alert_id, actor="other-operator", now=125)["acknowledged_at"]
+        == acknowledged["acknowledged_at"]
+    )
     observe(store, "unhealthy", 130)
     observe(store, "unknown", 140)
     assert AlertStore(db_path).public_list()["alerts"][0]["state"] == "acknowledged"
@@ -43,7 +52,9 @@ def test_alert_lifecycle_is_deduplicated_acknowledged_and_reopened(db_path):
     assert reopened["first_seen"] == recovered["first_seen"]
     assert "acknowledged_by" not in reopened
     with connect(db_path, readonly=True) as connection:
-        assert [row[0] for row in connection.execute("SELECT event FROM alert_events ORDER BY id")] == ["raised", "acknowledged", "resolved", "reopened"]
+        assert [
+            row[0] for row in connection.execute("SELECT event FROM alert_events ORDER BY id")
+        ] == ["raised", "acknowledged", "resolved", "reopened"]
 
 
 def test_severity_escalation_requires_a_new_acknowledgement(db_path):
@@ -56,7 +67,12 @@ def test_severity_escalation_requires_a_new_acknowledgement(db_path):
     assert alert["severity"] == "critical"
     assert alert["reopened_count"] == 0
     with connect(db_path, readonly=True) as connection:
-        assert connection.execute("SELECT event FROM alert_events ORDER BY id DESC LIMIT 1").fetchone()[0] == "escalated"
+        assert (
+            connection.execute(
+                "SELECT event FROM alert_events ORDER BY id DESC LIMIT 1"
+            ).fetchone()[0]
+            == "escalated"
+        )
 
 
 def test_stale_or_duplicate_observations_do_not_undo_newer_evidence(db_path):
@@ -90,8 +106,20 @@ def test_parallel_observers_create_one_persistent_incident(db_path):
 
 def test_fixture_recovery_cannot_resolve_a_runtime_incident(db_path):
     store = AlertStore(db_path)
-    store.observe(code="disk_low", subject="mirror-storage", outcome="unhealthy", provenance="runtime", observed_at=100)
-    store.observe(code="disk_low", subject="mirror-storage", outcome="healthy", provenance="fixture", observed_at=110)
+    store.observe(
+        code="disk_low",
+        subject="mirror-storage",
+        outcome="unhealthy",
+        provenance="runtime",
+        observed_at=100,
+    )
+    store.observe(
+        code="disk_low",
+        subject="mirror-storage",
+        outcome="healthy",
+        provenance="fixture",
+        observed_at=110,
+    )
     alert = store.public_list()["alerts"][0]
     assert alert["state"] == "open"
     assert alert["provenance"] == "runtime"
@@ -100,9 +128,16 @@ def test_fixture_recovery_cannot_resolve_a_runtime_incident(db_path):
 def test_alert_filters_and_counts_include_records_beyond_page_limit(db_path):
     store = AlertStore(db_path)
     for index in range(3):
-        store.observe(code="service_unavailable", subject=f"test-{index}.service", outcome="unhealthy", observed_at=100)
+        store.observe(
+            code="service_unavailable",
+            subject=f"test-{index}.service",
+            outcome="unhealthy",
+            observed_at=100,
+        )
     store.acknowledge(1, actor="operator", now=110)
-    store.observe(code="service_unavailable", subject="test-1.service", outcome="healthy", observed_at=120)
+    store.observe(
+        code="service_unavailable", subject="test-1.service", outcome="healthy", observed_at=120
+    )
     data = store.public_list(limit=1)
     assert len(data["alerts"]) == 1
     assert data["counts"] == {"open": 1, "acknowledged": 1, "resolved": 1}
@@ -131,4 +166,7 @@ def test_version_one_alert_migration_preserves_existing_evidence(tmp_path: Path)
     assert "private evidence" not in str(alert)
     with connect(path, readonly=True) as connection:
         assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
-        assert connection.execute("SELECT details FROM alerts WHERE id=17").fetchone()[0] == "private evidence"
+        assert (
+            connection.execute("SELECT details FROM alerts WHERE id=17").fetchone()[0]
+            == "private evidence"
+        )

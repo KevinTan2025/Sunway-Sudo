@@ -18,8 +18,17 @@ from .database import check_schema, transaction
 from .timestamps import timestamp, utc
 
 SOURCES = ("nginx-apt", "nginx-iso", "acng")
-COUNTERS = ("requests", "download_bytes", "http_4xx", "http_5xx", "incoming_records",
-            "outgoing_records", "upstream_bytes", "served_bytes", "error_bytes")
+COUNTERS = (
+    "requests",
+    "download_bytes",
+    "http_4xx",
+    "http_5xx",
+    "incoming_records",
+    "outgoing_records",
+    "upstream_bytes",
+    "served_bytes",
+    "error_bytes",
+)
 PUBLIC_COUNTERS = COUNTERS[:4]
 READ_LIMIT = 512 * 1024  # per source, at most 1.5 MiB per invocation
 ANCHOR = 256
@@ -38,8 +47,12 @@ def _zero() -> dict:
     return dict.fromkeys(COUNTERS, 0)
 
 
-def _daily(connection, source, day, *, observed=False, start=None, end=None, reason=None, increments=None):
-    row = connection.execute("SELECT * FROM metric_daily WHERE day=? AND source=?", (day, source)).fetchone()
+def _daily(
+    connection, source, day, *, observed=False, start=None, end=None, reason=None, increments=None
+):
+    row = connection.execute(
+        "SELECT * FROM metric_daily WHERE day=? AND source=?", (day, source)
+    ).fetchone()
     counters = json.loads(row["counters"]) if row else _zero()
     reasons = set(json.loads(row["reasons"])) if row else set()
     if reason:
@@ -58,8 +71,15 @@ def _daily(connection, source, day, *, observed=False, start=None, end=None, rea
         "INSERT INTO metric_daily(day,source,observed,coverage_start,coverage_end,counters,reasons) VALUES(?,?,?,?,?,?,?) "
         "ON CONFLICT(day,source) DO UPDATE SET observed=excluded.observed,coverage_start=excluded.coverage_start,"
         "coverage_end=excluded.coverage_end,counters=excluded.counters,reasons=excluded.reasons",
-        (day, source, int(observed or row is not None and row["observed"]), begin, finish,
-         json.dumps(counters, sort_keys=True), json.dumps(sorted(reasons))),
+        (
+            day,
+            source,
+            int(observed or row is not None and row["observed"]),
+            begin,
+            finish,
+            json.dumps(counters, sort_keys=True),
+            json.dumps(sorted(reasons)),
+        ),
     )
 
 
@@ -70,7 +90,15 @@ def _cover(connection, source, begin, end, reason=None):
     day = _day(begin)
     while _start(day) <= end:
         start = _start(day)
-        _daily(connection, source, day, observed=True, start=max(start, begin), end=min(start + 86400, end), reason=reason)
+        _daily(
+            connection,
+            source,
+            day,
+            observed=True,
+            start=max(start, begin),
+            end=min(start + 86400, end),
+            reason=reason,
+        )
         day = _day(start + 86400)
 
 
@@ -95,10 +123,17 @@ def _parse(source: str, line: bytes, now: float):
         date, method, code, count, duration = fields
         dt = datetime.fromisoformat(date.replace("Z", "+00:00"))
         when, status, amount, seconds = dt.timestamp(), int(code), int(count), float(duration)
-        if (dt.tzinfo is None or not re.fullmatch(r"[A-Z]{1,20}", method) or not 100 <= status <= 599
-                or not math.isfinite(seconds) or seconds < 0):
+        if (
+            dt.tzinfo is None
+            or not re.fullmatch(r"[A-Z]{1,20}", method)
+            or not 100 <= status <= 599
+            or not math.isfinite(seconds)
+            or seconds < 0
+        ):
             raise ValueError("Invalid download measurement")
-        values.update(requests=1, http_4xx=int(400 <= status < 500), http_5xx=int(500 <= status < 600))
+        values.update(
+            requests=1, http_4xx=int(400 <= status < 500), http_5xx=int(500 <= status < 600)
+        )
         if method == "GET" and status in (200, 206):
             values["download_bytes"] = amount
     if not 0 <= amount <= 2**53 - 1 or when < 0:
@@ -109,7 +144,9 @@ def _parse(source: str, line: bytes, now: float):
 def _open(path: Path):
     if not path.is_absolute() or path.resolve() != path:
         raise OSError("Unsafe metric source")
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    descriptor = os.open(
+        path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    )
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
@@ -168,17 +205,31 @@ def _source(connection, name, path, now, recovery):
         # A removed retired file's inode may be reused immediately by logrotate.
         # Establish the rename chain independently: the prior active file must
         # now be .1, still containing the exact bytes at its committed cursor.
-        rotated_active = next((item for item in handles if old and item[2] == old["active"] and not item[3]), None)
+        rotated_active = next(
+            (item for item in handles if old and item[2] == old["active"] and not item[3]), None
+        )
         rotated_prior = old_streams.get(old["active"]) if old else None
-        continuous_rotation = bool(rotated_active and rotated_prior and
-            rotated_active[1].st_size >= rotated_prior["offset"] and
-            _anchor(rotated_active[0], rotated_prior["offset"]) == rotated_prior["anchor"])
+        continuous_rotation = bool(
+            rotated_active
+            and rotated_prior
+            and rotated_active[1].st_size >= rotated_prior["offset"]
+            and _anchor(rotated_active[0], rotated_prior["offset"]) == rotated_prior["anchor"]
+        )
         budget, caught_up = READ_LIMIT, True
         for stream, metadata, identity, is_current in handles:
             prior = old_streams.get(identity)
             offset = prior["offset"] if prior else 0
-            reset = bool(prior and (offset > metadata.st_size or _anchor(stream, offset) != prior["anchor"]))
-            if is_current and prior and old and identity != old["active"] and continuous_rotation and reset:
+            reset = bool(
+                prior and (offset > metadata.st_size or _anchor(stream, offset) != prior["anchor"])
+            )
+            if (
+                is_current
+                and prior
+                and old
+                and identity != old["active"]
+                and continuous_rotation
+                and reset
+            ):
                 # A distinct new active file, with a verified predecessor and
                 # different bytes, is a new generation despite retired-inode
                 # reuse. If old bytes still match, retain the retired cursor to
@@ -203,7 +254,11 @@ def _source(connection, name, path, now, recovery):
                         offset = metadata.st_size
                     else:
                         caught_up = False
-                        reasons.add("pending_record" if metadata.st_size - offset <= budget else "read_limit")
+                        reasons.add(
+                            "pending_record"
+                            if metadata.st_size - offset <= budget
+                            else "read_limit"
+                        )
                     break
                 offset += len(line)
                 budget -= len(line)
@@ -222,8 +277,14 @@ def _source(connection, name, path, now, recovery):
                 if when < now - 31 * 86400:
                     reasons.add("outside_retention")
                     continue
-                _daily(connection, name, _day(when), observed=True, increments=values,
-                       reason="initial_partial" if not old else "recovery_gap" if recovery else None)
+                _daily(
+                    connection,
+                    name,
+                    _day(when),
+                    observed=True,
+                    increments=values,
+                    reason="initial_partial" if not old else "recovery_gap" if recovery else None,
+                )
                 if name != "acng" and values["download_bytes"]:
                     second = int(when)
                     peaks[second] = peaks.get(second, 0) + values["download_bytes"]
@@ -234,7 +295,9 @@ def _source(connection, name, path, now, recovery):
                 caught_up = False
                 if budget <= 0:
                     reasons.add("read_limit")
-            entries.append({"identity": identity, "offset": offset, "anchor": _anchor(stream, offset)})
+            entries.append(
+                {"identity": identity, "offset": offset, "anchor": _anchor(stream, offset)}
+            )
         if old and not reasons and caught_up:
             _cover(connection, name, old_row["observed_at"], now)
         else:
@@ -245,12 +308,22 @@ def _source(connection, name, path, now, recovery):
             _cover(connection, name, old["gap_since"], now, "collection_gap")
         if old and reasons & {"rotation_gap", "stream_reset", "invalid_record"}:
             _cover(connection, name, old_row["observed_at"], now, "collection_gap")
-        if name != "acng" and reasons & {"rotation_gap", "stream_reset", "invalid_record", "recovery_gap", "collection_gap"}:
-            connection.execute("UPDATE metric_daily SET peak_complete=0 WHERE source=? AND day>=? AND day<=?",
-                               (name, _day(old_row["observed_at"] if old_row else now), _day(now)))
-        connection.execute("INSERT INTO metric_cursors(source,observed_at,state) VALUES(?,?,?) "
-                           "ON CONFLICT(source) DO UPDATE SET observed_at=excluded.observed_at,state=excluded.state",
-                           (name, now, json.dumps({"active": active, "streams": entries}, sort_keys=True)))
+        if name != "acng" and reasons & {
+            "rotation_gap",
+            "stream_reset",
+            "invalid_record",
+            "recovery_gap",
+            "collection_gap",
+        }:
+            connection.execute(
+                "UPDATE metric_daily SET peak_complete=0 WHERE source=? AND day>=? AND day<=?",
+                (name, _day(old_row["observed_at"] if old_row else now), _day(now)),
+            )
+        connection.execute(
+            "INSERT INTO metric_cursors(source,observed_at,state) VALUES(?,?,?) "
+            "ON CONFLICT(source) DO UPDATE SET observed_at=excluded.observed_at,state=excluded.state",
+            (name, now, json.dumps({"active": active, "streams": entries}, sort_keys=True)),
+        )
         return peaks
     finally:
         for stream, *_ in handles:
@@ -271,7 +344,13 @@ def save_with_rollups(db_path: Path, snapshot: dict, sources: dict[str, Path]) -
             # One unavailable file cannot roll back another source's good facts.
             connection.execute("SAVEPOINT source_read")
             try:
-                values = _source(connection, name, Path(sources[name]), now, bool(state and state["recovery_pending"]))
+                values = _source(
+                    connection,
+                    name,
+                    Path(sources[name]),
+                    now,
+                    bool(state and state["recovery_pending"]),
+                )
                 connection.execute("RELEASE source_read")
                 for second, amount in values.items():
                     peaks[second] = peaks.get(second, 0) + amount
@@ -279,59 +358,113 @@ def save_with_rollups(db_path: Path, snapshot: dict, sources: dict[str, Path]) -
                 connection.execute("ROLLBACK TO source_read")
                 connection.execute("RELEASE source_read")
                 _daily(connection, name, _day(now), reason="source_unavailable")
-                previous_cursor = connection.execute("SELECT observed_at,state FROM metric_cursors WHERE source=?", (name,)).fetchone()
+                previous_cursor = connection.execute(
+                    "SELECT observed_at,state FROM metric_cursors WHERE source=?", (name,)
+                ).fetchone()
                 if previous_cursor:
                     cursor_state = json.loads(previous_cursor["state"])
                     cursor_state.setdefault("gap_since", previous_cursor["observed_at"])
-                    connection.execute("UPDATE metric_cursors SET state=? WHERE source=?", (json.dumps(cursor_state, sort_keys=True), name))
+                    connection.execute(
+                        "UPDATE metric_cursors SET state=? WHERE source=?",
+                        (json.dumps(cursor_state, sort_keys=True), name),
+                    )
                 if name != "acng":
-                    connection.execute("UPDATE metric_daily SET peak_complete=0 WHERE source=? AND day=?", (name, _day(now)))
+                    connection.execute(
+                        "UPDATE metric_daily SET peak_complete=0 WHERE source=? AND day=?",
+                        (name, _day(now)),
+                    )
         sealed = state["sealed_before"] if state else None
         late_days = set()
         for second, amount in peaks.items():
             if sealed is not None and second <= sealed:
-                connection.execute("UPDATE metric_daily SET peak_complete=0 WHERE day=? AND source IN ('nginx-apt','nginx-iso')", (_day(second),))
+                connection.execute(
+                    "UPDATE metric_daily SET peak_complete=0 WHERE day=? AND source IN ('nginx-apt','nginx-iso')",
+                    (_day(second),),
+                )
                 late_days.add(_day(second))
                 continue
-            previous = connection.execute("SELECT bytes FROM metric_peak_buckets WHERE second=?", (second,)).fetchone()
+            previous = connection.execute(
+                "SELECT bytes FROM metric_peak_buckets WHERE second=?", (second,)
+            ).fetchone()
             if amount + (previous[0] if previous else 0) > 2**63 - 1:
                 raise ValueError("Metric peak limit exceeded")
-            connection.execute("INSERT INTO metric_peak_buckets(second,bytes) VALUES(?,?) "
-                               "ON CONFLICT(second) DO UPDATE SET bytes=bytes+excluded.bytes", (second, amount))
+            connection.execute(
+                "INSERT INTO metric_peak_buckets(second,bytes) VALUES(?,?) "
+                "ON CONFLICT(second) DO UPDATE SET bytes=bytes+excluded.bytes",
+                (second, amount),
+            )
         for day in late_days:
             for source in SOURCES[:2]:
                 _daily(connection, source, day, reason="late_peak_record")
         cutoff = int(now) - PEAK_WINDOW
-        for item in connection.execute("SELECT second,bytes FROM metric_peak_buckets WHERE second<=?", (cutoff,)).fetchall():
-            connection.execute("UPDATE metric_daily SET peak_bytes=MAX(peak_bytes,?) WHERE day=? AND source IN ('nginx-apt','nginx-iso')", (item["bytes"], _day(item["second"])))
+        for item in connection.execute(
+            "SELECT second,bytes FROM metric_peak_buckets WHERE second<=?", (cutoff,)
+        ).fetchall():
+            connection.execute(
+                "UPDATE metric_daily SET peak_bytes=MAX(peak_bytes,?) WHERE day=? AND source IN ('nginx-apt','nginx-iso')",
+                (item["bytes"], _day(item["second"])),
+            )
         connection.execute("DELETE FROM metric_peak_buckets WHERE second<=?", (cutoff,))
-        recovery_pending = bool(state and state["recovery_pending"] and
-                                connection.execute("SELECT count(*) FROM metric_cursors").fetchone()[0] != len(SOURCES))
-        connection.execute("INSERT INTO metric_rollup_state(id,last_collected,sealed_before,recovery_pending) VALUES(1,?,?,?) "
-                           "ON CONFLICT(id) DO UPDATE SET last_collected=excluded.last_collected,sealed_before=excluded.sealed_before,recovery_pending=excluded.recovery_pending",
-                           (now, max(cutoff, sealed) if sealed is not None else cutoff, int(recovery_pending)))
-        connection.execute("INSERT INTO runtime_snapshots(name,observed_at,payload) VALUES('metrics',?,?) "
-                           "ON CONFLICT(name) DO UPDATE SET observed_at=excluded.observed_at,payload=excluded.payload",
-                           (now, json.dumps(snapshot)))
+        recovery_pending = bool(
+            state
+            and state["recovery_pending"]
+            and connection.execute("SELECT count(*) FROM metric_cursors").fetchone()[0]
+            != len(SOURCES)
+        )
+        connection.execute(
+            "INSERT INTO metric_rollup_state(id,last_collected,sealed_before,recovery_pending) VALUES(1,?,?,?) "
+            "ON CONFLICT(id) DO UPDATE SET last_collected=excluded.last_collected,sealed_before=excluded.sealed_before,recovery_pending=excluded.recovery_pending",
+            (now, max(cutoff, sealed) if sealed is not None else cutoff, int(recovery_pending)),
+        )
+        connection.execute(
+            "INSERT INTO runtime_snapshots(name,observed_at,payload) VALUES('metrics',?,?) "
+            "ON CONFLICT(name) DO UPDATE SET observed_at=excluded.observed_at,payload=excluded.payload",
+            (now, json.dumps(snapshot)),
+        )
 
 
-def history(connection, *, period: str = "month", year: int | None = None, month: int | None = None,
-            now: float | None = None, max_age: int = 180) -> dict:
+def history(
+    connection,
+    *,
+    period: str = "month",
+    year: int | None = None,
+    month: int | None = None,
+    now: float | None = None,
+    max_age: int = 180,
+) -> dict:
     stamp = timestamp(now)
     current = datetime.fromtimestamp(stamp, timezone.utc)
     year = current.year if year is None else year
     month = current.month if month is None else month
-    if period not in ("month", "year") or type(year) is not int or not 1970 <= year <= 2100 or type(month) is not int or not 1 <= month <= 12:
+    if (
+        period not in ("month", "year")
+        or type(year) is not int
+        or not 1970 <= year <= 2100
+        or type(month) is not int
+        or not 1 <= month <= 12
+    ):
         raise ValueError("Invalid bounded history period")
     start = datetime(year, month if period == "month" else 1, 1, tzinfo=timezone.utc)
-    length = calendar.monthrange(year, month)[1] if period == "month" else 366 if calendar.isleap(year) else 365
+    length = (
+        calendar.monthrange(year, month)[1]
+        if period == "month"
+        else 366
+        if calendar.isleap(year)
+        else 365
+    )
     end = start + timedelta(days=length)
-    rows = connection.execute("SELECT * FROM metric_daily WHERE day>=? AND day<? ORDER BY day,source", (start.date().isoformat(), end.date().isoformat())).fetchall()
+    rows = connection.execute(
+        "SELECT * FROM metric_daily WHERE day>=? AND day<? ORDER BY day,source",
+        (start.date().isoformat(), end.date().isoformat()),
+    ).fetchall()
     by_day = {}
     for row in rows:
         by_day.setdefault(row["day"], {})[row["source"]] = row
     active_peaks = {}
-    for row in connection.execute("SELECT second,bytes FROM metric_peak_buckets WHERE second>=? AND second<?", (start.timestamp(), end.timestamp())):
+    for row in connection.execute(
+        "SELECT second,bytes FROM metric_peak_buckets WHERE second>=? AND second<?",
+        (start.timestamp(), end.timestamp()),
+    ):
         day = _day(row["second"])
         active_peaks[day] = max(active_peaks.get(day, 0), row["bytes"])
     days = []
@@ -341,28 +474,102 @@ def history(connection, *, period: str = "month", year: int | None = None, month
         present = by_day.get(key, {})
         observed = {name: row for name, row in present.items() if row["observed"]}
         download = [row for name, row in observed.items() if name.startswith("nginx-")]
-        reasons = sorted({reason for row in present.values() for reason in json.loads(row["reasons"])})
-        complete = (len(observed) == 3 and not reasons and begin + 86400 <= stamp
-                    and all(row["coverage_start"] is not None and row["coverage_start"] <= begin
-                            and row["coverage_end"] >= begin + 86400 for row in observed.values()))
-        state = "future" if begin > stamp else "complete" if complete else "partial" if observed else "missing"
-        counters = {name: sum(json.loads(row["counters"])[name] for row in download) if download else None for name in PUBLIC_COUNTERS}
+        reasons = sorted(
+            {reason for row in present.values() for reason in json.loads(row["reasons"])}
+        )
+        complete = (
+            len(observed) == 3
+            and not reasons
+            and begin + 86400 <= stamp
+            and all(
+                row["coverage_start"] is not None
+                and row["coverage_start"] <= begin
+                and row["coverage_end"] >= begin + 86400
+                for row in observed.values()
+            )
+        )
+        state = (
+            "future"
+            if begin > stamp
+            else "complete"
+            if complete
+            else "partial"
+            if observed
+            else "missing"
+        )
+        counters = {
+            name: sum(json.loads(row["counters"])[name] for row in download) if download else None
+            for name in PUBLIC_COUNTERS
+        }
         peak_complete = len(download) == 2 and all(row["peak_complete"] for row in download)
-        peak = max([active_peaks.get(key, 0), *(row["peak_bytes"] for row in download)]) if peak_complete else None
-        days.append({"date": key, "state": state, **counters, "peak_completed_bytes_per_second": peak,
-                     "peak_complete": peak_complete, "observed_sources": len(observed), "expected_sources": 3, "reasons": reasons})
+        peak = (
+            max([active_peaks.get(key, 0), *(row["peak_bytes"] for row in download)])
+            if peak_complete
+            else None
+        )
+        days.append(
+            {
+                "date": key,
+                "state": state,
+                **counters,
+                "peak_completed_bytes_per_second": peak,
+                "peak_complete": peak_complete,
+                "observed_sources": len(observed),
+                "expected_sources": 3,
+                "reasons": reasons,
+            }
+        )
     observed_days = [day for day in days if day["state"] in ("partial", "complete")]
-    counts = {state: sum(day["state"] == state for day in days) for state in ("complete", "partial", "missing", "future")}
-    totals = {key: sum(day[key] for day in days if day[key] is not None) if any(day[key] is not None for day in days) else None for key in PUBLIC_COUNTERS}
+    counts = {
+        state: sum(day["state"] == state for day in days)
+        for state in ("complete", "partial", "missing", "future")
+    }
+    totals = {
+        key: sum(day[key] for day in days if day[key] is not None)
+        if any(day[key] is not None for day in days)
+        else None
+        for key in PUBLIC_COUNTERS
+    }
     peak_complete = bool(observed_days) and all(day["peak_complete"] for day in observed_days)
-    summary = {"observed_days": len(observed_days), **{key + "_days": value for key, value in counts.items()}, **totals,
-               "peak_completed_bytes_per_second": max(day["peak_completed_bytes_per_second"] for day in observed_days) if peak_complete else None,
-               "peak_complete": peak_complete, "coverage": "complete" if counts["complete"] == length else "partial" if observed_days else "missing"}
-    collected = connection.execute("SELECT last_collected FROM metric_rollup_state WHERE id=1").fetchone()
+    summary = {
+        "observed_days": len(observed_days),
+        **{key + "_days": value for key, value in counts.items()},
+        **totals,
+        "peak_completed_bytes_per_second": max(
+            day["peak_completed_bytes_per_second"] for day in observed_days
+        )
+        if peak_complete
+        else None,
+        "peak_complete": peak_complete,
+        "coverage": "complete"
+        if counts["complete"] == length
+        else "partial"
+        if observed_days
+        else "missing",
+    }
+    collected = connection.execute(
+        "SELECT last_collected FROM metric_rollup_state WHERE id=1"
+    ).fetchone()
     last = collected[0] if collected else None
-    return {"period": period, "year": year, "month": month if period == "month" else None,
-            "start": start.date().isoformat(), "end": end.date().isoformat(), "generated_at": utc(stamp),
-            "collector": {"state": "not_configured" if last is None else "observed" if 0 <= stamp - last <= max_age else "stale", "last_collected_at": utc(last)},
-            "summary": summary, "days": days,
-            "notes": {"peak": "Response-completion-second estimate; not sampled network throughput.",
-                      "coverage": "Counts include only observed dedicated download logs; missing days are not zero or uptime."}}
+    return {
+        "period": period,
+        "year": year,
+        "month": month if period == "month" else None,
+        "start": start.date().isoformat(),
+        "end": end.date().isoformat(),
+        "generated_at": utc(stamp),
+        "collector": {
+            "state": "not_configured"
+            if last is None
+            else "observed"
+            if 0 <= stamp - last <= max_age
+            else "stale",
+            "last_collected_at": utc(last),
+        },
+        "summary": summary,
+        "days": days,
+        "notes": {
+            "peak": "Response-completion-second estimate; not sampled network throughput.",
+            "coverage": "Counts include only observed dedicated download logs; missing days are not zero or uptime.",
+        },
+    }

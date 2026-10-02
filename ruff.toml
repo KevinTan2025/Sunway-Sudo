@@ -1,0 +1,23 @@
+# Python source, tools and tests share the same pinned CI formatter.
+required-version = "==0.16.10"
+target-version = "py313"
+line-length = 100
+indent-width = 4
+force-exclude = true
+extend-exclude = [
+    "docs/plans",
+    "docs/logs",
+    "private",
+    "**/private/**",
+    "artifacts",
+    "**/generated/**",
+    "**/dist/**",
+    "**/node_modules/**",
+    "backend/build",
+]
+
+[format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+docstring-code-format = false

@@ -5,7 +5,9 @@ import zipfile
 
 import pytest
 
-SPEC = importlib.util.spec_from_file_location("notices", Path(__file__).parents[1] / "scripts/third_party_notices.py")
+SPEC = importlib.util.spec_from_file_location(
+    "notices", Path(__file__).parents[1] / "scripts/third_party_notices.py"
+)
 notices = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(notices)
 
@@ -17,7 +19,20 @@ def frontend(tmp_path):
     (package / "package.json").write_text(json.dumps({"name": "example", "version": "1.0.0"}))
     (package / "LICENSE").write_text("Exact upstream notice.\nCopyright example author.\n")
     inventory = tmp_path / "inventory.json"
-    inventory.write_text(json.dumps({"MIT": [{"name": "example", "versions": ["1.0.0"], "paths": [str(package)], "license": "MIT"}]}))
+    inventory.write_text(
+        json.dumps(
+            {
+                "MIT": [
+                    {
+                        "name": "example",
+                        "versions": ["1.0.0"],
+                        "paths": [str(package)],
+                        "license": "MIT",
+                    }
+                ]
+            }
+        )
+    )
     return inventory, modules, package
 
 
@@ -25,9 +40,14 @@ def wheel(tmp_path, license=True):
     folder = tmp_path / "wheels"
     folder.mkdir(exist_ok=True)
     with zipfile.ZipFile(folder / "example-1.0.0-py3-none-any.whl", "w") as archive:
-        archive.writestr("example-1.0.0.dist-info/METADATA", "Name: example\nVersion: 1.0.0\nLicense-Expression: MIT\n")
+        archive.writestr(
+            "example-1.0.0.dist-info/METADATA",
+            "Name: example\nVersion: 1.0.0\nLicense-Expression: MIT\n",
+        )
         if license:
-            archive.writestr("example-1.0.0.dist-info/licenses/LICENSE", "Python upstream notice.\n")
+            archive.writestr(
+                "example-1.0.0.dist-info/licenses/LICENSE", "Python upstream notice.\n"
+            )
     return folder
 
 

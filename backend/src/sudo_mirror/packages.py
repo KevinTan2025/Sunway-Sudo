@@ -20,11 +20,14 @@ from .timestamps import timestamp
 
 
 RELEASES = (
-    ("ubuntu", "22.04", "jammy"), ("ubuntu", "24.04", "noble"),
-    ("ubuntu", "26.04", "resolute"), ("debian", "11", "bullseye"),
-    ("debian", "12", "bookworm"), ("debian", "13", "trixie"),
+    ("ubuntu", "22.04", "jammy"),
+    ("ubuntu", "24.04", "noble"),
+    ("ubuntu", "26.04", "resolute"),
+    ("debian", "11", "bullseye"),
+    ("debian", "12", "bookworm"),
+    ("debian", "13", "trixie"),
 )
-MAX_METADATA_BYTES = 3 * 1024 ** 2
+MAX_METADATA_BYTES = 3 * 1024**2
 TRUSTED_KEYRING_DIRECTORY = Path("/usr/share/keyrings")
 
 
@@ -41,9 +44,13 @@ def _trusted_keyring(keyring: Path) -> Path:
         resolved = keyring.resolve(strict=True)
         if keyring.is_symlink():
             directory = TRUSTED_KEYRING_DIRECTORY
-            if (keyring.parent != directory or resolved.parent != directory or keyring.lstat().st_uid != 0
-                    or not all(_root_readonly(parent) for parent in (directory, *directory.parents))
-                    or not _root_readonly(resolved)):
+            if (
+                keyring.parent != directory
+                or resolved.parent != directory
+                or keyring.lstat().st_uid != 0
+                or not all(_root_readonly(parent) for parent in (directory, *directory.parents))
+                or not _root_readonly(resolved)
+            ):
                 raise ValueError
         return resolved
     except (OSError, ValueError):
@@ -52,10 +59,12 @@ def _trusted_keyring(keyring: Path) -> Path:
 
 @dataclass(frozen=True)
 class PackageSettings:
-    keyrings: dict[str, Path] = field(default_factory=lambda: {
-        "ubuntu": Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg"),
-        "debian": Path("/usr/share/keyrings/debian-archive-keyring.gpg"),
-    })
+    keyrings: dict[str, Path] = field(
+        default_factory=lambda: {
+            "ubuntu": Path("/usr/share/keyrings/ubuntu-archive-keyring.gpg"),
+            "debian": Path("/usr/share/keyrings/debian-archive-keyring.gpg"),
+        }
+    )
     local_origin: str = "http://127.0.0.1:8081"
     public_base_url: str | None = None
     gpgv_binary: str = "/usr/bin/gpgv"
@@ -69,8 +78,16 @@ class PackageSettings:
             port = origin.port
         except ValueError:
             local, port = False, None
-        if (origin.scheme != "http" or not local or not port or origin.username or origin.password
-                or origin.path not in ("", "/") or origin.query or origin.fragment):
+        if (
+            origin.scheme != "http"
+            or not local
+            or not port
+            or origin.username
+            or origin.password
+            or origin.path not in ("", "/")
+            or origin.query
+            or origin.fragment
+        ):
             raise ValueError("APT probes require an explicit HTTP loopback origin and port")
         if set(self.keyrings) != {"ubuntu", "debian"}:
             raise ValueError("Both distribution archive keyrings are required")
@@ -78,8 +95,15 @@ class PackageSettings:
             raise ValueError("Invalid APT probe time bounds")
         if self.public_base_url is not None:
             public = urlsplit(self.public_base_url)
-            if (public.scheme != "https" or not public.hostname or public.username or public.password
-                    or public.path not in ("", "/") or public.query or public.fragment):
+            if (
+                public.scheme != "https"
+                or not public.hostname
+                or public.username
+                or public.password
+                or public.path not in ("", "/")
+                or public.query
+                or public.fragment
+            ):
                 raise ValueError("Public package URL must be a plain HTTPS origin")
 
 
@@ -93,8 +117,10 @@ class _NoRedirect(HTTPRedirectHandler):
 
 
 def _fetch(origin: str, route: str, suite: str, timeout: int) -> bytes:
-    request = Request(f"{origin.rstrip('/')}/{route}/dists/{suite}/InRelease",
-                      headers={"Accept": "text/plain", "User-Agent": "SUDO-APT-health/1"})
+    request = Request(
+        f"{origin.rstrip('/')}/{route}/dists/{suite}/InRelease",
+        headers={"Accept": "text/plain", "User-Agent": "SUDO-APT-health/1"},
+    )
     # Do not inherit HTTP_PROXY, follow redirects, send credentials or contact upstream directly.
     opener = build_opener(ProxyHandler({}), _NoRedirect())
     with opener.open(request, timeout=timeout) as response:
@@ -113,9 +139,21 @@ def _verify(data: bytes, keyring: Path, settings: PackageSettings) -> tuple[byte
         signed, verified = directory / "InRelease", directory / "Release"
         signed.write_bytes(data)
         result = subprocess.run(
-            [settings.gpgv_binary, "--homedir", temporary, "--status-fd", "1", "--keyring",
-             str(keyring.resolve()), "--output", str(verified), str(signed)],
-            capture_output=True, timeout=settings.timeout_seconds, check=False,
+            [
+                settings.gpgv_binary,
+                "--homedir",
+                temporary,
+                "--status-fd",
+                "1",
+                "--keyring",
+                str(keyring.resolve()),
+                "--output",
+                str(verified),
+                str(signed),
+            ],
+            capture_output=True,
+            timeout=settings.timeout_seconds,
+            check=False,
         )
         lines = result.stdout.decode("ascii", errors="replace").splitlines()
         rejected = {"BADSIG", "ERRSIG", "EXPSIG", "EXPKEYSIG", "REVKEYSIG", "NO_PUBKEY", "FAILURE"}
@@ -146,12 +184,19 @@ def _metadata(verified: bytes, *, family: str, suite: str, now: float, max_age: 
                     raise ProbeFailure("metadata_duplicate_field")
                 fields[key] = value.strip()
         expected_codename = suite.split("-", 1)[0] if family == "ubuntu" else suite
-        if (fields.get("Origin") != family.title() or fields.get("Codename") != expected_codename
-                or (family == "ubuntu" and fields.get("Suite") != suite)):
+        if (
+            fields.get("Origin") != family.title()
+            or fields.get("Codename") != expected_codename
+            or (family == "ubuntu" and fields.get("Suite") != suite)
+        ):
             raise ProbeFailure("metadata_identity_mismatch")
         if "amd64" not in fields.get("Architectures", "").split():
             raise ProbeFailure("architecture_missing")
-        components = {"main", "restricted", "universe", "multiverse"} if family == "ubuntu" else {"main", "contrib", "non-free"}
+        components = (
+            {"main", "restricted", "universe", "multiverse"}
+            if family == "ubuntu"
+            else {"main", "contrib", "non-free"}
+        )
         if family == "debian" and not suite.startswith("bullseye"):
             components.add("non-free-firmware")
         advertised = fields.get("Components", "").split()
@@ -159,11 +204,13 @@ def _metadata(verified: bytes, *, family: str, suite: str, now: float, max_age: 
             advertised = [value.removeprefix("updates/") for value in advertised]
         if not components.issubset(advertised):
             raise ProbeFailure("components_missing")
+
         def date(name):
             value = parsedate_to_datetime(fields[name])
             if value.tzinfo is None:
                 raise ValueError("Timezone required")
             return value.timestamp()
+
         issued = date("Date")
         if issued > now + 600:
             raise ProbeFailure("metadata_from_future")
@@ -182,18 +229,35 @@ def collect_packages(settings: PackageSettings, *, now: float | None = None) -> 
     for family, version, codename in RELEASES:
         checks = []
         keyring = Path(settings.keyrings[family])
-        for route, suite in ((family, codename), (family, codename + "-updates"),
-                             (family + "-security", codename + "-security")):
-            check = {"suite": suite, "state": "unknown", "reason": None,
-                     "signature_verified": False, "signer_fingerprints": [], "metadata_sha256": None}
+        for route, suite in (
+            (family, codename),
+            (family, codename + "-updates"),
+            (family + "-security", codename + "-security"),
+        ):
+            check = {
+                "suite": suite,
+                "state": "unknown",
+                "reason": None,
+                "signature_verified": False,
+                "signer_fingerprints": [],
+                "metadata_sha256": None,
+            }
             try:
                 _trusted_keyring(keyring)
                 data = _fetch(settings.local_origin, route, suite, settings.timeout_seconds)
                 verified, signers = _verify(data, keyring, settings)
-                check.update(signature_verified=True, signer_fingerprints=signers,
-                             metadata_sha256=hashlib.sha256(data).hexdigest())
-                _metadata(verified, family=family, suite=suite, now=stamp,
-                          max_age=settings.max_volatile_age_seconds)
+                check.update(
+                    signature_verified=True,
+                    signer_fingerprints=signers,
+                    metadata_sha256=hashlib.sha256(data).hexdigest(),
+                )
+                _metadata(
+                    verified,
+                    family=family,
+                    suite=suite,
+                    now=stamp,
+                    max_age=settings.max_volatile_age_seconds,
+                )
                 check["state"] = "available"
             except HTTPError as error:
                 check.update(state="unavailable", reason=f"http_{error.code}")
@@ -201,20 +265,40 @@ def collect_packages(settings: PackageSettings, *, now: float | None = None) -> 
                 check.update(state="unavailable", reason="local_route_unreachable")
             except ProbeFailure as error:
                 reason = str(error)
-                check.update(state="unknown" if reason == "trusted_keyring_unavailable" else "degraded", reason=reason)
+                check.update(
+                    state="unknown" if reason == "trusted_keyring_unavailable" else "degraded",
+                    reason=reason,
+                )
             except (OSError, subprocess.TimeoutExpired):
                 check.update(state="unknown", reason="verification_unavailable")
             checks.append(check)
         states = {check["state"] for check in checks}
-        health = ("available" if states == {"available"} else "unavailable" if states == {"unavailable"}
-                  else "unknown" if states == {"unknown"} else "degraded")
+        health = (
+            "available"
+            if states == {"available"}
+            else "unavailable"
+            if states == {"unavailable"}
+            else "unknown"
+            if states == {"unknown"}
+            else "degraded"
+        )
         descriptions = {
             "available": "Base, updates and security InRelease routes responded with trusted, valid metadata. Archive contents are cached on demand.",
             "unavailable": "The sampled local APT metadata routes could not be reached successfully.",
             "degraded": "One or more APT metadata routes failed signature, freshness, identity or reachability checks.",
             "unknown": "APT metadata verification is not available; package health is unknown.",
         }
-        observations.append({"id": f"{family}-{version}-amd64", "health": health, "last_check": stamp,
-                             "description": descriptions[health], "checks": checks, "provenance": "runtime",
-                             "base_url": f"{settings.public_base_url.rstrip('/')}/{family}/" if settings.public_base_url else None})
+        observations.append(
+            {
+                "id": f"{family}-{version}-amd64",
+                "health": health,
+                "last_check": stamp,
+                "description": descriptions[health],
+                "checks": checks,
+                "provenance": "runtime",
+                "base_url": f"{settings.public_base_url.rstrip('/')}/{family}/"
+                if settings.public_base_url
+                else None,
+            }
+        )
     return observations

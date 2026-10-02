@@ -1,4 +1,5 @@
 """Local boundary tests; these are not QEMU recovery execution evidence."""
+
 import contextlib
 import io
 import json
@@ -19,46 +20,88 @@ class RecoveryRunnerBoundaryTests(unittest.TestCase):
         guest = object.__new__(ci.Guest)
         guest.process = Mock()
         guest.process.poll.return_value = None
-        original = ['qemu', '-drive', 'file=unchanged-root.qcow2']
+        original = ["qemu", "-drive", "file=unchanged-root.qcow2"]
         guest.qemu_args = original
         events = []
-        guest.process.kill.side_effect = lambda: events.append('kill')
-        guest.process.wait.side_effect = lambda **_: events.append('wait')
-        guest.launch = lambda: events.append('launch')
+        guest.process.kill.side_effect = lambda: events.append("kill")
+        guest.process.wait.side_effect = lambda **_: events.append("wait")
+        guest.launch = lambda: events.append("launch")
         guest.power_cycle()
-        self.assertEqual(events, ['kill', 'wait', 'launch'])
+        self.assertEqual(events, ["kill", "wait", "launch"])
         self.assertIs(guest.qemu_args, original)
 
     def test_auto_falls_back_only_after_destroying_failed_kvm_guest(self):
         failed, replacement = Mock(), Mock()
         stage, guests = {}, []
-        failure = ci.HarnessFailure('guest_exited_before_ssh', 1, phase='qemu_boot',
-                                    diagnostic={'qemu_reason': 'kvm_initialization_failed'})
+        failure = ci.HarnessFailure(
+            "guest_exited_before_ssh",
+            1,
+            phase="qemu_boot",
+            diagnostic={"qemu_reason": "kvm_initialization_failed"},
+        )
         events = []
-        failed.destroy.side_effect = lambda: events.append('destroy_failed')
+        failed.destroy.side_effect = lambda: events.append("destroy_failed")
 
         def create(*args):
-            events.append('create_' + args[-1])
-            return failed if args[-1] == 'kvm' else replacement
+            events.append("create_" + args[-1])
+            return failed if args[-1] == "kvm" else replacement
 
-        with patch.object(ci, 'Guest', side_effect=create), patch.object(ci, 'prepare', side_effect=[failure, {'virt': 'qemu'}]):
-            result = ci.prepare_guest('B', None, None, None, 'kvm', True, guests,
-                                      None, None, 'a' * 40, 'private-password', stage)
+        with (
+            patch.object(ci, "Guest", side_effect=create),
+            patch.object(ci, "prepare", side_effect=[failure, {"virt": "qemu"}]),
+        ):
+            result = ci.prepare_guest(
+                "B",
+                None,
+                None,
+                None,
+                "kvm",
+                True,
+                guests,
+                None,
+                None,
+                "a" * 40,
+                "private-password",
+                stage,
+            )
         self.assertIs(result, replacement)
-        self.assertEqual(events, ['create_kvm', 'destroy_failed', 'create_tcg'])
-        self.assertEqual(stage['accelerator'], 'tcg')
-        self.assertEqual([v['result'] for v in stage['boot_attempts']], ['failed', 'passed'])
-        self.assertNotIn('private-password', json.dumps(stage))
+        self.assertEqual(events, ["create_kvm", "destroy_failed", "create_tcg"])
+        self.assertEqual(stage["accelerator"], "tcg")
+        self.assertEqual([v["result"] for v in stage["boot_attempts"]], ["failed", "passed"])
+        self.assertNotIn("private-password", json.dumps(stage))
 
     def test_explicit_kvm_and_application_errors_never_fall_back(self):
-        cases = [(False, ci.HarnessFailure('guest_exited_before_ssh', 1,
-                                          diagnostic={'qemu_reason': 'kvm_initialization_failed'})),
-                 (True, ci.HarnessFailure('guest_command_failed', 1, phase='guest_setup'))]
+        cases = [
+            (
+                False,
+                ci.HarnessFailure(
+                    "guest_exited_before_ssh",
+                    1,
+                    diagnostic={"qemu_reason": "kvm_initialization_failed"},
+                ),
+            ),
+            (True, ci.HarnessFailure("guest_command_failed", 1, phase="guest_setup")),
+        ]
         for automatic, failure in cases:
-            with patch.object(ci, 'Guest') as constructor, patch.object(ci, 'prepare', side_effect=failure):
+            with (
+                patch.object(ci, "Guest") as constructor,
+                patch.object(ci, "prepare", side_effect=failure),
+            ):
                 with self.assertRaises(ci.HarnessFailure):
-                    ci.prepare_guest('B', None, None, None, 'kvm', automatic, [],
-                                     None, None, 'a' * 40, 'private-password', {})
+                    ci.prepare_guest(
+                        "B",
+                        None,
+                        None,
+                        None,
+                        "kvm",
+                        automatic,
+                        [],
+                        None,
+                        None,
+                        "a" * 40,
+                        "private-password",
+                        {},
+                    )
                 self.assertEqual(constructor.call_count, 1)
                 constructor.return_value.destroy.assert_not_called()
 
@@ -70,81 +113,87 @@ class RecoveryRunnerBoundaryTests(unittest.TestCase):
 
     def test_qemu_failure_reports_only_fixed_reason(self):
         examples = (
-            (b'private/path: Could not set up host forwarding rule private', 'host_forward_failed'),
-            (b'private/path: Failed to get "write" lock', 'image_lock_failed'),
-            (b'private/path: Cannot allocate memory', 'memory_allocation_failed'),
-            (b'private-value not a known message', 'unclassified_startup_error'),
+            (b"private/path: Could not set up host forwarding rule private", "host_forward_failed"),
+            (b'private/path: Failed to get "write" lock', "image_lock_failed"),
+            (b"private/path: Cannot allocate memory", "memory_allocation_failed"),
+            (b"private-value not a known message", "unclassified_startup_error"),
         )
         for raw, reason in examples:
-            self.assertEqual(ci.safe_qemu_diagnostic(raw), {'qemu_reason': reason})
-            self.assertNotIn('private', json.dumps(ci.safe_qemu_diagnostic(raw)))
+            self.assertEqual(ci.safe_qemu_diagnostic(raw), {"qemu_reason": reason})
+            self.assertNotIn("private", json.dumps(ci.safe_qemu_diagnostic(raw)))
 
-    @unittest.skipUnless(os.name == 'posix', 'SQLite creation modes require POSIX')
+    @unittest.skipUnless(os.name == "posix", "SQLite creation modes require POSIX")
     def test_initial_sqlite_mode_matches_api_unit_umask(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'state.sqlite3'
+            path = Path(folder) / "state.sqlite3"
             previous = os.umask(0o027)
             try:
                 with contextlib.closing(sqlite3.connect(path)) as database:
-                    database.execute('CREATE TABLE example (id INTEGER PRIMARY KEY)')
+                    database.execute("CREATE TABLE example (id INTEGER PRIMARY KEY)")
                 self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
             finally:
                 os.umask(previous)
 
     def test_failed_child_output_and_arguments_are_not_disclosed(self):
-        result = subprocess.CompletedProcess(['tool', 'private-value'], 9, b'private-value', b'private-value')
-        with patch.object(ci.subprocess, 'run', return_value=result):
-            with self.assertRaisesRegex(RuntimeError, '^subprocess_failed_9$'):
-                ci.command(['tool', 'private-value'])
+        result = subprocess.CompletedProcess(
+            ["tool", "private-value"], 9, b"private-value", b"private-value"
+        )
+        with patch.object(ci.subprocess, "run", return_value=result):
+            with self.assertRaisesRegex(RuntimeError, "^subprocess_failed_9$"):
+                ci.command(["tool", "private-value"])
 
     def test_requires_disposable_runner_before_any_command(self):
-        with patch.dict(ci.os.environ, {}, clear=True), patch.object(ci, 'command') as child:
-            with self.assertRaisesRegex(RuntimeError, 'disposable_linux'):
+        with patch.dict(ci.os.environ, {}, clear=True), patch.object(ci, "command") as child:
+            with self.assertRaisesRegex(RuntimeError, "disposable_linux"):
                 ci.run(Mock())
             child.assert_not_called()
 
     def test_https_authentication_stays_on_forwarded_loopback_and_stdin(self):
-        commit = 'a' * 40
-        payload = {'version': {'commit': commit}, 'packages': [None] * 6, 'releases': [None] * 9}
+        commit = "a" * 40
+        payload = {"version": {"commit": commit}, "packages": [None] * 6, "releases": [None] * 9}
         calls = []
 
         def execute(args, **kwargs):
             calls.append((args, kwargs))
-            return subprocess.CompletedProcess(args, 0, b'401' if len(calls) == 1 else json.dumps(payload).encode(), b'')
+            return subprocess.CompletedProcess(
+                args, 0, b"401" if len(calls) == 1 else json.dumps(payload).encode(), b""
+            )
 
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / 'ca-B.pem').write_text('public test certificate')
-            guest = Mock(name='guest')
-            guest.name, guest.https_port = 'B', 23443
-            with patch.object(ci, 'command', side_effect=execute):
-                result = ci.https_check(guest, 'secret-fixture-password', root, commit)
-        self.assertTrue(result['tls_verified_with_temporary_ca'])
+            (root / "ca-B.pem").write_text("public test certificate")
+            guest = Mock(name="guest")
+            guest.name, guest.https_port = "B", 23443
+            with patch.object(ci, "command", side_effect=execute):
+                result = ci.https_check(guest, "secret-fixture-password", root, commit)
+        self.assertTrue(result["tls_verified_with_temporary_ca"])
         for args, _ in calls:
-            self.assertIn('dev.sudo.kevin.moe:443:127.0.0.1:23443', args)
-            self.assertNotIn('--insecure', args)
-            self.assertNotIn('secret-fixture-password', ' '.join(args))
-        self.assertIn(b'secret-fixture-password', calls[1][1]['input'])
+            self.assertIn("dev.sudo.kevin.moe:443:127.0.0.1:23443", args)
+            self.assertNotIn("--insecure", args)
+            self.assertNotIn("secret-fixture-password", " ".join(args))
+        self.assertIn(b"secret-fixture-password", calls[1][1]["input"])
 
     def test_unprotected_https_fails_closed(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / 'ca-B.pem').write_text('certificate')
+            (root / "ca-B.pem").write_text("certificate")
             guest = Mock()
-            guest.name, guest.https_port = 'B', 23443
-            with patch.object(ci, 'command', return_value=subprocess.CompletedProcess([], 0, b'200', b'')):
-                with self.assertRaisesRegex(RuntimeError, 'authentication_boundary'):
-                    ci.https_check(guest, 'private-password', root, 'a' * 40)
+            guest.name, guest.https_port = "B", 23443
+            with patch.object(
+                ci, "command", return_value=subprocess.CompletedProcess([], 0, b"200", b"")
+            ):
+                with self.assertRaisesRegex(RuntimeError, "authentication_boundary"):
+                    ci.https_check(guest, "private-password", root, "a" * 40)
 
     def test_guest_cleanup_cannot_delete_arbitrary_directory(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / 'unrelated'
+            path = Path(folder) / "unrelated"
             path.mkdir()
-            protected = path / 'keep.txt'
-            protected.write_text('keep')
+            protected = path / "keep.txt"
+            protected.write_text("keep")
             guest = object.__new__(ci.Guest)
             guest.work, guest.process = path, None
-            with self.assertRaisesRegex(RuntimeError, 'cleanup_path'):
+            with self.assertRaisesRegex(RuntimeError, "cleanup_path"):
                 guest.destroy()
             self.assertTrue(protected.exists())
 
@@ -154,80 +203,112 @@ class RecoveryRunnerBoundaryTests(unittest.TestCase):
             recorder = ci.Rehearsal(root, root)
             with contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(RuntimeError):
-                    with recorder.stage('test'):
-                        raise RuntimeError('private-value-not-for-evidence')
-            report = (root / 'recovery-result.json').read_text()
-            self.assertNotIn('private-value', report)
-            self.assertEqual(json.loads(report)['result'], 'failed')
+                    with recorder.stage("test"):
+                        raise RuntimeError("private-value-not-for-evidence")
+            report = (root / "recovery-result.json").read_text()
+            self.assertNotIn("private-value", report)
+            self.assertEqual(json.loads(report)["result"], "failed")
 
     def test_age_negatives_reach_authentication_with_recomputed_digest(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             original = bytes(range(256))
-            (root / 'backup.age').write_bytes(original)
+            (root / "backup.age").write_bytes(original)
             guest = Mock()
-            guest.execute.return_value = subprocess.CompletedProcess([], 1, json.dumps(
-                {'operation': 'restore', 'result': 'failed', 'reason': 'age_operation_failed'}).encode(), b'')
+            guest.execute.return_value = subprocess.CompletedProcess(
+                [],
+                1,
+                json.dumps(
+                    {"operation": "restore", "result": "failed", "reason": "age_operation_failed"}
+                ).encode(),
+                b"",
+            )
 
             def create_wrong_key(arguments):
-                Path(arguments[-1]).write_text('temporary test key')
+                Path(arguments[-1]).write_text("temporary test key")
 
-            with patch.object(ci, 'command', side_effect=create_wrong_key):
-                result = ci.negative_restore_checks(guest, root, 'a' * 40, 'b' * 64)
+            with patch.object(ci, "command", side_effect=create_wrong_key):
+                result = ci.negative_restore_checks(guest, root, "a" * 40, "b" * 64)
             self.assertEqual(len(result), 2)
-            restores = [call.args[0] for call in guest.execute.call_args_list if 'restore' in call.args[0]]
-            altered = (root / 'tampered.age').read_bytes()
+            restores = [
+                call.args[0] for call in guest.execute.call_args_list if "restore" in call.args[0]
+            ]
+            altered = (root / "tampered.age").read_bytes()
             self.assertNotEqual(altered, original)
-            self.assertEqual(restores[0][restores[0].index('--expected-sha256') + 1], 'b' * 64)
-            self.assertEqual(restores[1][restores[1].index('--expected-sha256') + 1], ci.hashlib.sha256(altered).hexdigest())
+            self.assertEqual(restores[0][restores[0].index("--expected-sha256") + 1], "b" * 64)
+            self.assertEqual(
+                restores[1][restores[1].index("--expected-sha256") + 1],
+                ci.hashlib.sha256(altered).hexdigest(),
+            )
 
     def test_transport_failure_is_not_accepted_as_age_rejection(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            (root / 'backup.age').write_bytes(b'x' * 256)
+            (root / "backup.age").write_bytes(b"x" * 256)
             guest = Mock()
-            guest.execute.return_value = subprocess.CompletedProcess([], 255, json.dumps(
-                {'operation': 'restore', 'result': 'failed', 'reason': 'age_operation_failed'}).encode(), b'')
-            with patch.object(ci, 'command', side_effect=lambda arguments: Path(arguments[-1]).write_text('test key')):
-                with self.assertRaisesRegex(RuntimeError, 'did_not_fail_at_age'):
-                    ci.negative_restore_checks(guest, root, 'a' * 40, 'b' * 64)
+            guest.execute.return_value = subprocess.CompletedProcess(
+                [],
+                255,
+                json.dumps(
+                    {"operation": "restore", "result": "failed", "reason": "age_operation_failed"}
+                ).encode(),
+                b"",
+            )
+            with patch.object(
+                ci,
+                "command",
+                side_effect=lambda arguments: Path(arguments[-1]).write_text("test key"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "did_not_fail_at_age"):
+                    ci.negative_restore_checks(guest, root, "a" * 40, "b" * 64)
 
     def test_guest_error_reports_only_structured_safe_fields(self):
-        result = ci.safe_guest_diagnostic(b'raw private command output',
-            b'private stderr\nSUDO_CI_DIAGNOSTIC phase=package_install line=37 exit=100\nprivate trailing data\n')
-        self.assertEqual(result, {'guest_phase': 'package_install', 'guest_script_line': 37, 'guest_exit_code': 100})
-        self.assertNotIn('private', json.dumps(result))
-        self.assertEqual(ci.safe_guest_diagnostic(b'', b'SUDO_CI_DIAGNOSTIC phase=/private/key line=1 exit=1'), {})
+        result = ci.safe_guest_diagnostic(
+            b"raw private command output",
+            b"private stderr\nSUDO_CI_DIAGNOSTIC phase=package_install line=37 exit=100\nprivate trailing data\n",
+        )
+        self.assertEqual(
+            result,
+            {"guest_phase": "package_install", "guest_script_line": 37, "guest_exit_code": 100},
+        )
+        self.assertNotIn("private", json.dumps(result))
+        self.assertEqual(
+            ci.safe_guest_diagnostic(b"", b"SUDO_CI_DIAGNOSTIC phase=/private/key line=1 exit=1"),
+            {},
+        )
 
     def test_cloud_init_host_keys_use_schema_valid_configuration(self):
-        with tempfile.TemporaryDirectory(prefix='sudo-recovery-') as folder:
+        with tempfile.TemporaryDirectory(prefix="sudo-recovery-") as folder:
             root = Path(folder)
-            base, key = root / 'base.qcow2', root / 'ssh-key'
-            base.write_bytes(b'base')
-            key.write_text('fixture private client key')
-            key.with_suffix('.pub').write_text('ssh-ed25519 fixture-client')
+            base, key = root / "base.qcow2", root / "ssh-key"
+            base.write_bytes(b"base")
+            key.write_text("fixture private client key")
+            key.with_suffix(".pub").write_text("ssh-ed25519 fixture-client")
 
             def prepare_command(arguments, **_):
-                if arguments[0] == 'ssh-keygen':
+                if arguments[0] == "ssh-keygen":
                     target = Path(arguments[-1])
-                    target.write_text('fixture private host key')
-                    target.with_suffix('.pub').write_text('ssh-ed25519 fixture-host')
-                return subprocess.CompletedProcess(arguments, 0, b'', b'')
+                    target.write_text("fixture private host key")
+                    target.with_suffix(".pub").write_text("ssh-ed25519 fixture-host")
+                return subprocess.CompletedProcess(arguments, 0, b"", b"")
 
             def process(*_, **kwargs):
-                kwargs['stderr'].close()
+                kwargs["stderr"].close()
                 return Mock()
 
-            with patch.object(ci, 'command', side_effect=prepare_command), patch.object(ci.subprocess, 'Popen', side_effect=process):
-                guest = ci.Guest('A', root, base, key, 'tcg')
-            config = json.loads((guest.work / 'user-data').read_text().split('\n', 1)[1])
+            with (
+                patch.object(ci, "command", side_effect=prepare_command),
+                patch.object(ci.subprocess, "Popen", side_effect=process),
+            ):
+                guest = ci.Guest("A", root, base, key, "tcg")
+            config = json.loads((guest.work / "user-data").read_text().split("\n", 1)[1])
             # Cloud-init 25.1.4 requires >=1 item if ssh_genkeytypes is given;
             # provided ssh_keys already disables independent key generation.
-            self.assertTrue('ssh_genkeytypes' not in config or len(config['ssh_genkeytypes']) >= 1)
-            self.assertTrue(config['ssh_deletekeys'])
-            self.assertEqual(config['ssh_keys']['ed25519_public'], 'ssh-ed25519 fixture-host')
-            self.assertIn('HostKeyAlgorithms=ssh-ed25519', guest.ssh())
+            self.assertTrue("ssh_genkeytypes" not in config or len(config["ssh_genkeytypes"]) >= 1)
+            self.assertTrue(config["ssh_deletekeys"])
+            self.assertEqual(config["ssh_keys"]["ed25519_public"], "ssh-ed25519 fixture-host")
+            self.assertIn("HostKeyAlgorithms=ssh-ed25519", guest.ssh())
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     unittest.main()

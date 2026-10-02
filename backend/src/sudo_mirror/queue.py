@@ -35,8 +35,13 @@ class Queue:
         self.db_path = Path(db_path)
 
     @staticmethod
-    def _insert(connection: sqlite3.Connection, release_id: str, fingerprint: str,
-                provenance: str, now: float) -> int:
+    def _insert(
+        connection: sqlite3.Connection,
+        release_id: str,
+        fingerprint: str,
+        provenance: str,
+        now: float,
+    ) -> int:
         cursor = connection.execute(
             "INSERT INTO jobs (release_id, fingerprint, provenance, state, queued_at, available_at) "
             "VALUES (?, ?, ?, 'queued', ?, ?)",
@@ -44,7 +49,8 @@ class Queue:
         )
         connection.execute(
             "UPDATE releases SET state = 'UPDATE_PENDING', queued_at = ?, provenance = ?, "
-            "warning_code = NULL WHERE id = ?", (now, provenance, release_id),
+            "warning_code = NULL WHERE id = ?",
+            (now, provenance, release_id),
         )
         return cursor.lastrowid
 
@@ -52,16 +58,19 @@ class Queue:
     def _restore(connection: sqlite3.Connection, row: sqlite3.Row, now: float) -> int:
         connection.execute(
             "UPDATE jobs SET state = 'queued', available_at = ?, queued_at = ?, finished_at = NULL, attempts = 0, last_error = NULL "
-            "WHERE id = ?", (now, now, row["id"]),
+            "WHERE id = ?",
+            (now, now, row["id"]),
         )
         connection.execute(
             "UPDATE releases SET state = 'UPDATE_PENDING', queued_at = ?, provenance = ?, "
-            "warning_code = NULL WHERE id = ?", (now, row["provenance"], row["release_id"]),
+            "warning_code = NULL WHERE id = ?",
+            (now, row["provenance"], row["release_id"]),
         )
         return row["id"]
 
-    def enqueue(self, release_id: str, fingerprint: str, *, provenance: str,
-                now: float | None = None) -> EnqueueResult:
+    def enqueue(
+        self, release_id: str, fingerprint: str, *, provenance: str, now: float | None = None
+    ) -> EnqueueResult:
         if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
             raise ValueError("Fingerprint must be a lowercase SHA-256 digest")
         if provenance not in ("fixture", "upstream"):
@@ -71,14 +80,19 @@ class Queue:
             return self._enqueue(connection, release_id, fingerprint, provenance, stamp)
 
     @staticmethod
-    def _enqueue(connection, release_id: str, fingerprint: str, provenance: str, stamp: float) -> EnqueueResult:
+    def _enqueue(
+        connection, release_id: str, fingerprint: str, provenance: str, stamp: float
+    ) -> EnqueueResult:
         check_schema(connection)
-        release = connection.execute("SELECT id FROM releases WHERE id = ?", (release_id,)).fetchone()
+        release = connection.execute(
+            "SELECT id FROM releases WHERE id = ?", (release_id,)
+        ).fetchone()
         if release is None:
             raise ValueError("Unknown release")
         connection.execute("UPDATE releases SET transfer_enabled=1 WHERE id=?", (release_id,))
         existing = connection.execute(
-            "SELECT * FROM jobs WHERE release_id = ? AND fingerprint = ?", (release_id, fingerprint),
+            "SELECT * FROM jobs WHERE release_id = ? AND fingerprint = ?",
+            (release_id, fingerprint),
         ).fetchone()
         active = connection.execute(
             "SELECT * FROM jobs WHERE release_id = ? AND state IN ('queued', 'running', 'retry_wait')",
@@ -93,12 +107,14 @@ class Queue:
             if active["fingerprint"] == fingerprint:
                 connection.execute(
                     "UPDATE releases SET resync_required = 0, pending_fingerprint = NULL, "
-                    "pending_provenance = NULL WHERE id = ?", (release_id,),
+                    "pending_provenance = NULL WHERE id = ?",
+                    (release_id,),
                 )
                 return EnqueueResult(existing["id"], "deduplicated")
             connection.execute(
                 "UPDATE releases SET resync_required = 1, pending_fingerprint = ?, "
-                "pending_provenance = ? WHERE id = ?", (fingerprint, provenance, release_id),
+                "pending_provenance = ? WHERE id = ?",
+                (fingerprint, provenance, release_id),
             )
             return EnqueueResult(None, "coalesced")
         if existing and existing["state"] not in ("superseded", "succeeded"):
@@ -117,7 +133,8 @@ class Queue:
     def _owned(connection: sqlite3.Connection, job_id: int, token: str, now: float) -> sqlite3.Row:
         row = connection.execute(
             "SELECT * FROM jobs WHERE id = ? AND state = 'running' AND lease_token = ? "
-            "AND lease_expires_at > ?", (job_id, token, now),
+            "AND lease_expires_at > ?",
+            (job_id, token, now),
         ).fetchone()
         if row is None:
             raise LeaseLost("Worker lease is missing, expired or replaced")
@@ -125,28 +142,37 @@ class Queue:
 
     @staticmethod
     def _followup(connection: sqlite3.Connection, release_id: str, now: float) -> None:
-        release = connection.execute("SELECT * FROM releases WHERE id = ?", (release_id,)).fetchone()
+        release = connection.execute(
+            "SELECT * FROM releases WHERE id = ?", (release_id,)
+        ).fetchone()
         if not release["resync_required"]:
             return
         fingerprint = release["pending_fingerprint"]
         provenance = release["pending_provenance"]
         connection.execute(
             "UPDATE releases SET resync_required = 0, pending_fingerprint = NULL, pending_provenance = NULL "
-            "WHERE id = ?", (release_id,),
+            "WHERE id = ?",
+            (release_id,),
         )
         existing = connection.execute(
-            "SELECT * FROM jobs WHERE release_id = ? AND fingerprint = ?", (release_id, fingerprint),
+            "SELECT * FROM jobs WHERE release_id = ? AND fingerprint = ?",
+            (release_id, fingerprint),
         ).fetchone()
         if not existing:
             Queue._insert(connection, release_id, fingerprint, provenance, now)
         elif existing["state"] in ("superseded", "succeeded"):
             Queue._restore(connection, existing, now)
         elif existing["state"] == "failed":
-            connection.execute("UPDATE releases SET state='FAILED',warning_code='synchronization_failed' WHERE id=?", (release_id,))
+            connection.execute(
+                "UPDATE releases SET state='FAILED',warning_code='synchronization_failed' WHERE id=?",
+                (release_id,),
+            )
 
     @staticmethod
     def _failure(connection: sqlite3.Connection, row: sqlite3.Row, error: str, now: float) -> None:
-        changed = connection.execute("SELECT resync_required FROM releases WHERE id=?", (row["release_id"],)).fetchone()[0]
+        changed = connection.execute(
+            "SELECT resync_required FROM releases WHERE id=?", (row["release_id"],)
+        ).fetchone()[0]
         retry = row["attempts"] <= len(RETRY_DELAYS)
         state = "superseded" if changed else "retry_wait" if retry else "failed"
         available_at = now + RETRY_DELAYS[row["attempts"] - 1] if retry else now
@@ -161,8 +187,11 @@ class Queue:
         )
         connection.execute(
             "UPDATE releases SET state = ?, warning_code = ? WHERE id = ?",
-            ("RETRY_SCHEDULED" if retry else "FAILED",
-             "retry_scheduled" if retry else "synchronization_failed", row["release_id"]),
+            (
+                "RETRY_SCHEDULED" if retry else "FAILED",
+                "retry_scheduled" if retry else "synchronization_failed",
+                row["release_id"],
+            ),
         )
         if changed or not retry:
             Queue._followup(connection, row["release_id"], now)
@@ -170,12 +199,21 @@ class Queue:
     def retry(self, job_id: int, *, now: float | None = None) -> int:
         stamp = _time(now)
         with transaction(self.db_path) as connection:
-            row = connection.execute("SELECT * FROM jobs WHERE id=? AND state='failed'", (job_id,)).fetchone()
+            row = connection.execute(
+                "SELECT * FROM jobs WHERE id=? AND state='failed'", (job_id,)
+            ).fetchone()
             if row is None:
                 raise ValueError("Only an exhausted failed job can be manually retried")
-            release = connection.execute("SELECT observed_fingerprint FROM releases WHERE id=?", (row["release_id"],)).fetchone()
-            if release[0] != row["fingerprint"] or connection.execute(
-                    "SELECT 1 FROM jobs WHERE release_id=? AND state IN ('queued','running','retry_wait')", (row["release_id"],)).fetchone():
+            release = connection.execute(
+                "SELECT observed_fingerprint FROM releases WHERE id=?", (row["release_id"],)
+            ).fetchone()
+            if (
+                release[0] != row["fingerprint"]
+                or connection.execute(
+                    "SELECT 1 FROM jobs WHERE release_id=? AND state IN ('queued','running','retry_wait')",
+                    (row["release_id"],),
+                ).fetchone()
+            ):
                 raise ValueError("Only the latest candidate without active work can be retried")
             connection.execute("UPDATE jobs SET attempts=0 WHERE id=?", (job_id,))
             return self._restore(connection, row, stamp)
@@ -183,7 +221,8 @@ class Queue:
     @staticmethod
     def _recover(connection: sqlite3.Connection, now: float) -> int:
         rows = connection.execute(
-            "SELECT * FROM jobs WHERE state = 'running' AND lease_expires_at <= ?", (now,),
+            "SELECT * FROM jobs WHERE state = 'running' AND lease_expires_at <= ?",
+            (now,),
         ).fetchall()
         for row in rows:
             Queue._failure(connection, row, "lease_expired", now)
@@ -194,8 +233,9 @@ class Queue:
             check_schema(connection)
             return self._recover(connection, _time(now))
 
-    def claim(self, worker_id: str, *, lease_seconds: int = 300,
-              now: float | None = None) -> dict | None:
+    def claim(
+        self, worker_id: str, *, lease_seconds: int = 300, now: float | None = None
+    ) -> dict | None:
         if not worker_id or len(worker_id) > 128 or not 1 <= lease_seconds <= 86400:
             raise ValueError("Provide a worker identity and a lease of 1 to 86400 seconds")
         stamp = _time(now)
@@ -206,7 +246,8 @@ class Queue:
                 return None
             row = connection.execute(
                 "SELECT * FROM jobs WHERE state IN ('queued', 'retry_wait') AND available_at <= ? "
-                "ORDER BY available_at, id LIMIT 1", (stamp,),
+                "ORDER BY available_at, id LIMIT 1",
+                (stamp,),
             ).fetchone()
             if row is None:
                 return None
@@ -216,16 +257,21 @@ class Queue:
                 "lease_owner = ?, lease_token = ?, lease_expires_at = ?, heartbeat_at = ? WHERE id = ?",
                 (stamp, worker_id, token, stamp + lease_seconds, stamp, row["id"]),
             )
-            connection.execute("INSERT INTO job_attempts (job_id, lease_token, started_at) VALUES (?, ?, ?)",
-                               (row["id"], token, stamp))
+            connection.execute(
+                "INSERT INTO job_attempts (job_id, lease_token, started_at) VALUES (?, ?, ?)",
+                (row["id"], token, stamp),
+            )
             connection.execute(
                 "UPDATE releases SET state = 'SYNCING', started_at = ?, warning_code = NULL WHERE id = ?",
                 (stamp, row["release_id"]),
             )
-            return dict(connection.execute("SELECT * FROM jobs WHERE id = ?", (row["id"],)).fetchone())
+            return dict(
+                connection.execute("SELECT * FROM jobs WHERE id = ?", (row["id"],)).fetchone()
+            )
 
-    def heartbeat(self, job_id: int, token: str, *, lease_seconds: int = 300,
-                  now: float | None = None) -> None:
+    def heartbeat(
+        self, job_id: int, token: str, *, lease_seconds: int = 300, now: float | None = None
+    ) -> None:
         if not 1 <= lease_seconds <= 86400:
             raise ValueError("Lease must be 1 to 86400 seconds")
         stamp = _time(now)
@@ -241,11 +287,14 @@ class Queue:
         stamp = _time(now)
         with transaction(self.db_path) as connection:
             row = self._owned(connection, job_id, token, stamp)
-            connection.execute("UPDATE job_attempts SET finished_at = ?, outcome = 'completed_unpublished' WHERE lease_token = ?",
-                               (stamp, token))
+            connection.execute(
+                "UPDATE job_attempts SET finished_at = ?, outcome = 'completed_unpublished' WHERE lease_token = ?",
+                (stamp, token),
+            )
             connection.execute(
                 "UPDATE jobs SET state = 'succeeded', finished_at = ?, lease_owner = NULL, lease_token = NULL, "
-                "lease_expires_at = NULL, heartbeat_at = NULL WHERE id = ?", (stamp, job_id),
+                "lease_expires_at = NULL, heartbeat_at = NULL WHERE id = ?",
+                (stamp, job_id),
             )
             connection.execute(
                 "UPDATE releases SET state = 'unknown', warning_code = 'publication_unverified' WHERE id = ?",

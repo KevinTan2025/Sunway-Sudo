@@ -20,10 +20,13 @@ class MetricsSettings:
     nginx_logs: tuple[Path, ...] = ()
     acng_logs: tuple[Path, ...] = ()
     window_seconds: int = 86400
-    max_log_bytes: int = 16 * 1024 ** 2
+    max_log_bytes: int = 16 * 1024**2
 
     def __post_init__(self):
-        if not 60 <= self.window_seconds <= 31 * 86400 or not 1024 <= self.max_log_bytes <= 128 * 1024 ** 2:
+        if (
+            not 60 <= self.window_seconds <= 31 * 86400
+            or not 1024 <= self.max_log_bytes <= 128 * 1024**2
+        ):
             raise ValueError("Invalid metrics collection bounds")
         for paths in (self.nginx_logs, self.acng_logs):
             if len(paths) > 64 or len(set(map(str, paths))) != len(paths):
@@ -58,13 +61,25 @@ def _lines(paths: tuple[Path, ...], maximum: int):
 
 
 def _unknown(keys: tuple[str, ...], state: str) -> dict:
-    return {"state": state, "coverage": "unknown", "last_event_at": None,
-            **dict.fromkeys(keys)}
+    return {"state": state, "coverage": "unknown", "last_event_at": None, **dict.fromkeys(keys)}
 
 
-NGINX_KEYS = ("requests", "download_bytes", "http_4xx", "http_5xx", "peak_completed_bytes_per_second")
-ACNG_KEYS = ("upstream_bytes", "served_bytes", "error_bytes", "incoming_records", "outgoing_records",
-             "cache_hit_ratio", "byte_reuse_ratio")
+NGINX_KEYS = (
+    "requests",
+    "download_bytes",
+    "http_4xx",
+    "http_5xx",
+    "peak_completed_bytes_per_second",
+)
+ACNG_KEYS = (
+    "upstream_bytes",
+    "served_bytes",
+    "error_bytes",
+    "incoming_records",
+    "outgoing_records",
+    "cache_hit_ratio",
+    "byte_reuse_ratio",
+)
 CACHE_BASIS = "acng_log_request_efficiency_estimate"
 
 
@@ -85,7 +100,13 @@ def _nginx(settings: MetricsSettings, start: float, end: float) -> dict:
                 raise ValueError("invalid_log_record")
             status, amount, seconds = int(code), int(count), float(duration)
             when = dt.timestamp()
-            if not 100 <= status <= 599 or amount < 0 or not math.isfinite(seconds) or seconds < 0 or when > end + 5:
+            if (
+                not 100 <= status <= 599
+                or amount < 0
+                or not math.isfinite(seconds)
+                or seconds < 0
+                or when > end + 5
+            ):
                 raise ValueError("invalid_log_record")
             first = when if first is None else min(first, when)
             if not start <= when <= end:
@@ -102,8 +123,12 @@ def _nginx(settings: MetricsSettings, start: float, end: float) -> dict:
         if not records:
             return _unknown(NGINX_KEYS, "no_samples")
         total["peak_completed_bytes_per_second"] = max(completed.values(), default=0)
-        return {"state": "observed", "coverage": "bounded_log_window" if first <= start else "partial_log_window",
-                "last_event_at": last, **total}
+        return {
+            "state": "observed",
+            "coverage": "bounded_log_window" if first <= start else "partial_log_window",
+            "last_event_at": last,
+            **total,
+        }
     except (OSError, ValueError, OverflowError, UnicodeError, EOFError):
         return _unknown(NGINX_KEYS, "source_unavailable_or_invalid")
 
@@ -140,11 +165,20 @@ def _acng(settings: MetricsSettings, start: float, end: float) -> dict:
         else:
             # Same formulas as ACNG 3.7.5 aclogger.cc::GetStatReport.
             request_total, byte_total = max(incoming, outgoing), max(upstream, served)
-            result = {"state": "observed", "coverage": "bounded_log_window" if first <= start else "partial_log_window",
-                      "last_event_at": last, "upstream_bytes": upstream, "served_bytes": served, "error_bytes": errors,
-                      "incoming_records": incoming, "outgoing_records": outgoing,
-                      "cache_hit_ratio": (request_total - incoming) / request_total if request_total else None,
-                      "byte_reuse_ratio": (byte_total - upstream) / byte_total if byte_total else None}
+            result = {
+                "state": "observed",
+                "coverage": "bounded_log_window" if first <= start else "partial_log_window",
+                "last_event_at": last,
+                "upstream_bytes": upstream,
+                "served_bytes": served,
+                "error_bytes": errors,
+                "incoming_records": incoming,
+                "outgoing_records": outgoing,
+                "cache_hit_ratio": (request_total - incoming) / request_total
+                if request_total
+                else None,
+                "byte_reuse_ratio": (byte_total - upstream) / byte_total if byte_total else None,
+            }
     except (OSError, ValueError, OverflowError, UnicodeError, EOFError):
         result = _unknown(ACNG_KEYS, "source_unavailable_or_invalid")
     return {**result, "cache_hit_ratio_basis": CACHE_BASIS}
@@ -154,13 +188,20 @@ def collect_metrics(settings: MetricsSettings, *, now: float | None = None) -> d
     end = timestamp(now)
     start = max(0, end - settings.window_seconds)
     nginx, acng = _nginx(settings, start, end), _acng(settings, start, end)
-    return {"generated_at": end, "window_start": start, "window_seconds": end - start,
-            "sources": {"nginx": nginx, "acng": acng},
-            "stats": {"download_bytes": nginx["download_bytes"], "cache_hit_ratio": acng["cache_hit_ratio"]},
-            "notes": {
-                "download_bytes": "Successful GET response body bytes in supplied dedicated download logs; excludes HEAD and errors.",
-                "cache_hit_ratio": "ACNG report estimate: (max(outgoing records, incoming records) - incoming records) / max. Not individual request classification.",
-                "acng_scope": "All ACNG transfers in the supplied logs, including local metadata probes and maintenance; not exclusively public client traffic.",
-                "peak_completed_bytes_per_second": "Peak body bytes assigned to response-completion seconds; not sampled network throughput.",
-                "coverage": "Supplied bounded log files only; rotation gaps cannot be inferred. No samples is unknown, not zero traffic.",
-            }}
+    return {
+        "generated_at": end,
+        "window_start": start,
+        "window_seconds": end - start,
+        "sources": {"nginx": nginx, "acng": acng},
+        "stats": {
+            "download_bytes": nginx["download_bytes"],
+            "cache_hit_ratio": acng["cache_hit_ratio"],
+        },
+        "notes": {
+            "download_bytes": "Successful GET response body bytes in supplied dedicated download logs; excludes HEAD and errors.",
+            "cache_hit_ratio": "ACNG report estimate: (max(outgoing records, incoming records) - incoming records) / max. Not individual request classification.",
+            "acng_scope": "All ACNG transfers in the supplied logs, including local metadata probes and maintenance; not exclusively public client traffic.",
+            "peak_completed_bytes_per_second": "Peak body bytes assigned to response-completion seconds; not sampled network throughput.",
+            "coverage": "Supplied bounded log files only; rotation gaps cannot be inferred. No samples is unknown, not zero traffic.",
+        },
+    }
