@@ -3,18 +3,28 @@
 set -Eeuo pipefail
 umask 027
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-[[ ${1:-} == --apply && $# == 1 ]] || die 'Usage: apt-bootstrap.sh --apply (review before applying to the development VPS)'
-[[ $EUID == 0 ]] || die 'Run as root.'
-. /etc/os-release
-[[ $ID == debian && $VERSION_ID == 13 ]] || die 'This baseline targets Debian 13.'
-ip -4 -o addr show scope global | grep -Fq ' 45.77.174.139/' || die 'Development IPv4 does not match.'
+mode=${1:-}; shift || true
+[[ $mode == --apply || $mode == --configure || $mode == --activate ]] || die 'Usage: apt-bootstrap.sh --apply|--configure|--activate [--profile development|ci-reduced] [--commit SHA]'
+profile=development commit=''
+while (($#)); do
+    case "$1" in
+        --profile|--commit)
+            (($# >= 2)) || die 'Missing profile option value.'
+            if [[ $1 == --profile ]]; then profile=$2; else commit=$2; fi
+            shift 2 ;;
+        *) die 'Unknown profile option.' ;;
+    esac
+done
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+guard=(--profile "$profile")
+[[ -z $commit ]] || guard+=(--commit "$commit")
+python3 "$script_dir/runtime_profile.py" "${guard[@]}"
 for command in flock stat findmnt mountpoint fallocate mkfs.ext4 blkid losetup systemctl systemd-analyze nginx install python3; do
     command -v "$command" >/dev/null || die "Missing prerequisite: $command"
 done
 [[ -x /usr/sbin/apt-cacher-ng && -x /usr/lib/apt-cacher-ng/acngtool ]] || die 'Install apt-cacher-ng while its vendor service is masked before running this script.'
 getent passwd apt-cacher-ng >/dev/null || die 'Package account is missing.'
 [[ -f /etc/sudo-mirror/app.env && ! -L /etc/sudo-mirror/app.env ]] || die 'Configure the application environment before APT storage.'
-script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 image_dir=/var/lib/sudo-storage
 image=$image_dir/apt-cache.ext4
 mount_dir=/var/cache/sudoapt
@@ -23,6 +33,39 @@ service=/etc/systemd/system/apt-cacher-ng.service
 marker='Managed by SUDO development APT'
 exec 9>/run/lock/sudo-apt-bootstrap.lock
 flock -n 9 || die 'Another APT bootstrap is running.'
+
+activate_apt() {
+    for path in "$image_dir" "$mount_dir" "$config_dir" "$image"; do
+        [[ ! -L $path ]] || die 'Cache activation refuses symbolic-link paths.'
+    done
+    [[ -f $image && $(stat -c '%u:%s' "$image") == 0:1073741824 ]] || die 'Cache image identity differs.'
+    (( $(stat -c %b "$image") * 512 >= 1073741824 )) || die 'Cache image is not physically reserved.'
+    [[ $(findmnt -n -o FSTYPE --mountpoint "$mount_dir") == ext4 ]] || die 'Cache filesystem is not mounted.'
+    local device
+    device=$(findmnt -n -o SOURCE --mountpoint "$mount_dir")
+    [[ $device == /dev/loop* && $(losetup -n -O BACK-FILE "$device" | xargs) == "$image" ]] || die 'Cache filesystem backing mismatch.'
+    for option in nodev nosuid noexec; do
+        findmnt -n -o OPTIONS --mountpoint "$mount_dir" | tr ',' '\n' | grep -Fxq "$option" || die "Cache mount lacks $option."
+    done
+    [[ -f $config_dir/acng.conf && ! -L $config_dir/acng.conf ]] && grep -Fq "$marker" "$config_dir/acng.conf" || die 'Managed cache configuration is missing.'
+    cmp -s "$script_dir/apt-cache.service" "$service" || die 'Cache unit differs from reviewed source.'
+    cmp -s "$script_dir/apt-maintenance.service" /etc/systemd/system/sudo-apt-maintenance.service || die 'Cache maintenance unit differs from reviewed source.'
+    systemctl enable --now apt-cacher-ng.service sudo-apt-maintenance.timer
+    # cfgdump skips complex options, so it cannot establish daemon readiness.
+    ready=0
+    for attempt in {1..20}; do
+        if systemctl is-active --quiet apt-cacher-ng.service && ss -lntH 'sport = :3142' | grep -Fq '127.0.0.1:3142'; then
+            ready=1
+            break
+        fi
+        sleep 1
+    done
+    [[ $ready == 1 ]] || die 'APT daemon did not bind its loopback listener; inspect its journal.'
+}
+if [[ $mode == --activate ]]; then
+    activate_apt
+    exit
+fi
 
 for path in "$image_dir" "$mount_dir" "$config_dir" /var/log/sudo-apt /var/log/sudo-downloads; do
     [[ ! -L $path ]] || die "Refusing symlink: $path"
@@ -145,17 +188,6 @@ install -m 0644 -o root -g root "$script_dir/apt-nginx-server.conf" /etc/nginx/s
 nginx -t
 systemd-analyze verify "$service" /etc/systemd/system/var-cache-sudoapt.mount /etc/systemd/system/sudo-apt-maintenance.service /etc/systemd/system/sudo-apt-maintenance.timer
 systemctl daemon-reload
-systemctl enable --now apt-cacher-ng.service sudo-apt-maintenance.timer
-# cfgdump skips complex options, so it cannot establish daemon readiness.
-ready=0
-for attempt in {1..20}; do
-    if systemctl is-active --quiet apt-cacher-ng.service && ss -lntH 'sport = :3142' | grep -Fq '127.0.0.1:3142'; then
-        ready=1
-        break
-    fi
-    sleep 1
-done
-[[ $ready == 1 ]] || die 'APT daemon did not bind its loopback listener; inspect its journal.'
 exec 8>/run/lock/sudo-app-environment.lock
 flock -x 8
 cp -a -- /etc/sudo-mirror/app.env "$backup/app.env"
@@ -185,3 +217,9 @@ finally:
 PY
 printf 'Private APT cache configured. Backup: %s\n' "$backup"
 printf 'Nginx routes are staged under sudo-routes. Validate the application server include with nginx -t, then reload centrally.\n'
+if [[ $mode == --configure ]]; then
+    systemctl disable apt-cacher-ng.service sudo-apt-maintenance.timer
+    printf 'APT configured with its daemon and maintenance timer stopped and disabled.\n'
+else
+    activate_apt
+fi

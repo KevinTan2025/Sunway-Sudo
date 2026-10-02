@@ -41,6 +41,8 @@ IMAGE_SHA512 = (
 )
 ROOT = Path(__file__).resolve().parents[1]
 GUEST = "/root/recovery-ci"
+GUEST_ROOT_GIB = 20
+RUNNER_MIN_FREE_BYTES = 18 * 1024**3
 
 
 class HarnessFailure(RuntimeError):
@@ -79,6 +81,12 @@ def safe_guest_diagnostic(stdout, stderr):
                 and re.fullmatch("[a-z_]{1,96}", value["reason"])
             ):
                 diagnostic["guest_reason"] = value["reason"]
+                if isinstance(value.get("error_type"), str) and re.fullmatch(
+                    "[A-Za-z_]{1,64}", value["error_type"]
+                ):
+                    diagnostic["guest_error_type"] = value["error_type"]
+                if type(value.get("script_line")) is int and 1 <= value["script_line"] <= 10000:
+                    diagnostic["guest_script_line"] = value["script_line"]
         except (ValueError, UnicodeError):
             pass
     return diagnostic
@@ -143,12 +151,14 @@ class Rehearsal:
             "profile": "ci-reduced",
             "result": "running",
             "stages": [],
-            "scope": "QEMU A to encrypted runner backup to new QEMU B; application-state recovery with fixture content",
+            "scope": "QEMU A to encrypted runner backup to new QEMU B; application state, native APT, one official ISO refill and private monitoring recovery",
             "limitations": [
                 "Not a production or original 1GiB VPS capacity test.",
                 "Temporary per-VM CA certificates; no ACME or historical TLS-key recovery.",
                 "Cached packages and published ISO bytes are not backed up; missing content must be revalidated and downloaded.",
                 "Fixture jobs and alerts test recovery semantics; they are not upstream synchronization evidence.",
+                "The additional real refill covers Debian 13 APT and one Ubuntu 22.04 server ISO, not every catalog release.",
+                "The 4GiB ISO, 1GiB APT and 512MiB metrics filesystems are reduced CI budgets, not production capacity.",
             ],
         }
 
@@ -244,7 +254,7 @@ class Guest:
                 "-b",
                 str(base),
                 str(self.image),
-                "12G",
+                f"{GUEST_ROOT_GIB}G",
             ]
         )
         args = [
@@ -381,6 +391,19 @@ class Guest:
             phase="fixture_" + operation.replace("-", "_"),
         )
 
+    def platform(self, operation, commit, *, timeout=1800):
+        return self.json(
+            [
+                "/opt/sudo/current/.venv/bin/python",
+                GUEST + "/source/scripts/ci_recovery_platform.py",
+                operation,
+                "--commit",
+                commit,
+            ],
+            timeout=timeout,
+            phase="platform_" + operation.replace("-", "_"),
+        )
+
     def wait_api(self):
         for _ in range(40):
             if (
@@ -445,10 +468,11 @@ def prepare(guest, archive, artifact, commit, password):
     guest.execute(["bash", "-c", "umask 077; cat > " + GUEST + "/auth.json"], input=private_input)
     guest.execute(
         ["bash", GUEST + "/source/scripts/ci_recovery_guest.sh", "setup", commit],
-        timeout=1500,
+        timeout=2400,
         phase="guest_setup",
     )
-    return guest.json(
+    configured = guest.platform("configure", commit, timeout=2400)
+    identity = guest.json(
         [
             "/opt/sudo/current/.venv/bin/python",
             GUEST + "/source/scripts/ci_recovery_fixture.py",
@@ -457,6 +481,8 @@ def prepare(guest, archive, artifact, commit, password):
             GUEST + "/expected.json",
         ]
     )
+    identity["configured_platform"] = configured
+    return identity
 
 
 def prepare_guest(
@@ -683,8 +709,8 @@ def run(args):
                     if not shutil.which(binary):
                         raise RuntimeError("missing_runner_dependency")
                 free = shutil.disk_usage(work).free
-                if free < 10 * 1024**3:
-                    raise RuntimeError("runner_requires_10GiB_free")
+                if free < RUNNER_MIN_FREE_BYTES:
+                    raise RuntimeError("runner_requires_18GiB_free")
                 accelerator = "kvm" if os.access("/dev/kvm", os.R_OK | os.W_OK) else "tcg"
                 if args.acceleration != "auto":
                     if args.acceleration == "kvm" and accelerator != "kvm":
@@ -695,8 +721,11 @@ def run(args):
                     runner_free_bytes=free,
                     guest_ram_mib=2048,
                     guest_vcpus=2,
-                    guest_root_virtual_gib=12,
-                    guest_iso_filesystem_mib=128,
+                    guest_root_virtual_gib=GUEST_ROOT_GIB,
+                    guest_iso_filesystem_mib=4096,
+                    guest_apt_filesystem_mib=1024,
+                    guest_metrics_filesystem_mib=512,
+                    guest_system_reserve_gib=2,
                 )
                 rehearsal.report["commit"] = args.commit
                 rehearsal.report["release_archive_sha256"] = hashlib.file_digest(
@@ -743,6 +772,9 @@ def run(args):
                     stage,
                 )
                 stage["https"] = https_check(a, password, work, args.commit)
+                a_boot = stage["guest"]["boot_id"]
+            with rehearsal.stage("guest_A_real_private_monitoring_before_export") as stage:
+                stage["platform"] = a.platform("activate-source", args.commit)
             with rehearsal.stage("guest_A_fixture_and_encrypted_export") as stage:
                 stage["fixture"] = a.fixture("seed")
                 a.copy_from(GUEST + "/expected.json", work / "expected.json")
@@ -799,8 +831,9 @@ def run(args):
                     secrets.token_urlsafe(32),
                     stage,
                 )
-                if stage["guest"]["boot_id"] == rehearsal.report["stages"][2]["guest"]["boot_id"]:
+                if stage["guest"]["boot_id"] == a_boot:
                     raise RuntimeError("new_guest_identity_not_independent")
+                stage["platform_before_restore"] = b.platform("verify-unstarted", args.commit)
             with rehearsal.stage("guest_B_reject_invalid_encrypted_backups") as stage:
                 for local, remote in [
                     ("backup.age", "backup.age"),
@@ -894,6 +927,37 @@ def run(args):
                 )
                 b.wait_api()
                 stage["restored_application_unchanged"] = b.fixture("check-running")
+                stage["https"] = https_check(b, password, work, args.commit)
+            with rehearsal.stage("guest_B_restore_native_package_delivery") as stage:
+                # B's initial login differs from A. The restored htpasswd is A's;
+                # update only the private test client, never the server hash.
+                b.execute(
+                    ["bash", "-c", "umask 077; cat > " + GUEST + "/auth.json"],
+                    input=json.dumps({"username": "kevin", "password": password}).encode(),
+                )
+                stage["platform"] = b.platform("packages", args.commit)
+            with rehearsal.stage("guest_B_refill_one_official_verified_iso") as stage:
+                stage["platform"] = b.platform("iso", args.commit, timeout=3600)
+            with rehearsal.stage("guest_B_restore_private_monitoring_last") as stage:
+                stage["platform"] = b.platform("monitoring", args.commit)
+            with rehearsal.stage("guest_B_full_platform_reboot_and_verify") as stage:
+                old_boot = b.execute(["cat", "/proc/sys/kernel/random/boot_id"]).stdout.strip()
+                b.execute(["systemctl", "reboot"], check=False)
+                time.sleep(8)
+                b.wait()
+                new_boot = b.execute(["cat", "/proc/sys/kernel/random/boot_id"]).stdout.strip()
+                if old_boot == new_boot:
+                    raise RuntimeError("full_platform_reboot_not_observed")
+                b.execute(
+                    [
+                        "python3",
+                        "-c",
+                        'from pathlib import Path; p=Path(\'/run/sudo-recovery-ci.json\'); p.write_text(\'{"profile":"ci-reduced","format":1}\'); p.chmod(0o600)',
+                    ]
+                )
+                b.wait_api()
+                stage["boot_changed"] = True
+                stage["platform"] = b.platform("verify-reboot", args.commit)
                 stage["https"] = https_check(b, password, work, args.commit)
             rehearsal.report["result"] = "passed"
         finally:

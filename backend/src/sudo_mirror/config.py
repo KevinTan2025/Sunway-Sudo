@@ -6,6 +6,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import __version__
+from .network import parse_interfaces
 
 
 @dataclass(frozen=True)
@@ -20,9 +21,13 @@ class Settings:
     metrics_max_age_seconds: int = 180
     iso_storage_required: bool = False
     apt_storage_required: bool = False
+    network_interfaces: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "db_path", Path(self.db_path))
+        object.__setattr__(
+            self, "network_interfaces", parse_interfaces(",".join(self.network_interfaces))
+        )
         if not self.environment or not self.version or not self.commit:
             raise ValueError("Environment, version and commit must not be empty")
         if (
@@ -69,4 +74,5 @@ class Settings:
             metrics_max_age_seconds=int(os.environ.get("SUDO_METRICS_MAX_AGE_SECONDS", "180")),
             iso_storage_required=flag("SUDO_ISO_STORAGE_REQUIRED"),
             apt_storage_required=flag("SUDO_APT_STORAGE_REQUIRED"),
+            network_interfaces=parse_interfaces(os.environ.get("SUDO_NETWORK_INTERFACES", "")),
         )

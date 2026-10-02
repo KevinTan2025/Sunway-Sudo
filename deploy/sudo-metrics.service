@@ -1,6 +1,6 @@
 # Managed by SUDO mirror runtime.
 [Unit]
-Description=Collect anonymous download and cache metrics
+Description=Collect anonymous download metrics and sampled host network throughput
 After=network-online.target sudo-api.service
 ConditionPathExists=/opt/sudo/current/.venv/bin/python
 ConditionPathExists=/etc/sudo-mirror/runtime-enabled

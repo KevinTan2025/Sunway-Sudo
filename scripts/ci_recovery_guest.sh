@@ -24,15 +24,16 @@ if [[ $operation == setup ]]; then
     chmod 0600 /run/sudo-recovery-ci.json
     python3 - <<'PY'
 import shutil
-if shutil.disk_usage('/').free < 5 * 1024**3:
-    raise SystemExit('The fresh CI guest needs at least 5 GiB free before package installation.')
+if shutil.disk_usage('/').free < 16 * 1024**3:
+    raise SystemExit('The fresh full-stack CI guest needs at least 16 GiB free before package installation.')
 PY
     export DEBIAN_FRONTEND=noninteractive
     ci_phase=package_install
     systemctl mask nginx.service apt-cacher-ng.service
     apt-get update -qq
     apt-get install -y --no-install-recommends python3-venv nginx apache2-utils age \
-        curl openssl gpgv logrotate sudo e2fsprogs util-linux ca-certificates
+        curl openssl gpg gpg-agent gpgv logrotate sudo e2fsprogs util-linux ca-certificates \
+        apt-cacher-ng debian-keyring ubuntu-keyring
     apt-get clean
     ci_phase=temporary_authentication
     python3 - <<'PY'
@@ -49,60 +50,18 @@ PY
     ssh-keygen -q -t ed25519 -N '' -f "$base/admin-key"
     ci_phase=account_bootstrap
     bash "$source_dir/deploy/bootstrap-development.sh" --admin-public-key "$base/admin-key.pub"
-    ci_phase=reduced_storage
+    ci_phase=application_accounts
     getent group sudo-publish >/dev/null || groupadd --system sudo-publish
     usermod -aG sudo-publish sudo-app
     install -d -o root -g sudo-code -m 0710 /var/lib/sudo-deploy
-    install -d -o root -g root -m 0755 /var/lib/sudo-storage
-    # A real mounted filesystem with a reduced 128 MiB budget, not production capacity.
-    fallocate -l 128M /var/lib/sudo-storage/ci-iso.ext4
-    mkfs.ext4 -q -F -E nodiscard -m 0 /var/lib/sudo-storage/ci-iso.ext4
-    fallocate -l 128M /var/lib/sudo-storage/ci-iso.ext4
-    cat > /etc/systemd/system/srv-mirror.mount <<'UNIT'
-[Unit]
-Description=Disposable CI reduced ISO filesystem
-Before=sudo-api.service
-[Mount]
-What=/var/lib/sudo-storage/ci-iso.ext4
-Where=/srv/mirror
-Type=ext4
-Options=loop,nodev,nosuid,noexec
-[Install]
-WantedBy=multi-user.target
-UNIT
-    systemctl daemon-reload
-    systemctl enable --now srv-mirror.mount
-    chown root:sudo-publish /srv/mirror
-    chmod 0750 /srv/mirror
-    install -d -m 0700 -o sudo-app -g sudo-app /srv/mirror/staging
-    install -d -m 2750 -o sudo-app -g sudo-publish /srv/mirror/published
-    install -d -m 0700 -o sudo-app -g sudo-app /var/lib/sudo-mirror/iso-locks
-    install -d -m 0750 -o root -g sudo-app /var/cache/sudoapt
     ci_phase=application_configuration
     install -m 0640 -o root -g sudo-app "$source_dir/deploy/app.env.example" /etc/sudo-mirror/app.env
-    install -m 0640 -o root -g sudo-app "$source_dir/deploy/iso-development.toml" /etc/sudo-mirror/iso.toml
-    python3 - <<'PY'
-from pathlib import Path
-path=Path('/etc/sudo-mirror/iso.toml')
-values={'min_free_bytes':16*1024**2,'max_iso_bytes':32*1024**2,'max_staging_bytes':48*1024**2,
-        'max_published_bytes':64*1024**2,'timeout_seconds':120,'rollback_retention_seconds':60}
-lines=[]
-for line in path.read_text().splitlines():
-    key=line.split('=',1)[0].strip()
-    lines.append(f'{key} = {values[key]}' if key in values else line)
-path.write_text('\n'.join(lines)+'\n')
-PY
     for name in sudo-api sudo-monitor sudo-packages sudo-metrics sudo-iso-discovery sudo-iso-worker sudo-iso-reconcile; do
         install -m 0644 "$source_dir/deploy/$name.service" "/etc/systemd/system/$name.service"
         if [[ -f $source_dir/deploy/$name.timer ]]; then
             install -m 0644 "$source_dir/deploy/$name.timer" "/etc/systemd/system/$name.timer"
         fi
     done
-    # Optional observability credentials are recovery data, not a full Grafana install.
-    install -d -m 0700 /etc/sudo-observability/secrets
-    openssl rand -hex 32 > /etc/sudo-observability/secrets/grafana-admin-password
-    openssl rand -hex 32 > /etc/sudo-observability/secrets/grafana-secret-key
-    chmod 0600 /etc/sudo-observability/secrets/*
     systemctl daemon-reload
     ci_phase=offline_release_install
     # SQLite creates its initial file using the caller's umask. Match the real
@@ -113,11 +72,8 @@ PY
     [[ $(stat -c '%U:%G:%a' /var/lib/sudo-mirror/state.sqlite3) == sudo-app:sudo-app:640 ]]
     ci_phase=application_config_permissions
     [[ $(stat -c '%U:%G:%a' /etc/sudo-mirror/app.env) == root:sudo-app:640 ]]
-    [[ $(stat -c '%U:%G:%a' /etc/sudo-mirror/iso.toml) == root:sudo-app:640 ]]
     ci_phase=authentication_permissions
     [[ $(stat -c '%U:%G:%a' /etc/nginx/sudo-development.htpasswd) == root:www-data:640 ]]
-    [[ $(stat -c '%U:%G:%a' /etc/sudo-observability/secrets/grafana-admin-password) == root:root:600 ]]
-    [[ $(stat -c '%U:%G:%a' /etc/sudo-observability/secrets/grafana-secret-key) == root:root:600 ]]
     ci_phase=temporary_tls
     # New per-guest CA/certificate. No ACME calls, public DNS or old TLS keys.
     install -d -m 0700 "$base/tls"
@@ -131,13 +87,18 @@ PY
     install -d -m 0755 /etc/letsencrypt/live/dev.sudo.kevin.moe /etc/nginx/sudo-routes
     install -m 0644 "$base/tls/server.pem" /etc/letsencrypt/live/dev.sudo.kevin.moe/fullchain.pem
     install -m 0600 "$base/tls/server.key" /etc/letsencrypt/live/dev.sudo.kevin.moe/privkey.pem
+    # Only this disposable guest resolves the fixture certificate name locally.
+    # Production address guards are never bypassed or impersonated.
+    printf '\n127.0.0.1 dev.sudo.kevin.moe # SUDO disposable recovery endpoint\n' >> /etc/hosts
+    install -m 0644 "$base/tls/ca.pem" /usr/local/share/ca-certificates/sudo-recovery-ci.crt
+    update-ca-certificates
     install -m 0644 "$source_dir/deploy/nginx-development.conf" /etc/nginx/sites-available/sudo-development
     ci_phase=web_activation
     nginx -t
     systemctl unmask nginx.service
     systemctl enable --now nginx.service sudo-api.service
     systemctl restart nginx.service
-    # Keep every scheduler disabled. This rehearsal must never fetch an upstream ISO.
+    # No application scheduler runs before fixture seed/restore assertions.
     test ! -e /etc/sudo-mirror/runtime-enabled
     test ! -e /var/lib/sudo-recovery/incomplete
     printf 'Disposable guest setup completed.\n'
@@ -154,10 +115,13 @@ with sqlite3.connect(p.as_uri()+'?mode=ro',uri=True) as db:
     tables=['jobs','alerts','alert_events','iso_publications','runtime_snapshots']
     if db.execute('PRAGMA user_version').fetchone()[0] >= 4:
         tables.extend(('metric_cursors','metric_daily','metric_peak_buckets','metric_rollup_state'))
+    if db.execute('PRAGMA user_version').fetchone()[0] >= 5:
+        tables.extend(('network_baseline','network_daily'))
     for table in tables:
         assert db.execute('SELECT count(*) FROM '+table).fetchone()==(0,)
 PY
     systemctl stop sudo-api.service
+    /opt/sudo/current/.venv/bin/python "$source_dir/scripts/ci_recovery_platform.py" verify-unstarted --commit "$commit"
     ci_phase=remove_empty_fixture_database
     # Delete only B's just-verified empty fixture DB; never a deployed application DB.
     python3 - <<'PY'

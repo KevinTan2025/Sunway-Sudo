@@ -23,7 +23,7 @@ import tomllib
 DATABASE_LIMIT = 32 * 1024**2
 CONFIG_LIMIT = 256 * 1024
 ARCHIVE_LIMIT = DATABASE_LIMIT + 8 * CONFIG_LIMIT
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 BASE = Path("/var/lib/sudo-recovery")
 DATABASE = Path("/var/lib/sudo-mirror/state.sqlite3")
 WRITERS = (
@@ -318,8 +318,11 @@ def validate_database(path: Path) -> dict:
             "metric_daily",
             "metric_peak_buckets",
             "metric_rollup_state",
+            "network_baseline",
+            "network_daily",
         ):
             connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+        connection.execute("SELECT boot_id FROM network_baseline LIMIT 1").fetchone()
         return counts
 
 
@@ -368,13 +371,26 @@ def validate_configuration(contents: dict[str, bytes], profile: str) -> None:
         if not separator or key in environment:
             raise RecoveryError("application_configuration_invalid")
         environment[key] = value
-    optional = {"SUDO_ISO_STORAGE_REQUIRED", "SUDO_APT_STORAGE_REQUIRED"}
+    flags = {"SUDO_ISO_STORAGE_REQUIRED", "SUDO_APT_STORAGE_REQUIRED"}
+    optional = flags | {"SUDO_NETWORK_INTERFACES"}
     if (
         any(environment.get(key) != value for key, value in expected.items())
         or set(environment) - set(expected) - optional
-        or any(environment[key] not in {"0", "1"} for key in optional & set(environment))
+        or any(environment[key] not in {"0", "1"} for key in flags & set(environment))
     ):
         raise RecoveryError("application_configuration_invalid")
+    interfaces = environment.get("SUDO_NETWORK_INTERFACES", "")
+    if interfaces:
+        names = interfaces.split(",")
+        if (
+            not 1 <= len(names) <= 8
+            or len(set(names)) != len(names)
+            or any(
+                name == "lo" or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]{0,14}", name)
+                for name in names
+            )
+        ):
+            raise RecoveryError("application_configuration_invalid")
     iso = tomllib.loads(contents["iso.toml"].decode())
     paths = {
         "staging_root": "/srv/mirror/staging",
@@ -632,6 +648,9 @@ def normalize_restored_database(path: Path) -> dict:
             connection.execute("DELETE FROM metric_peak_buckets")
             connection.execute("DELETE FROM metric_rollup_state")
             connection.execute("INSERT INTO metric_rollup_state(id,recovery_pending) VALUES(1,1)")
+            # Sampled throughput history is durable, but counters and monotonic
+            # timestamps belong to the old host and cannot seed a new rate.
+            connection.execute("DELETE FROM network_baseline")
         connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     validate_database(path)
     return counts

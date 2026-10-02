@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { parseHistory, type HistoryDocument } from './history'
+import { parseHistory, type HistoryDocument, type NetworkDay } from './history'
 import { formatBytes, formatTime } from './status'
 
 const now = new Date()
@@ -13,6 +13,24 @@ const error = ref('')
 let controller: AbortController | undefined
 let request = 0
 const summary = computed(() => history.value?.summary)
+const network = computed(() => history.value?.network)
+const networkDays = computed<Record<string, NetworkDay>>(() =>
+  Object.fromEntries(history.value?.network.days.map((day) => [day.date, day]) ?? []),
+)
+const networkCollectorMessage = computed(() => {
+  switch (network.value?.collector.state) {
+    case 'baseline':
+      return 'Waiting for a second valid network counter sample.'
+    case 'unavailable':
+      return 'Network sampling is unavailable.'
+    case 'stale':
+      return 'Network sampling is stale.'
+    case 'not_configured':
+      return 'Network sampling has not been configured.'
+    default:
+      return ''
+  }
+})
 const range = computed(() =>
   history.value
     ? history.value.period === 'year'
@@ -24,6 +42,16 @@ const number = (value: number | null | undefined) =>
   value == null ? 'Not observed' : value.toLocaleString('en')
 const bytes = (value: number | null | undefined) =>
   value == null ? 'Not observed' : formatBytes(value)
+const bitrate = (value: number | null | undefined) => {
+  if (value == null) return 'Not observed'
+  const bits = value * 8
+  const units = ['bps', 'kbps', 'Mbps', 'Gbps', 'Tbps', 'Pbps']
+  const index = bits > 0 ? Math.min(Math.floor(Math.log10(bits) / 3), units.length - 1) : 0
+  const unit = Math.max(0, index)
+  const rate = bits / 1000 ** unit
+  return `${rate.toLocaleString('en', { maximumFractionDigits: rate < 1 ? 6 : 2 })} ${units[unit]}`
+}
+const reasonText = (reason: string) => reason.replaceAll('_', ' ')
 
 async function refresh() {
   controller?.abort()
@@ -102,7 +130,7 @@ onUnmounted(() => {
     </form>
     <p v-if="error" class="notice notice-error" role="alert">{{ error }}</p>
     <p v-else-if="loading" role="status" class="history-note">Fetching recorded traffic…</p>
-    <template v-if="history && summary">
+    <template v-if="history && summary && network">
       <p class="history-note">
         <strong
           >{{ range }} ·
@@ -125,6 +153,13 @@ onUnmounted(() => {
         }}
         Retained history is still shown; recent traffic may be missing.
       </p>
+      <p v-if="networkCollectorMessage" class="notice notice-warning" role="status">
+        {{ networkCollectorMessage }}
+        <span v-if="network.collector.reason"
+          >Reason: {{ reasonText(network.collector.reason) }}.</span
+        >
+        Retained network peaks are still shown; unobserved intervals are not zero traffic.
+      </p>
       <div class="metrics history-metrics">
         <article class="metric-card">
           <p class="small-label">Recorded requests</p>
@@ -143,20 +178,30 @@ onUnmounted(() => {
           </p>
           <p class="metric-description">Observed request errors</p>
         </article>
-        <article class="metric-card">
-          <p class="small-label">Completion-second peak</p>
-          <p class="metric-value">
-            {{
-              summary.peak_complete && summary.peak_completed_bytes_per_second != null
-                ? `${bytes(summary.peak_completed_bytes_per_second)}/s`
-                : 'Not observed'
-            }}
+        <article class="metric-card" data-testid="network-peak">
+          <p class="small-label">Peak sampled network egress</p>
+          <p class="metric-value">{{ bitrate(network.summary.peak_egress_bytes_per_second) }}</p>
+          <p class="metric-description">
+            Interval average · approximately {{ network.interval_seconds }}s samples<br />
+            All host protocols; not HTTPS-only
           </p>
-          <p class="metric-description">Log estimate, not network throughput</p>
         </article>
       </div>
+      <p class="history-note" data-testid="network-coverage">
+        <strong>Network coverage: {{ network.summary.coverage }}</strong
+        ><br />
+        {{ number(network.summary.samples) }} valid intervals ·
+        {{ number(network.summary.covered_seconds) }} seconds covered ·
+        {{ network.summary.observed_days }} observed days,
+        {{ network.summary.missing_days }} missing. The period peak is the maximum observed daily
+        peak; it is not an instantaneous wire peak. Intervals longer than
+        {{ network.max_interval_seconds }} seconds are excluded.<br />
+        {{ network.notes.rate }} {{ network.notes.coverage }}<br />
+        Last network sample: {{ formatTime(network.collector.last_sample_at) }} · Last network
+        collection: {{ formatTime(network.collector.last_collected_at) }}
+      </p>
       <p class="history-note">
-        {{ history.notes.coverage }} {{ history.notes.peak }}<br />Last collection:
+        {{ history.notes.coverage }}<br />Last download-log collection:
         {{ formatTime(history.collector.last_collected_at) }} · Report generated:
         {{ formatTime(history.generated_at) }}
       </p>
@@ -179,6 +224,7 @@ onUnmounted(() => {
                 <th scope="col">Requests</th>
                 <th scope="col">Download bytes</th>
                 <th scope="col">4xx / 5xx</th>
+                <th scope="col">Network egress peak</th>
               </tr>
             </thead>
             <tbody>
@@ -200,6 +246,16 @@ onUnmounted(() => {
                 <td>{{ number(day.requests) }}</td>
                 <td>{{ bytes(day.download_bytes) }}</td>
                 <td>{{ number(day.http_4xx) }} / {{ number(day.http_5xx) }}</td>
+                <td>
+                  {{ bitrate(networkDays[day.date].peak_egress_bytes_per_second) }}
+                  <span class="cell-description">
+                    {{ networkDays[day.date].state }} ·
+                    {{ number(networkDays[day.date].samples) }} valid intervals
+                    <span v-if="networkDays[day.date].reasons.length">
+                      · {{ networkDays[day.date].reasons.map(reasonText).join(', ') }}
+                    </span>
+                  </span>
+                </td>
               </tr>
             </tbody>
           </table>

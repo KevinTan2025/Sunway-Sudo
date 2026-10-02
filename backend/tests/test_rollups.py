@@ -9,7 +9,7 @@ import pytest
 
 from sudo_mirror.api import create_app
 from sudo_mirror.config import Settings
-from sudo_mirror.database import connect, initialize, transaction
+from sudo_mirror.database import SCHEMA_VERSION, connect, initialize, transaction
 from sudo_mirror import rollups
 
 
@@ -263,6 +263,33 @@ def test_utc_day_coverage_and_year_leap_bounds(db_path, sources):
     assert len(report(db_path, year=2024, month=2)["days"]) == 29
 
 
+@pytest.mark.parametrize("period", ["month", "year"])
+def test_clock_correction_excludes_retained_future_rows_from_values_and_totals(
+    db_path, sources, period
+):
+    future = NOW + 86400
+    sources["nginx-apt"].write_bytes(line(future, 300))
+    sources["nginx-iso"].write_bytes(line(future, 700, code=206))
+    collect(db_path, sources, future + 1)
+    document = report(db_path, NOW, period=period)
+    day = next(day for day in document["days"] if day["date"] == "2026-10-03")
+    assert day["state"] == "future"
+    assert day["observed_sources"] == 0
+    assert day["reasons"] == []
+    assert day["peak_completed_bytes_per_second"] is None
+    assert not day["peak_complete"]
+    for counter in rollups.PUBLIC_COUNTERS:
+        assert day[counter] is None
+        assert document["summary"][counter] is None
+    assert document["summary"]["observed_days"] == 0
+    assert document["summary"]["coverage"] == "missing"
+    # Hiding a future day must not delete its durable observations.
+    restored_time = report(db_path, future + 1, period=period)
+    assert restored_time["summary"]["requests"] == 2
+    assert restored_time["summary"]["download_bytes"] == 1000
+    assert restored_time["summary"]["peak_completed_bytes_per_second"] == 1000
+
+
 def test_cross_midnight_source_failure_does_not_create_false_complete_day(
     db_path, sources, monkeypatch
 ):
@@ -452,7 +479,7 @@ def test_schema_three_migrates_without_destroying_business_data(db_path):
     initialize(db_path)
     initialize(db_path)
     with connect(db_path) as connection:
-        assert connection.execute("PRAGMA user_version").fetchone()[0] == 4
+        assert connection.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert (
             connection.execute("SELECT health FROM packages WHERE id='debian-11-amd64'").fetchone()[
                 0
