@@ -2,8 +2,11 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
+import sqlite3
+import stat
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -12,6 +15,18 @@ import ci_recovery as ci
 
 
 class RecoveryRunnerBoundaryTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix', 'SQLite creation modes require POSIX')
+    def test_initial_sqlite_mode_matches_api_unit_umask(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'state.sqlite3'
+            previous = os.umask(0o027)
+            try:
+                with contextlib.closing(sqlite3.connect(path)) as database:
+                    database.execute('CREATE TABLE example (id INTEGER PRIMARY KEY)')
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+            finally:
+                os.umask(previous)
+
     def test_failed_child_output_and_arguments_are_not_disclosed(self):
         result = subprocess.CompletedProcess(['tool', 'private-value'], 9, b'private-value', b'private-value')
         with patch.object(ci.subprocess, 'run', return_value=result):
