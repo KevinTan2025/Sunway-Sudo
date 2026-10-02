@@ -28,8 +28,12 @@ def importable_transfer_supervisor(monkeypatch):
 
 def candidate(db_path):
     with connect(db_path, readonly=True) as connection:
-        return dict(connection.execute("SELECT c.*,r.distribution,r.version,r.variant FROM iso_candidates c JOIN releases r ON r.id=c.release_id "
-                                       "ORDER BY c.checked_at DESC LIMIT 1").fetchone())
+        return dict(
+            connection.execute(
+                "SELECT c.*,r.distribution,r.version,r.variant FROM iso_candidates c JOIN releases r ON r.id=c.release_id "
+                "ORDER BY c.checked_at DESC LIMIT 1"
+            ).fetchone()
+        )
 
 
 def prepare_content(directory, fixture, item=None):
@@ -68,7 +72,9 @@ def test_runtime_directories_cannot_nest_publication_under_cleanup_root(db_path,
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Atomic directory publication requires Linux")
-def test_publication_preserves_previous_and_reconciles_interrupted_database_commit(db_path, tmp_path, monkeypatch):
+def test_publication_preserves_previous_and_reconciles_interrupted_database_commit(
+    db_path, tmp_path, monkeypatch
+):
     with signed_source(tmp_path) as fixture:
         settings = fixture["settings"]
         IsoWorker(db_path, settings)._paths()
@@ -76,7 +82,12 @@ def test_publication_preserves_previous_and_reconciles_interrupted_database_comm
         discovery.check(RELEASE)
         first = Queue(db_path).claim("test")
         publisher = Publisher(db_path, settings)
-        publisher.publish(first, candidate(db_path), prepare_content(settings.staging_root / "first", fixture), verified_at=time.time())
+        publisher.publish(
+            first,
+            candidate(db_path),
+            prepare_content(settings.staging_root / "first", fixture),
+            verified_at=time.time(),
+        )
         root = publisher.release_root(RELEASE)
         previous = os.readlink(root / "current")
         fixture["sign"](b"second verified ISO")
@@ -89,7 +100,12 @@ def test_publication_preserves_previous_and_reconciles_interrupted_database_comm
 
         monkeypatch.setattr(publisher, "_finish", interrupted)
         with pytest.raises(RuntimeError):
-            publisher.publish(second, candidate(db_path), prepare_content(settings.staging_root / "second", fixture), verified_at=time.time())
+            publisher.publish(
+                second,
+                candidate(db_path),
+                prepare_content(settings.staging_root / "second", fixture),
+                verified_at=time.time(),
+            )
         assert os.readlink(root / "current") != previous
         assert (root / previous / FILENAME).read_bytes() == fixture["payload"]
         monkeypatch.setattr(publisher, "_finish", original_finish)
@@ -99,7 +115,9 @@ def test_publication_preserves_previous_and_reconciles_interrupted_database_comm
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Atomic directory publication requires Linux")
-def test_corrupt_interrupted_candidate_restores_previous_verified_pointer(db_path, tmp_path, monkeypatch):
+def test_corrupt_interrupted_candidate_restores_previous_verified_pointer(
+    db_path, tmp_path, monkeypatch
+):
     with signed_source(tmp_path) as fixture:
         settings = fixture["settings"]
         IsoWorker(db_path, settings)._paths()
@@ -107,16 +125,28 @@ def test_corrupt_interrupted_candidate_restores_previous_verified_pointer(db_pat
         publisher = Publisher(db_path, settings)
         discovery.check(RELEASE)
         first = Queue(db_path).claim("test")
-        publisher.publish(first, candidate(db_path), prepare_content(settings.staging_root / "one", fixture), verified_at=time.time())
+        publisher.publish(
+            first,
+            candidate(db_path),
+            prepare_content(settings.staging_root / "one", fixture),
+            verified_at=time.time(),
+        )
         root = publisher.release_root(RELEASE)
         previous = os.readlink(root / "current")
         fixture["sign"](b"updated ISO")
         discovery.check(RELEASE)
         second = Queue(db_path).claim("test")
         original_finish = publisher._finish
-        monkeypatch.setattr(publisher, "_finish", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("power loss")))
+        monkeypatch.setattr(
+            publisher, "_finish", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("power loss"))
+        )
         with pytest.raises(RuntimeError):
-            publisher.publish(second, candidate(db_path), prepare_content(settings.staging_root / "two", fixture), verified_at=time.time())
+            publisher.publish(
+                second,
+                candidate(db_path),
+                prepare_content(settings.staging_root / "two", fixture),
+                verified_at=time.time(),
+            )
         (root / "current" / "SHA256SUMS").write_bytes(b"damaged")
         monkeypatch.setattr(publisher, "_finish", original_finish)
         assert publisher.reconcile_prepared()[0]["action"] == "restored_previous"
@@ -133,25 +163,39 @@ def test_expired_owner_cannot_switch_publication_pointer(db_path, tmp_path):
         job = Queue(db_path).claim("expired", now=2, lease_seconds=1)
         publisher = Publisher(db_path, settings)
         with pytest.raises(LeaseLost):
-            publisher.publish(job, candidate(db_path), prepare_content(settings.staging_root / "content", fixture), verified_at=2)
+            publisher.publish(
+                job,
+                candidate(db_path),
+                prepare_content(settings.staging_root / "content", fixture),
+                verified_at=2,
+            )
         assert not (publisher.release_root(RELEASE) / "current").exists()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Linux generation retention")
-def test_return_to_previous_fingerprint_republishes_and_prunes_only_unprotected_generation(db_path, tmp_path):
+def test_return_to_previous_fingerprint_republishes_and_prunes_only_unprotected_generation(
+    db_path, tmp_path
+):
     with signed_source(tmp_path) as fixture:
         settings = replace(fixture["settings"], rollback_retention_seconds=0)
         IsoWorker(db_path, settings)._paths()
         discovery = Discovery(db_path, settings)
         publisher = Publisher(db_path, settings)
         pointers = []
-        for index, data in enumerate((fixture["payload"], b"second generation", fixture["payload"])):
+        for index, data in enumerate(
+            (fixture["payload"], b"second generation", fixture["payload"])
+        ):
             fixture["sign"](data)
             discovery.check(RELEASE)
             job = Queue(db_path).claim("test")
             assert job is not None
             item = candidate(db_path)
-            publisher.publish(job, item, prepare_content(settings.staging_root / str(index), fixture, item), verified_at=time.time())
+            publisher.publish(
+                job,
+                item,
+                prepare_content(settings.staging_root / str(index), fixture, item),
+                verified_at=time.time(),
+            )
             pointers.append(os.readlink(publisher.release_root(RELEASE) / "current"))
         root = publisher.release_root(RELEASE)
         assert pointers[0] != pointers[2]
@@ -171,20 +215,34 @@ def test_missing_current_withdraws_public_urls_and_allows_verified_redownload(db
         publisher = Publisher(db_path, settings)
         discovery.check(RELEASE)
         job = Queue(db_path).claim("test")
-        publisher.publish(job, candidate(db_path), prepare_content(settings.staging_root / "missing", fixture), verified_at=time.time())
+        publisher.publish(
+            job,
+            candidate(db_path),
+            prepare_content(settings.staging_root / "missing", fixture),
+            verified_at=time.time(),
+        )
         (publisher.release_root(RELEASE) / "current").unlink()
         assert publisher.reconcile_current()[0]["action"] == "withdrew_invalid_pointer"
         with connect(db_path, readonly=True) as connection:
-            row = connection.execute("SELECT published_at,verified_at,download_url FROM releases WHERE id=?", (RELEASE,)).fetchone()
+            row = connection.execute(
+                "SELECT published_at,verified_at,download_url FROM releases WHERE id=?", (RELEASE,)
+            ).fetchone()
             assert tuple(row) == (None, None, None)
         assert discovery.check(RELEASE)["disposition"] == "requeued"
         assert Queue(db_path).claim("recovery") is not None
 
 
-@pytest.mark.skipif(os.name != "posix" or not os.environ.get("SUDO_TEST_TUNASYNC"), reason="Requires the pinned real Linux tunasync binary")
+@pytest.mark.skipif(
+    os.name != "posix" or not os.environ.get("SUDO_TEST_TUNASYNC"),
+    reason="Requires the pinned real Linux tunasync binary",
+)
 def test_real_tunasync_runs_one_transfer_then_verified_atomic_publication(db_path, tmp_path):
     with signed_source(tmp_path) as fixture:
-        settings = replace(fixture["settings"], tunasync_binary=os.environ["SUDO_TEST_TUNASYNC"], curl_binary=shutil.which("curl"))
+        settings = replace(
+            fixture["settings"],
+            tunasync_binary=os.environ["SUDO_TEST_TUNASYNC"],
+            curl_binary=shutil.which("curl"),
+        )
         Discovery(db_path, settings).check(RELEASE)
         result = IsoWorker(db_path, settings).once()
         assert result["status"] == "published", result
@@ -194,16 +252,25 @@ def test_real_tunasync_runs_one_transfer_then_verified_atomic_publication(db_pat
         assert (root / "current" / FILENAME).read_bytes() == fixture["payload"]
         assert IsoWorker(db_path, settings).once()["status"] == "idle"
         with connect(db_path, readonly=True) as connection:
-            row = connection.execute("SELECT state,provenance,download_url FROM releases WHERE id=?", (RELEASE,)).fetchone()
+            row = connection.execute(
+                "SELECT state,provenance,download_url FROM releases WHERE id=?", (RELEASE,)
+            ).fetchone()
             assert row["state"] == "UP_TO_DATE"
             assert row["provenance"] == "fixture"
             assert "/iso/fixtures/" in row["download_url"]
 
 
-@pytest.mark.skipif(os.name != "posix" or not os.environ.get("SUDO_TEST_TUNASYNC"), reason="Requires the pinned real Linux tunasync binary")
+@pytest.mark.skipif(
+    os.name != "posix" or not os.environ.get("SUDO_TEST_TUNASYNC"),
+    reason="Requires the pinned real Linux tunasync binary",
+)
 def test_real_tunasync_checksum_failure_and_capacity_refusal_do_not_publish(db_path, tmp_path):
     with signed_source(tmp_path) as fixture:
-        settings = replace(fixture["settings"], tunasync_binary=os.environ["SUDO_TEST_TUNASYNC"], curl_binary=shutil.which("curl"))
+        settings = replace(
+            fixture["settings"],
+            tunasync_binary=os.environ["SUDO_TEST_TUNASYNC"],
+            curl_binary=shutil.which("curl"),
+        )
         Discovery(db_path, settings).check(RELEASE)
         changed = b"X" + fixture["payload"][1:]
         (fixture["source"] / FILENAME).write_bytes(changed)
@@ -218,19 +285,32 @@ def test_real_tunasync_checksum_failure_and_capacity_refusal_do_not_publish(db_p
         assert fixture["requests"].count(("GET", "/" + FILENAME)) == 1
 
 
-@pytest.mark.skipif(os.name != "posix" or not os.environ.get("SUDO_TEST_TUNASYNC"), reason="Requires the real Linux transfer process tree")
+@pytest.mark.skipif(
+    os.name != "posix" or not os.environ.get("SUDO_TEST_TUNASYNC"),
+    reason="Requires the real Linux transfer process tree",
+)
 def test_parent_sigkill_releases_transfer_locks_and_competing_worker_stays_out(db_path, tmp_path):
     with signed_source(tmp_path, transfer_delay=0.1) as fixture:
-        settings = replace(fixture["settings"], tunasync_binary=os.environ["SUDO_TEST_TUNASYNC"], curl_binary=shutil.which("curl"))
+        settings = replace(
+            fixture["settings"],
+            tunasync_binary=os.environ["SUDO_TEST_TUNASYNC"],
+            curl_binary=shutil.which("curl"),
+        )
         Discovery(db_path, settings).check(RELEASE)
         config = tmp_path / "worker-settings.json"
         config.write_text(json.dumps(asdict(settings), default=str))
-        script = ("import json,sys; from pathlib import Path; from sudo_mirror.iso.config import IsoSettings; "
-                  "from sudo_mirror.iso.worker import IsoWorker; c=json.loads(Path(sys.argv[2]).read_text()); "
-                  "c.update({k:Path(c[k]) for k in ('staging_root','published_root','lock_root')}); "
-                  "c['keyrings']={k:Path(v) for k,v in c['keyrings'].items()}; "
-                  "print(IsoWorker(Path(sys.argv[1]),IsoSettings(**c)).once())")
-        process = subprocess.Popen([sys.executable, "-c", script, str(db_path), str(config)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        script = (
+            "import json,sys; from pathlib import Path; from sudo_mirror.iso.config import IsoSettings; "
+            "from sudo_mirror.iso.worker import IsoWorker; c=json.loads(Path(sys.argv[2]).read_text()); "
+            "c.update({k:Path(c[k]) for k in ('staging_root','published_root','lock_root')}); "
+            "c['keyrings']={k:Path(v) for k,v in c['keyrings'].items()}; "
+            "print(IsoWorker(Path(sys.argv[1]),IsoSettings(**c)).once())"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-c", script, str(db_path), str(config)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
         try:
             deadline = time.monotonic() + 20
             while ("GET", "/" + FILENAME) not in fixture["requests"]:
@@ -239,7 +319,9 @@ def test_parent_sigkill_releases_transfer_locks_and_competing_worker_stays_out(d
                 time.sleep(0.05)
             assert IsoWorker(db_path, settings).once()["status"] == "busy"
             with connect(db_path, readonly=True) as connection:
-                interrupted = dict(connection.execute("SELECT * FROM jobs WHERE state='running'").fetchone())
+                interrupted = dict(
+                    connection.execute("SELECT * FROM jobs WHERE state='running'").fetchone()
+                )
             process.kill()
             process.wait(timeout=5)
             deadline = time.monotonic() + 10
@@ -248,7 +330,9 @@ def test_parent_sigkill_releases_transfer_locks_and_competing_worker_stays_out(d
                     with exclusive_lock(settings.lock_root / "global.lock"):
                         break
                 except LockBusy:
-                    assert time.monotonic() < deadline, "orphan supervisor retained the global transfer lock"
+                    assert time.monotonic() < deadline, (
+                        "orphan supervisor retained the global transfer lock"
+                    )
                     time.sleep(0.05)
             partial = next(settings.staging_root.glob("*/content/*.iso"))
             size = partial.stat().st_size
@@ -258,13 +342,17 @@ def test_parent_sigkill_releases_transfer_locks_and_competing_worker_stays_out(d
             assert not (Publisher(db_path, settings).release_root(RELEASE) / "current").exists()
             assert Queue(db_path).recover_expired(now=time.time() + settings.lease_seconds + 1) == 1
             with transaction(db_path) as connection:
-                failed = connection.execute("SELECT outcome,error_code FROM job_attempts WHERE lease_token=?",
-                                            (interrupted["lease_token"],)).fetchone()
+                failed = connection.execute(
+                    "SELECT outcome,error_code FROM job_attempts WHERE lease_token=?",
+                    (interrupted["lease_token"],),
+                ).fetchone()
                 assert tuple(failed) == ("failed", "lease_expired")
                 # Advance only this fixture's retry eligibility; the interrupted
                 # process, expired lease, cleanup and next transfer stay real.
-                connection.execute("UPDATE jobs SET available_at=0 WHERE id=? AND state='retry_wait'",
-                                   (interrupted["id"],))
+                connection.execute(
+                    "UPDATE jobs SET available_at=0 WHERE id=? AND state='retry_wait'",
+                    (interrupted["id"],),
+                )
             result = IsoWorker(db_path, settings).once()
             assert result["status"] == "published", result
             assert result["job_id"] == interrupted["id"]
@@ -272,17 +360,26 @@ def test_parent_sigkill_releases_transfer_locks_and_competing_worker_stays_out(d
             assert not partial.exists()
             current = Publisher(db_path, settings).release_root(RELEASE) / "current"
             item = candidate(db_path)
-            verify_content(item, current.resolve(), settings, item["distribution"], lambda: None, metadata=True)
-            assert sha256((current / FILENAME).read_bytes()).hexdigest() == sha256(fixture["payload"]).hexdigest()
+            verify_content(
+                item, current.resolve(), settings, item["distribution"], lambda: None, metadata=True
+            )
+            assert (
+                sha256((current / FILENAME).read_bytes()).hexdigest()
+                == sha256(fixture["payload"]).hexdigest()
+            )
             assert fixture["requests"].count(("GET", "/" + FILENAME)) == 2
             with connect(db_path, readonly=True) as connection:
-                attempts = connection.execute("SELECT lease_token,outcome,verified_at FROM job_attempts WHERE job_id=? ORDER BY id",
-                                              (interrupted["id"],)).fetchall()
+                attempts = connection.execute(
+                    "SELECT lease_token,outcome,verified_at FROM job_attempts WHERE job_id=? ORDER BY id",
+                    (interrupted["id"],),
+                ).fetchall()
                 assert len(attempts) == 2
                 assert attempts[1]["lease_token"] != interrupted["lease_token"]
                 assert attempts[1]["outcome"] == "published"
                 assert attempts[1]["verified_at"] is not None
-                release = connection.execute("SELECT state,provenance,download_url FROM releases WHERE id=?", (RELEASE,)).fetchone()
+                release = connection.execute(
+                    "SELECT state,provenance,download_url FROM releases WHERE id=?", (RELEASE,)
+                ).fetchone()
                 assert release["state"] == "UP_TO_DATE" and release["provenance"] == "fixture"
                 assert "/iso/fixtures/" in release["download_url"]
         finally:

@@ -185,8 +185,12 @@ ALERT_COLUMNS = {
     "reopened_count": "INTEGER NOT NULL DEFAULT 0 CHECK (reopened_count >= 0)",
     "provenance": "TEXT NOT NULL DEFAULT 'unobserved' CHECK (provenance IN ('runtime', 'fixture', 'unobserved'))",
 }
-RELEASE_COLUMNS = {"observed_fingerprint": "TEXT", "published_fingerprint": "TEXT", "discovery_token": "TEXT",
-                   "transfer_enabled": "INTEGER NOT NULL DEFAULT 0 CHECK (transfer_enabled IN (0, 1))"}
+RELEASE_COLUMNS = {
+    "observed_fingerprint": "TEXT",
+    "published_fingerprint": "TEXT",
+    "discovery_token": "TEXT",
+    "transfer_enabled": "INTEGER NOT NULL DEFAULT 0 CHECK (transfer_enabled IN (0, 1))",
+}
 
 
 @contextmanager
@@ -235,21 +239,36 @@ def initialize(path: Path) -> None:
             for name, definition in RELEASE_COLUMNS.items():
                 if name not in columns:
                     connection.execute(f"ALTER TABLE releases ADD COLUMN {name} {definition}")
-            connection.execute("CREATE INDEX IF NOT EXISTS alerts_lifecycle ON alerts (resolved_at, acknowledged_at, last_seen)")
-            for distribution, versions in (("Ubuntu", ("22.04", "24.04", "26.04")),
-                                           ("Debian", ("11", "12", "13"))):
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS alerts_lifecycle ON alerts (resolved_at, acknowledged_at, last_seen)"
+            )
+            for distribution, versions in (
+                ("Ubuntu", ("22.04", "24.04", "26.04")),
+                ("Debian", ("11", "12", "13")),
+            ):
                 for version_name in versions:
                     package_id = f"{distribution.lower()}-{version_name}-amd64"
                     connection.execute(
                         "INSERT OR IGNORE INTO packages (id, name, version, architecture, description) VALUES (?, ?, ?, ?, ?)",
-                        (package_id, distribution, version_name, "amd64", "On-demand binary package cache is not configured."),
+                        (
+                            package_id,
+                            distribution,
+                            version_name,
+                            "amd64",
+                            "On-demand binary package cache is not configured.",
+                        ),
                     )
                     variants = ("desktop", "server") if distribution == "Ubuntu" else ("dvd-1",)
                     for variant in variants:
                         connection.execute(
                             "INSERT OR IGNORE INTO releases (id, distribution, version, variant, architecture) VALUES (?, ?, ?, ?, ?)",
-                            (f"{distribution.lower()}-{version_name}-{variant}-amd64", distribution,
-                             version_name, variant, "amd64"),
+                            (
+                                f"{distribution.lower()}-{version_name}-{variant}-amd64",
+                                distribution,
+                                version_name,
+                                variant,
+                                "amd64",
+                            ),
                         )
             connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             connection.commit()
@@ -262,7 +281,9 @@ def check_schema(connection: sqlite3.Connection) -> None:
     if connection.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
         raise RuntimeError("Unsupported database schema version")
     connection.execute("SELECT id, health FROM packages LIMIT 1").fetchone()
-    connection.execute("SELECT id, state, provenance, observed_fingerprint, published_fingerprint FROM releases LIMIT 1").fetchone()
+    connection.execute(
+        "SELECT id, state, provenance, observed_fingerprint, published_fingerprint FROM releases LIMIT 1"
+    ).fetchone()
     connection.execute("SELECT id, state, lease_token FROM jobs LIMIT 1").fetchone()
     connection.execute("SELECT id, code, acknowledged_at FROM alerts LIMIT 1").fetchone()
     connection.execute("SELECT fingerprint, outcome FROM monitor_observations LIMIT 1").fetchone()

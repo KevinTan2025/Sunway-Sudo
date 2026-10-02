@@ -25,19 +25,29 @@ def _proxy_actor(request: Request, settings: Settings) -> str:
         local_peer = request.client is not None and ip_address(request.client.host).is_loopback
     except ValueError:
         local_peer = False
-    if (not settings.trust_proxy_auth or not local_peer or not settings.public_base_url
-            or not re.fullmatch(r"[a-zA-Z0-9_.@-]{1,128}", identity)
-            or request.headers.get("origin") != settings.public_base_url
-            or request.headers.get("x-sudo-request") != "acknowledge-alert"
-            or request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json"):
+    if (
+        not settings.trust_proxy_auth
+        or not local_peer
+        or not settings.public_base_url
+        or not re.fullmatch(r"[a-zA-Z0-9_.@-]{1,128}", identity)
+        or request.headers.get("origin") != settings.public_base_url
+        or request.headers.get("x-sudo-request") != "acknowledge-alert"
+        or request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        != "application/json"
+    ):
         raise HTTPException(status_code=403, detail="Alert acknowledgement is not authorized")
     return identity
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
     configured = settings or Settings.from_env()
-    application = FastAPI(title="SUDO mirror", version=configured.version,
-                          docs_url=None, redoc_url=None, openapi_url=None)
+    application = FastAPI(
+        title="SUDO mirror",
+        version=configured.version,
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
     application.state.settings = configured
 
     @application.get("/healthz")
@@ -47,13 +57,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @application.get("/readyz")
     def readyz() -> JSONResponse:
         available = ready(configured.db_path)
-        return JSONResponse({"status": "ready" if available else "not_ready"},
-                            status_code=200 if available else 503)
+        return JSONResponse(
+            {"status": "ready" if available else "not_ready"}, status_code=200 if available else 503
+        )
 
     @application.get("/api/v1/version")
     def version() -> dict:
-        return {"version": configured.version, "commit": configured.commit,
-                "environment": configured.environment}
+        return {
+            "version": configured.version,
+            "commit": configured.commit,
+            "environment": configured.environment,
+        }
 
     @application.get("/api/v1/status")
     def status() -> dict:
@@ -63,24 +77,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(status_code=503, detail="Status data is unavailable") from None
 
     @application.get("/api/v1/alerts")
-    def alerts(state: Literal["all", "open", "acknowledged", "resolved"] = "all",
-               limit: int = Query(default=100, ge=1, le=500)) -> dict:
+    def alerts(
+        state: Literal["all", "open", "acknowledged", "resolved"] = "all",
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict:
         try:
             return AlertStore(configured.db_path).public_list(state=state, limit=limit)
         except (sqlite3.Error, RuntimeError, OSError):
             raise HTTPException(status_code=503, detail="Alert data is unavailable") from None
 
     @application.get("/api/v1/metrics/history")
-    def metrics_history(period: Literal["month", "year"] = "month",
-                        year: int | None = Query(default=None, ge=1970, le=2100),
-                        month: int | None = Query(default=None, ge=1, le=12)) -> dict:
+    def metrics_history(
+        period: Literal["month", "year"] = "month",
+        year: int | None = Query(default=None, ge=1970, le=2100),
+        month: int | None = Query(default=None, ge=1, le=12),
+    ) -> dict:
         from .rollups import history
+
         try:
             with connect(configured.db_path, readonly=True) as connection:
                 connection.execute("BEGIN")
                 check_schema(connection)
-                return history(connection, period=period, year=year, month=month,
-                               max_age=configured.metrics_max_age_seconds)
+                return history(
+                    connection,
+                    period=period,
+                    year=year,
+                    month=month,
+                    max_age=configured.metrics_max_age_seconds,
+                )
         except (sqlite3.Error, RuntimeError, OSError, ValueError):
             raise HTTPException(status_code=503, detail="Traffic history is unavailable") from None
 
@@ -94,7 +118,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except AlertResolved:
             raise HTTPException(status_code=409, detail="Alert has already recovered") from None
         except ValueError:
-            raise HTTPException(status_code=409, detail="Alert cannot be acknowledged in its current state") from None
+            raise HTTPException(
+                status_code=409, detail="Alert cannot be acknowledged in its current state"
+            ) from None
         except (sqlite3.Error, RuntimeError, OSError):
             raise HTTPException(status_code=503, detail="Alert data is unavailable") from None
 

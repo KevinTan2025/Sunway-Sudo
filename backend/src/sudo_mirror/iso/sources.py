@@ -12,12 +12,23 @@ METADATA_LIMIT = 1024 * 1024
 
 def approved_url(url: str, *, fixture: bool = False) -> str:
     parts = urlsplit(url)
-    if parts.username or parts.password or parts.query or parts.fragment or "\\" in url or "%" in parts.path:
+    if (
+        parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+        or "\\" in url
+        or "%" in parts.path
+    ):
         raise IntegrityError("Unapproved source URL")
     if fixture:
         valid = parts.scheme == "http" and parts.hostname == "127.0.0.1"
     else:
-        valid = parts.scheme == "https" and parts.hostname in OFFICIAL_HOSTS and parts.port in (None, 443)
+        valid = (
+            parts.scheme == "https"
+            and parts.hostname in OFFICIAL_HOSTS
+            and parts.port in (None, 443)
+        )
     if not valid or any(part in (".", "..") for part in parts.path.split("/")):
         raise IntegrityError("Source is outside the approved distribution origins")
     return url
@@ -39,7 +50,9 @@ class MetadataClient:
 
     def get(self, url: str) -> bytes:
         approved_url(url, fixture=self.fixture)
-        request = Request(url, headers={"User-Agent": "SUDO-mirror/0.1", "Accept-Encoding": "identity"})
+        request = Request(
+            url, headers={"User-Agent": "SUDO-mirror/0.1", "Accept-Encoding": "identity"}
+        )
         with self.opener.open(request, timeout=30) as response:
             content = response.read(METADATA_LIMIT + 1)
         if len(content) > METADATA_LIMIT:
@@ -77,7 +90,9 @@ def latest_debian_directory(major: str, pages: dict[str, bytes]) -> str:
         parser.feed(content.decode("utf-8"))
         for href in parser.links:
             if re.fullmatch(re.escape(major) + r"(?:\.[0-9]+){1,2}/", href):
-                candidates.append((tuple(map(int, href.strip("/").split("."))), urljoin(root, href)))
+                candidates.append(
+                    (tuple(map(int, href.strip("/").split("."))), urljoin(root, href))
+                )
     if not candidates:
         raise IntegrityError("The requested Debian release was not found in official directories")
     return max(candidates)[1] + "amd64/iso-dvd/"
@@ -90,9 +105,13 @@ class ManifestImage:
     point_version: str
 
 
-def select_image(manifest: bytes, *, distribution: str, version: str, variant: str) -> ManifestImage:
+def select_image(
+    manifest: bytes, *, distribution: str, version: str, variant: str
+) -> ManifestImage:
     if distribution == "Ubuntu":
-        flavor = "desktop" if variant == "desktop" else "live-server" if variant == "server" else None
+        flavor = (
+            "desktop" if variant == "desktop" else "live-server" if variant == "server" else None
+        )
         if flavor is None:
             raise IntegrityError("Unsupported Ubuntu image variant")
         pattern = rf"ubuntu-({re.escape(version)}(?:\.[0-9]+)*)-{flavor}-amd64\.iso"

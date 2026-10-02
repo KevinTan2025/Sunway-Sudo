@@ -25,15 +25,27 @@ class Settings:
         object.__setattr__(self, "db_path", Path(self.db_path))
         if not self.environment or not self.version or not self.commit:
             raise ValueError("Environment, version and commit must not be empty")
-        if type(self.iso_storage_required) is not bool or type(self.apt_storage_required) is not bool:
+        if (
+            type(self.iso_storage_required) is not bool
+            or type(self.apt_storage_required) is not bool
+        ):
             raise ValueError("Storage requirements must be explicit booleans")
-        if not 60 <= self.package_max_age_seconds <= 86400 or not 60 <= self.metrics_max_age_seconds <= 86400:
+        if (
+            not 60 <= self.package_max_age_seconds <= 86400
+            or not 60 <= self.metrics_max_age_seconds <= 86400
+        ):
             raise ValueError("Invalid observation freshness limits")
         if self.public_base_url:
             parts = urlsplit(self.public_base_url)
-            if (parts.scheme != "https" or not parts.hostname or parts.username
-                    or parts.password or parts.query or parts.fragment
-                    or parts.path not in ("", "/")):
+            if (
+                parts.scheme != "https"
+                or not parts.hostname
+                or parts.username
+                or parts.password
+                or parts.query
+                or parts.fragment
+                or parts.path not in ("", "/")
+            ):
                 raise ValueError("SUDO_PUBLIC_BASE_URL must be an HTTPS origin")
             object.__setattr__(self, "public_base_url", self.public_base_url.rstrip("/"))
 

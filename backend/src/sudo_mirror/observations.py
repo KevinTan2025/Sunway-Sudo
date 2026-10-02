@@ -6,7 +6,9 @@ from pathlib import Path
 from .database import transaction
 from .timestamps import utc
 
-SUPPORT_NOTICE = "Debian 11 standard LTS ended on 2026-08-31; retained downloads do not imply security support."
+SUPPORT_NOTICE = (
+    "Debian 11 standard LTS ended on 2026-08-31; retained downloads do not imply security support."
+)
 
 
 def save_packages(db_path: Path, observations: list[dict], *, observed_at: float) -> None:
@@ -15,28 +17,45 @@ def save_packages(db_path: Path, observations: list[dict], *, observed_at: float
         if {row["id"] for row in observations} != expected or len(observations) != len(expected):
             raise ValueError("A package observation must cover the configured catalog exactly once")
         for row in observations:
-            if row["health"] not in ("available", "degraded", "unavailable", "unknown") or row["provenance"] != "runtime":
+            if (
+                row["health"] not in ("available", "degraded", "unavailable", "unknown")
+                or row["provenance"] != "runtime"
+            ):
                 raise ValueError("Invalid package observation")
-            description = row["description"] + (" " + SUPPORT_NOTICE if row["id"] == "debian-11-amd64" else "")
-            connection.execute("UPDATE packages SET health=?,last_check=?,description=?,base_url=? WHERE id=?",
-                               (row["health"], row["last_check"], description, row["base_url"], row["id"]))
-        connection.execute("INSERT INTO runtime_snapshots(name,observed_at,payload) VALUES('packages',?,?) "
-                           "ON CONFLICT(name) DO UPDATE SET observed_at=excluded.observed_at,payload=excluded.payload",
-                           (observed_at, json.dumps(observations)))
+            description = row["description"] + (
+                " " + SUPPORT_NOTICE if row["id"] == "debian-11-amd64" else ""
+            )
+            connection.execute(
+                "UPDATE packages SET health=?,last_check=?,description=?,base_url=? WHERE id=?",
+                (row["health"], row["last_check"], description, row["base_url"], row["id"]),
+            )
+        connection.execute(
+            "INSERT INTO runtime_snapshots(name,observed_at,payload) VALUES('packages',?,?) "
+            "ON CONFLICT(name) DO UPDATE SET observed_at=excluded.observed_at,payload=excluded.payload",
+            (observed_at, json.dumps(observations)),
+        )
 
 
 def save_metrics(db_path: Path, snapshot: dict) -> None:
     with transaction(db_path) as connection:
-        connection.execute("INSERT INTO runtime_snapshots(name,observed_at,payload) VALUES('metrics',?,?) "
-                           "ON CONFLICT(name) DO UPDATE SET observed_at=excluded.observed_at,payload=excluded.payload",
-                           (snapshot["generated_at"], json.dumps(snapshot)))
+        connection.execute(
+            "INSERT INTO runtime_snapshots(name,observed_at,payload) VALUES('metrics',?,?) "
+            "ON CONFLICT(name) DO UPDATE SET observed_at=excluded.observed_at,payload=excluded.payload",
+            (snapshot["generated_at"], json.dumps(snapshot)),
+        )
 
 
 def metrics_public(connection, *, now: float, max_age: int) -> dict:
     row = connection.execute("SELECT * FROM runtime_snapshots WHERE name='metrics'").fetchone()
     if row is None:
-        return {"state": "not_configured", "generated_at": None, "window_start": None, "window_seconds": None,
-                "sources": {}, "stats": {"download_bytes": None, "cache_hit_ratio": None}}
+        return {
+            "state": "not_configured",
+            "generated_at": None,
+            "window_start": None,
+            "window_seconds": None,
+            "sources": {},
+            "stats": {"download_bytes": None, "cache_hit_ratio": None},
+        }
     result = json.loads(row["payload"])
     fresh = 0 <= now - row["observed_at"] <= max_age
     result["state"] = "observed" if fresh else "stale"

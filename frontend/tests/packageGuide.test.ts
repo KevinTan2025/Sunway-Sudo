@@ -4,38 +4,66 @@ import { packageGuide } from '../src/packageGuide'
 import PackageGuide from '../src/PackageGuide.vue'
 import type { PackageEntry } from '../src/status'
 
-const entry = (id = 'debian-13-amd64'): PackageEntry => ({ id, name: 'Debian', version: '13', architecture: 'amd64', health: 'available', base_url: 'https://dev.sudo.kevin.moe/debian/', description: null, last_check: null })
+const entry = (id = 'debian-13-amd64'): PackageEntry => ({
+  id,
+  name: 'Debian',
+  version: '13',
+  architecture: 'amd64',
+  health: 'available',
+  base_url: 'https://dev.sudo.kevin.moe/debian/',
+  description: null,
+  last_check: null,
+})
 
 describe('client configuration boundary', () => {
   it.each([
-    ['ubuntu-22.04-amd64', 'ubuntu', 'jammy'], ['ubuntu-24.04-amd64', 'ubuntu', 'noble'], ['ubuntu-26.04-amd64', 'ubuntu', 'resolute'],
-    ['debian-11-amd64', 'debian', 'bullseye'], ['debian-12-amd64', 'debian', 'bookworm'], ['debian-13-amd64', 'debian', 'trixie'],
+    ['ubuntu-22.04-amd64', 'ubuntu', 'jammy'],
+    ['ubuntu-24.04-amd64', 'ubuntu', 'noble'],
+    ['ubuntu-26.04-amd64', 'ubuntu', 'resolute'],
+    ['debian-11-amd64', 'debian', 'bullseye'],
+    ['debian-12-amd64', 'debian', 'bookworm'],
+    ['debian-13-amd64', 'debian', 'trixie'],
   ])('keeps %s updates, security and the official keyring separate', (id, family, suite) => {
     const guide = packageGuide({ ...entry(id), base_url: `https://dev.sudo.kevin.moe/${family}/` })!
     expect(guide.sources).toContain(`Suites: ${suite} ${suite}-updates`)
-    expect(guide.sources).toContain(`URIs: https://dev.sudo.kevin.moe/${family}-security/\nSuites: ${suite}-security`)
+    expect(guide.sources).toContain(
+      `URIs: https://dev.sudo.kevin.moe/${family}-security/\nSuites: ${suite}-security`,
+    )
     expect(guide.sources.match(/Signed-By:/g)).toHaveLength(2)
     expect(guide.sources).toContain(`${family}-archive-keyring.gpg`)
     expect(guide.sources).not.toMatch(/Trusted:|Check-Valid-Until:|Allow-Insecure:/)
-    expect(guide.authentication).toContain(`https://dev.sudo.kevin.moe/${family}-security/ login YOUR_USERNAME password YOUR_PASSWORD`)
+    expect(guide.authentication).toContain(
+      `https://dev.sudo.kevin.moe/${family}-security/ login YOUR_USERNAME password YOUR_PASSWORD`,
+    )
   })
 
   it('rejects unavailable, stale, unsupported or injected configuration', () => {
     expect(packageGuide(entry(), true)).toBeNull()
-    for (const health of ['unknown', 'unavailable', 'not_configured']) expect(packageGuide({ ...entry(), health })).toBeNull()
+    for (const health of ['unknown', 'unavailable', 'not_configured'])
+      expect(packageGuide({ ...entry(), health })).toBeNull()
     expect(packageGuide({ ...entry(), architecture: 'arm64' })).toBeNull()
     expect(packageGuide(entry('debian-99-amd64'))).toBeNull()
-    for (const base_url of ['http://dev.sudo.kevin.moe/debian/', 'https://example.org/debian/', 'https://u:p@dev.sudo.kevin.moe/debian/', 'https://dev.sudo.kevin.moe/debian/?x', 'https://dev.sudo.kevin.moe/debian/\nTrusted: yes']) {
+    for (const base_url of [
+      'http://dev.sudo.kevin.moe/debian/',
+      'https://example.org/debian/',
+      'https://u:p@dev.sudo.kevin.moe/debian/',
+      'https://dev.sudo.kevin.moe/debian/?x',
+      'https://dev.sudo.kevin.moe/debian/\nTrusted: yes',
+    ]) {
       expect(packageGuide({ ...entry(), base_url })).toBeNull()
     }
   })
 
   it('shows the legacy support warning and withdraws instructions when storage or reporting fails', async () => {
-    const wrapper = mount(PackageGuide, { props: { packages: [{ ...entry('debian-11-amd64'), health: 'degraded' }], stale: false } })
+    const wrapper = mount(PackageGuide, {
+      props: { packages: [{ ...entry('debian-11-amd64'), health: 'degraded' }], stale: false },
+    })
     await wrapper.get('select').setValue('debian-11-amd64')
     expect(wrapper.text()).toContain('LTS ended on 31 August 2026')
     expect(wrapper.text()).toContain('This route is degraded')
-    await wrapper.setProps({ packages: [{ ...entry('debian-11-amd64'), health: 'unavailable', base_url: null }] })
+    await wrapper.setProps({
+      packages: [{ ...entry('debian-11-amd64'), health: 'unavailable', base_url: null }],
+    })
     expect(wrapper.find('textarea').exists()).toBe(false)
     expect(wrapper.text()).toContain('Keep or restore your original upstream sources')
     await wrapper.setProps({ stale: true })
@@ -58,6 +86,9 @@ describe('client configuration boundary', () => {
       await flushPromises()
       expect(wrapper.get('[role="status"]').text()).toContain('Select and copy')
       expect(wrapper.get('#apt-sources').attributes()).toHaveProperty('readonly')
-    } finally { wrapper.unmount(); vi.unstubAllGlobals() }
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
   })
 })

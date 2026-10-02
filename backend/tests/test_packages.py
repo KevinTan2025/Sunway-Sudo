@@ -15,27 +15,35 @@ SIGNER = "A" * 40
 
 
 def metadata(family, suite, *, issued=NOW - 100, expires=NOW + 86400):
-    components = "main restricted universe multiverse" if family == "ubuntu" else "main contrib non-free non-free-firmware"
+    components = (
+        "main restricted universe multiverse"
+        if family == "ubuntu"
+        else "main contrib non-free non-free-firmware"
+    )
     if family == "debian" and suite.endswith("-security"):
         components = " ".join("updates/" + item for item in components.split())
     codename = suite.split("-", 1)[0] if family == "ubuntu" else suite
-    return (f"Origin: {family.title()}\nSuite: {suite}\nCodename: {codename}\n"
-            f"Date: {formatdate(issued, usegmt=True)}\nValid-Until: {formatdate(expires, usegmt=True)}\n"
-            f"Architectures: amd64 arm64\nComponents: {components}\nSHA256:\n abc 3 main/binary-amd64/Packages\n").encode()
+    return (
+        f"Origin: {family.title()}\nSuite: {suite}\nCodename: {codename}\n"
+        f"Date: {formatdate(issued, usegmt=True)}\nValid-Until: {formatdate(expires, usegmt=True)}\n"
+        f"Architectures: amd64 arm64\nComponents: {components}\nSHA256:\n abc 3 main/binary-amd64/Packages\n"
+    ).encode()
 
 
 @pytest.fixture
 def settings(tmp_path):
     keyring = tmp_path / "trusted.gpg"
     keyring.write_bytes(b"fixture public keyring")
-    return packages.PackageSettings(keyrings={"ubuntu": keyring, "debian": keyring},
-                                    public_base_url="https://dev.example.test")
+    return packages.PackageSettings(
+        keyrings={"ubuntu": keyring, "debian": keyring}, public_base_url="https://dev.example.test"
+    )
 
 
 @pytest.fixture
 def healthy(monkeypatch):
     def fetch(origin, route, suite, timeout):
         return metadata(route.split("-", 1)[0], suite)
+
     monkeypatch.setattr(packages, "_fetch", fetch)
     monkeypatch.setattr(packages, "_verify", lambda data, keyring, settings: (data, [SIGNER]))
 
@@ -51,62 +59,118 @@ def test_six_release_results_require_all_three_routes(settings, healthy):
 
 
 def test_missing_keyring_never_probes_or_claims_available(tmp_path, monkeypatch):
-    monkeypatch.setattr(packages, "_fetch", lambda *args: pytest.fail("network must not be attempted"))
-    result = packages.collect_packages(packages.PackageSettings(keyrings={"ubuntu": tmp_path / "u", "debian": tmp_path / "d"}), now=NOW)
+    monkeypatch.setattr(
+        packages, "_fetch", lambda *args: pytest.fail("network must not be attempted")
+    )
+    result = packages.collect_packages(
+        packages.PackageSettings(keyrings={"ubuntu": tmp_path / "u", "debian": tmp_path / "d"}),
+        now=NOW,
+    )
     assert {row["health"] for row in result} == {"unknown"}
-    assert all(check["reason"] == "trusted_keyring_unavailable" for row in result for check in row["checks"])
+    assert all(
+        check["reason"] == "trusted_keyring_unavailable"
+        for row in result
+        for check in row["checks"]
+    )
 
 
 def test_one_failed_route_degrades_only_affected_release(settings, healthy, monkeypatch):
     original = packages._fetch
+
     def fetch(origin, route, suite, timeout):
         if suite == "noble-security":
             raise HTTPError("http://127.0.0.1:8081/private", 502, "upstream secret", None, None)
         return original(origin, route, suite, timeout)
+
     monkeypatch.setattr(packages, "_fetch", fetch)
     result = packages.collect_packages(settings, now=NOW)
-    assert [row["health"] for row in result] == ["available", "degraded", "available", "available", "available", "available"]
+    assert [row["health"] for row in result] == [
+        "available",
+        "degraded",
+        "available",
+        "available",
+        "available",
+        "available",
+    ]
     assert "private" not in str(result) and "secret" not in str(result)
 
 
 def test_total_local_delivery_failure_unavailable(settings, monkeypatch):
     def fail(*args):
         raise URLError("internal address and diagnostic")
+
     monkeypatch.setattr(packages, "_fetch", fail)
-    assert {row["health"] for row in packages.collect_packages(settings, now=NOW)} == {"unavailable"}
+    assert {row["health"] for row in packages.collect_packages(settings, now=NOW)} == {
+        "unavailable"
+    }
 
 
-@pytest.mark.parametrize("change,reason", [
-    (lambda value: value.replace(b"Origin: Ubuntu", b"Origin: Attacker"), "metadata_identity_mismatch"),
-    (lambda value: value.replace(b"amd64", b"riscv"), "architecture_missing"),
-    (lambda value: value.replace(b"universe", b"other"), "components_missing"),
-    (lambda value: value + b"Date: Wed, 01 Jan 2025 00:00:00 GMT\n", "metadata_duplicate_field"),
-])
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        (
+            lambda value: value.replace(b"Origin: Ubuntu", b"Origin: Attacker"),
+            "metadata_identity_mismatch",
+        ),
+        (lambda value: value.replace(b"amd64", b"riscv"), "architecture_missing"),
+        (lambda value: value.replace(b"universe", b"other"), "components_missing"),
+        (
+            lambda value: value + b"Date: Wed, 01 Jan 2025 00:00:00 GMT\n",
+            "metadata_duplicate_field",
+        ),
+    ],
+)
 def test_authenticated_metadata_still_requires_scope(change, reason):
     with pytest.raises(packages.ProbeFailure, match=reason):
-        packages._metadata(change(metadata("ubuntu", "noble-updates")), family="ubuntu", suite="noble-updates", now=NOW, max_age=86400)
+        packages._metadata(
+            change(metadata("ubuntu", "noble-updates")),
+            family="ubuntu",
+            suite="noble-updates",
+            now=NOW,
+            max_age=86400,
+        )
 
 
-@pytest.mark.parametrize("issued,expires,reason", [
-    (NOW - 100, NOW, "metadata_expired"),
-    (NOW + 601, NOW + 86400, "metadata_from_future"),
-    (NOW - 86401, NOW + 86400, "metadata_stale"),
-])
+@pytest.mark.parametrize(
+    "issued,expires,reason",
+    [
+        (NOW - 100, NOW, "metadata_expired"),
+        (NOW + 601, NOW + 86400, "metadata_from_future"),
+        (NOW - 86401, NOW + 86400, "metadata_stale"),
+    ],
+)
 def test_freshness_failures(issued, expires, reason):
     with pytest.raises(packages.ProbeFailure, match=reason):
-        packages._metadata(metadata("debian", "bookworm-security", issued=issued, expires=expires), family="debian", suite="bookworm-security", now=NOW, max_age=86400)
+        packages._metadata(
+            metadata("debian", "bookworm-security", issued=issued, expires=expires),
+            family="debian",
+            suite="bookworm-security",
+            now=NOW,
+            max_age=86400,
+        )
 
 
 def test_old_base_metadata_allowed_when_not_expired():
-    packages._metadata(metadata("ubuntu", "jammy", issued=NOW - 1000 * 86400), family="ubuntu", suite="jammy", now=NOW, max_age=86400)
+    packages._metadata(
+        metadata("ubuntu", "jammy", issued=NOW - 1000 * 86400),
+        family="ubuntu",
+        suite="jammy",
+        now=NOW,
+        max_age=86400,
+    )
 
 
 def test_gpgv_output_is_only_used_after_success(settings, monkeypatch):
     calls = []
+
     def gpgv(command, **kwargs):
         calls.append(command)
         Path(command[command.index("--output") + 1]).write_bytes(b"verified content")
-        return SimpleNamespace(returncode=0, stdout=f"[GNUPG:] VALIDSIG {SIGNER} 2026-10-02 123 0 4 0 1 8 01 {SIGNER}\n".encode())
+        return SimpleNamespace(
+            returncode=0,
+            stdout=f"[GNUPG:] VALIDSIG {SIGNER} 2026-10-02 123 0 4 0 1 8 01 {SIGNER}\n".encode(),
+        )
+
     monkeypatch.setattr(packages.subprocess, "run", gpgv)
     verified, signers = packages._verify(b"signed fixture", settings.keyrings["ubuntu"], settings)
     assert verified == b"verified content" and signers == [SIGNER]
@@ -114,14 +178,30 @@ def test_gpgv_output_is_only_used_after_success(settings, monkeypatch):
     assert not Path(calls[0][-1]).exists()
 
 
-@pytest.mark.parametrize("returncode,status", [(1, b""), (0, b"[GNUPG:] BADSIG BAD untrusted\n"), (0, b"[GNUPG:] GOODSIG only\n")])
+@pytest.mark.parametrize(
+    "returncode,status",
+    [(1, b""), (0, b"[GNUPG:] BADSIG BAD untrusted\n"), (0, b"[GNUPG:] GOODSIG only\n")],
+)
 def test_gpgv_fail_closed(settings, monkeypatch, returncode, status):
-    monkeypatch.setattr(packages.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=returncode, stdout=status))
+    monkeypatch.setattr(
+        packages.subprocess,
+        "run",
+        lambda *a, **k: SimpleNamespace(returncode=returncode, stdout=status),
+    )
     with pytest.raises(packages.ProbeFailure, match="signature_invalid"):
         packages._verify(b"signed fixture", settings.keyrings["ubuntu"], settings)
 
 
-@pytest.mark.parametrize("origin", ["https://example.com", "http://localhost:8081", "http://127.0.0.1:8081/evil", "http://127.0.0.1:8081/?x=y", "http://user:secret@127.0.0.1:8081"])
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "https://example.com",
+        "http://localhost:8081",
+        "http://127.0.0.1:8081/evil",
+        "http://127.0.0.1:8081/?x=y",
+        "http://user:secret@127.0.0.1:8081",
+    ],
+)
 def test_probes_reject_nonlocal_or_ambiguous_destinations(origin):
     with pytest.raises(ValueError):
         packages.PackageSettings(local_origin=origin)
@@ -130,13 +210,17 @@ def test_probes_reject_nonlocal_or_ambiguous_destinations(origin):
 def test_verifier_failure_does_not_publish_raw_diagnostics(settings, healthy, monkeypatch):
     def fail(*args):
         raise subprocess.TimeoutExpired("private command", 20)
+
     monkeypatch.setattr(packages, "_verify", fail)
     result = packages.collect_packages(settings, now=NOW)
     assert {row["health"] for row in result} == {"unknown"}
     assert "private command" not in str(result)
 
 
-@pytest.mark.parametrize("unsafe", [None, "outside_target", "outside_link", "writable_target", "writable_parent", "nonroot_link"])
+@pytest.mark.parametrize(
+    "unsafe",
+    [None, "outside_target", "outside_link", "writable_target", "writable_parent", "nonroot_link"],
+)
 def test_only_root_managed_in_directory_keyring_alias_is_accepted(tmp_path, monkeypatch, unsafe):
     trusted = tmp_path / "trusted"
     trusted.mkdir()
@@ -147,10 +231,35 @@ def test_only_root_managed_in_directory_keyring_alias_is_accepted(tmp_path, monk
     monkeypatch.setattr(packages, "TRUSTED_KEYRING_DIRECTORY", trusted)
     monkeypatch.setattr(Path, "is_symlink", lambda self: self == alias)
     original_resolve = Path.resolve
-    monkeypatch.setattr(Path, "resolve", lambda self, **kwargs: (tmp_path / "outside.pgp" if unsafe == "outside_target" else target) if self == alias else original_resolve(self, **kwargs))
+    monkeypatch.setattr(
+        Path,
+        "resolve",
+        lambda self, **kwargs: (
+            (tmp_path / "outside.pgp" if unsafe == "outside_target" else target)
+            if self == alias
+            else original_resolve(self, **kwargs)
+        ),
+    )
     original_lstat = Path.lstat
-    monkeypatch.setattr(Path, "lstat", lambda self: SimpleNamespace(st_uid=1000 if unsafe == "nonroot_link" else 0) if self == alias else original_lstat(self))
-    monkeypatch.setattr(packages, "_root_readonly", lambda path: not ((unsafe == "writable_target" and path == target) or (unsafe == "writable_parent" and path == trusted)))
+    monkeypatch.setattr(
+        Path,
+        "lstat",
+        lambda self: (
+            SimpleNamespace(st_uid=1000 if unsafe == "nonroot_link" else 0)
+            if self == alias
+            else original_lstat(self)
+        ),
+    )
+    monkeypatch.setattr(
+        packages,
+        "_root_readonly",
+        lambda path: (
+            not (
+                (unsafe == "writable_target" and path == target)
+                or (unsafe == "writable_parent" and path == trusted)
+            )
+        ),
+    )
     if unsafe == "outside_link":
         monkeypatch.setattr(packages, "TRUSTED_KEYRING_DIRECTORY", tmp_path / "elsewhere")
     if unsafe:
@@ -160,10 +269,18 @@ def test_only_root_managed_in_directory_keyring_alias_is_accepted(tmp_path, monk
         assert packages._trusted_keyring(alias) == target
 
 
-@pytest.mark.parametrize("mode,expected", [("signed", None), ("redirect", HTTPError),
-                                          ("html", packages.ProbeFailure), ("oversize", packages.ProbeFailure)])
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        ("signed", None),
+        ("redirect", HTTPError),
+        ("html", packages.ProbeFailure),
+        ("oversize", packages.ProbeFailure),
+    ],
+)
 def test_real_loopback_transport_rejects_redirects_and_bad_bodies(mode, expected, monkeypatch):
     requests = []
+
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             requests.append(self.path)
@@ -181,8 +298,10 @@ def test_real_loopback_transport_rejects_redirects_and_bad_bodies(mode, expected
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+
         def log_message(self, *args):
             pass
+
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -193,7 +312,9 @@ def test_real_loopback_transport_rejects_redirects_and_bad_bodies(mode, expected
             with pytest.raises(expected):
                 packages._fetch(origin, "ubuntu", "noble", 2)
         else:
-            assert packages._fetch(origin, "ubuntu", "noble", 2).startswith(b"-----BEGIN PGP SIGNED MESSAGE-----")
+            assert packages._fetch(origin, "ubuntu", "noble", 2).startswith(
+                b"-----BEGIN PGP SIGNED MESSAGE-----"
+            )
         assert requests == ["/ubuntu/dists/noble/InRelease"]
     finally:
         server.shutdown()

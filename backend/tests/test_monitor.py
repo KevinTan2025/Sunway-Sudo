@@ -52,7 +52,9 @@ def test_storage_uses_measured_bytes_and_only_fresh_runtime_values_are_public(db
 
 
 def test_fixture_storage_is_never_reported_as_runtime_capacity(db_path):
-    Monitor(db_path).storage(total_bytes=10000, free_bytes=9000, provenance="fixture", observed_at=100)
+    Monitor(db_path).storage(
+        total_bytes=10000, free_bytes=9000, provenance="fixture", observed_at=100
+    )
     assert build_status(Settings(db_path), now=101)["stats"]["storage_total_bytes"] is None
 
 
@@ -72,7 +74,10 @@ def test_sync_failure_requires_verified_matching_publication_to_resolve(db_path)
     monitor.synchronization(observed_at=104)
     assert AlertStore(db_path).public_list()["alerts"][0]["state"] == "open"
     with transaction(db_path) as connection:
-        connection.execute("UPDATE releases SET verified_at=105, published_at=106, published_fingerprint=? WHERE id=?", ("a" * 64, RELEASE))
+        connection.execute(
+            "UPDATE releases SET verified_at=105, published_at=106, published_fingerprint=? WHERE id=?",
+            ("a" * 64, RELEASE),
+        )
     monitor.synchronization(observed_at=107)
     assert AlertStore(db_path).public_list()["alerts"][0]["state"] == "resolved"
 
@@ -82,7 +87,12 @@ def test_duplicate_metadata_does_not_postpone_four_hour_delay(db_path):
     queue.enqueue(RELEASE, "a" * 64, provenance="fixture", now=100)
     queue.enqueue(RELEASE, "a" * 64, provenance="fixture", now=3700)
     with connect(db_path, readonly=True) as connection:
-        assert connection.execute("SELECT detected_at FROM releases WHERE id=?", (RELEASE,)).fetchone()[0] == 100
+        assert (
+            connection.execute(
+                "SELECT detected_at FROM releases WHERE id=?", (RELEASE,)
+            ).fetchone()[0]
+            == 100
+        )
     monitor = Monitor(db_path)
     monitor.synchronization(observed_at=14499)
     assert AlertStore(db_path).public_list()["alerts"] == []
@@ -92,13 +102,17 @@ def test_duplicate_metadata_does_not_postpone_four_hour_delay(db_path):
 
 def test_two_failed_upstream_checks_alert_but_unknown_does_not_clear(db_path):
     with transaction(db_path) as connection:
-        connection.execute("UPDATE releases SET consecutive_check_failures=2 WHERE id=?", (RELEASE,))
+        connection.execute(
+            "UPDATE releases SET consecutive_check_failures=2 WHERE id=?", (RELEASE,)
+        )
     monitor = Monitor(db_path)
     monitor.synchronization(observed_at=100)
     alert = AlertStore(db_path).public_list()["alerts"][0]
     assert alert["code"] == "upstream_check_failed"
     with transaction(db_path) as connection:
-        connection.execute("UPDATE releases SET consecutive_check_failures=0 WHERE id=?", (RELEASE,))
+        connection.execute(
+            "UPDATE releases SET consecutive_check_failures=0 WHERE id=?", (RELEASE,)
+        )
     monitor.synchronization(observed_at=110)
     assert AlertStore(db_path).public_list()["alerts"][0]["state"] == "open"
     with transaction(db_path) as connection:
@@ -131,15 +145,21 @@ def test_sync_rule_reads_restored_active_job_instead_of_newest_historical_id(db_
 
 def test_disabled_discovery_does_not_create_a_publication_delay_alert(db_path):
     with transaction(db_path) as connection:
-        connection.execute("UPDATE releases SET observed_fingerprint=?,detected_at=100,last_successful_check=14500,"
-                           "warning_code='transfer_not_enabled',transfer_enabled=0 WHERE id=?", ("a" * 64, RELEASE))
+        connection.execute(
+            "UPDATE releases SET observed_fingerprint=?,detected_at=100,last_successful_check=14500,"
+            "warning_code='transfer_not_enabled',transfer_enabled=0 WHERE id=?",
+            ("a" * 64, RELEASE),
+        )
     Monitor(db_path).synchronization(observed_at=14501)
     assert AlertStore(db_path).public_list()["alerts"] == []
 
 
 def test_two_missed_hourly_runs_alert_from_age_without_failure_counter(db_path):
     with transaction(db_path) as connection:
-        connection.execute("UPDATE releases SET last_successful_check=100,consecutive_check_failures=0 WHERE id=?", (RELEASE,))
+        connection.execute(
+            "UPDATE releases SET last_successful_check=100,consecutive_check_failures=0 WHERE id=?",
+            (RELEASE,),
+        )
     monitor = Monitor(db_path)
     monitor.synchronization(observed_at=7299)
     assert AlertStore(db_path).public_list()["alerts"] == []
@@ -154,14 +174,27 @@ def test_two_missed_hourly_runs_alert_from_age_without_failure_counter(db_path):
 
 def test_storage_targets_are_independent_labeled_and_paths_remain_private(db_path):
     limits = StorageThresholds(2**63, 0)
-    result = Monitor(db_path).collect_once(disk_path=db_path.parent, thresholds=limits,
-                                          system_disk_path=db_path.parent, system_thresholds=limits,
-                                          apt_disk_path=db_path.parent, apt_thresholds=limits)
-    assert result["collected"] == {"storage": "observed", "system-storage": "observed", "apt-cache": "observed"}
+    result = Monitor(db_path).collect_once(
+        disk_path=db_path.parent,
+        thresholds=limits,
+        system_disk_path=db_path.parent,
+        system_thresholds=limits,
+        apt_disk_path=db_path.parent,
+        apt_thresholds=limits,
+    )
+    assert result["collected"] == {
+        "storage": "observed",
+        "system-storage": "observed",
+        "apt-cache": "observed",
+    }
     alerts = AlertStore(db_path).public_list()["alerts"]
     assert len(alerts) == 3
     assert len({row["fingerprint"] for row in alerts}) == 3
-    assert {row["message"].split(" is below")[0] for row in alerts} == {"ISO mirror storage", "System storage", "APT cache storage"}
+    assert {row["message"].split(" is below")[0] for row in alerts} == {
+        "ISO mirror storage",
+        "System storage",
+        "APT cache storage",
+    }
     assert str(db_path.parent) not in json.dumps(alerts)
     assert build_status(Settings(db_path))["stats"]["storage_total_bytes"] > 0
     with pytest.raises(ValueError):
@@ -177,26 +210,49 @@ def test_other_storage_targets_never_replace_public_mirror_capacity(db_path):
     assert stats["storage_total_bytes"] == 1000 and stats["storage_free_bytes"] == 800
 
 
-def test_required_mount_loss_never_measures_parent_space_and_raises_separate_alert(db_path, monkeypatch):
+def test_required_mount_loss_never_measures_parent_space_and_raises_separate_alert(
+    db_path, monkeypatch
+):
     import sudo_mirror.monitor as module
-    monkeypatch.setattr(module.shutil, "disk_usage", lambda _: pytest.fail("Must not read fallback filesystem capacity"))
+
+    monkeypatch.setattr(
+        module.shutil,
+        "disk_usage",
+        lambda _: pytest.fail("Must not read fallback filesystem capacity"),
+    )
     result = Monitor(db_path).collect_once(disk_path=db_path.parent, disk_require_mount=True)
     assert result["collected"]["storage"] == "unavailable"
     alerts = AlertStore(db_path).public_list()["alerts"]
     assert len(alerts) == 1 and alerts[0]["code"] == "storage_unavailable"
     assert alerts[0]["severity"] == "critical" and "Restore" in alerts[0]["message"]
     assert str(db_path.parent) not in json.dumps(alerts)
-    assert build_status(Settings(db_path, iso_storage_required=True))["stats"]["storage_free_bytes"] is None
+    assert (
+        build_status(Settings(db_path, iso_storage_required=True))["stats"]["storage_free_bytes"]
+        is None
+    )
 
 
 def _published_catalog(db_path):
     origin = "https://dev.sudo.kevin.moe"
     with transaction(db_path) as connection:
-        connection.execute("UPDATE packages SET health='available',last_check=100,base_url=?", (origin + "/debian/",))
-        connection.execute("UPDATE releases SET state='UP_TO_DATE',download_url=?,checksum_url=?,signature_url=?,"
-                           "published_at=99,verified_at=98,published_fingerprint=?,bytes=100 WHERE id=?",
-                           (origin + "/image.iso", origin + "/SHA256SUMS", origin + "/SHA256SUMS.gpg", "a" * 64, RELEASE))
-    return Settings(db_path, public_base_url=origin, iso_storage_required=True, apt_storage_required=True)
+        connection.execute(
+            "UPDATE packages SET health='available',last_check=100,base_url=?",
+            (origin + "/debian/",),
+        )
+        connection.execute(
+            "UPDATE releases SET state='UP_TO_DATE',download_url=?,checksum_url=?,signature_url=?,"
+            "published_at=99,verified_at=98,published_fingerprint=?,bytes=100 WHERE id=?",
+            (
+                origin + "/image.iso",
+                origin + "/SHA256SUMS",
+                origin + "/SHA256SUMS.gpg",
+                "a" * 64,
+                RELEASE,
+            ),
+        )
+    return Settings(
+        db_path, public_base_url=origin, iso_storage_required=True, apt_storage_required=True
+    )
 
 
 def test_required_mounts_fail_closed_when_never_observed_without_destroying_publications(db_path):
@@ -215,7 +271,9 @@ def test_required_mounts_fail_closed_when_never_observed_without_destroying_publ
 def test_mount_loss_and_recovery_are_independent_from_other_target_and_low_space(db_path):
     settings = _published_catalog(db_path)
     monitor = Monitor(db_path)
-    monitor.storage(total_bytes=1000, free_bytes=1, thresholds=StorageThresholds(50, 0), observed_at=100)
+    monitor.storage(
+        total_bytes=1000, free_bytes=1, thresholds=StorageThresholds(50, 0), observed_at=100
+    )
     monitor.storage_mount("mirror-storage", True, observed_at=100)
     monitor.storage_mount("apt-cache", True, observed_at=100)
     assert build_status(settings, now=101)["summary"]["package_state"] == "available"
@@ -224,7 +282,10 @@ def test_mount_loss_and_recovery_are_independent_from_other_target_and_low_space
     status = build_status(settings, now=103)
     assert status["summary"]["package_state"] == "available"
     assert all(row["download_url"] is None for row in status["releases"])
-    assert {row["code"] for row in status["alerts"] if not row["resolved"]} == {"disk_low", "storage_unavailable"}
+    assert {row["code"] for row in status["alerts"] if not row["resolved"]} == {
+        "disk_low",
+        "storage_unavailable",
+    }
     monitor.storage_mount("mirror-storage", True, observed_at=104)
     monitor.storage_mount("apt-cache", False, observed_at=104)
     status = build_status(settings, now=105)
@@ -235,7 +296,11 @@ def test_mount_loss_and_recovery_are_independent_from_other_target_and_low_space
     assert len(mount_alerts) == 2 and sum(row["resolved"] for row in mount_alerts) == 1
     monitor.storage_mount("apt-cache", True, observed_at=106)
     assert build_status(settings, now=107)["summary"]["package_state"] == "available"
-    assert all(row["resolved"] for row in AlertStore(db_path).public_list()["alerts"] if row["code"] == "storage_unavailable")
+    assert all(
+        row["resolved"]
+        for row in AlertStore(db_path).public_list()["alerts"]
+        if row["code"] == "storage_unavailable"
+    )
 
 
 @pytest.mark.parametrize("stamp", [99, 281])
@@ -257,7 +322,9 @@ def test_unknown_or_restored_mount_observation_does_not_recover_false_health(db_
     assert all(row["download_url"] is None for row in status["releases"])
     assert AlertStore(db_path).public_list()["alerts"][0]["state"] == "open"
     with transaction(db_path) as connection:
-        connection.execute("UPDATE monitor_observations SET provenance='unobserved',outcome='healthy'")
+        connection.execute(
+            "UPDATE monitor_observations SET provenance='unobserved',outcome='healthy'"
+        )
     assert all(row["download_url"] is None for row in build_status(settings, now=102)["releases"])
 
 
@@ -273,6 +340,7 @@ def test_required_paths_are_validated_before_any_observation(db_path):
 @pytest.mark.skipif(os.name != "posix", reason="Actual Linux mount descriptor/statvfs boundary")
 def test_actual_mount_descriptor_and_symlink_boundary(tmp_path, monkeypatch):
     import sudo_mirror.monitor as module
+
     total, free = module.required_mount_usage(Path("/"))
     assert total > 0 and 0 <= free <= total
     linked = tmp_path / "linked-root"
@@ -293,7 +361,10 @@ def test_storage_flags_are_explicit_and_default_to_unconfigured(monkeypatch, db_
     settings = Settings.from_env()
     assert settings.iso_storage_required is False and settings.apt_storage_required is False
     monkeypatch.setenv("SUDO_ISO_STORAGE_REQUIRED", "1")
-    assert Settings.from_env().iso_storage_required is True and Settings.from_env().apt_storage_required is False
+    assert (
+        Settings.from_env().iso_storage_required is True
+        and Settings.from_env().apt_storage_required is False
+    )
     monkeypatch.setenv("SUDO_APT_STORAGE_REQUIRED", "1")
     assert Settings.from_env().apt_storage_required is True
     monkeypatch.setenv("SUDO_APT_STORAGE_REQUIRED", "yes")
@@ -304,11 +375,16 @@ def test_storage_flags_are_explicit_and_default_to_unconfigured(monkeypatch, db_
 
 
 @pytest.mark.parametrize("target,explicit", [("iso", False), ("apt", False), ("iso", True)])
-def test_monitor_cli_honors_environment_or_explicit_mount_requirement(db_path, monkeypatch, capsys, target, explicit):
+def test_monitor_cli_honors_environment_or_explicit_mount_requirement(
+    db_path, monkeypatch, capsys, target, explicit
+):
     import sys
     from sudo_mirror.cli import main
+
     monkeypatch.setenv("SUDO_DB_PATH", str(db_path))
-    monkeypatch.setenv("SUDO_ISO_STORAGE_REQUIRED", "1" if target == "iso" and not explicit else "0")
+    monkeypatch.setenv(
+        "SUDO_ISO_STORAGE_REQUIRED", "1" if target == "iso" and not explicit else "0"
+    )
     monkeypatch.setenv("SUDO_APT_STORAGE_REQUIRED", "1" if target == "apt" else "0")
     argument = "--disk-path" if target == "iso" else "--apt-disk-path"
     argv = ["sudo-mirror", "monitor", "once", argument, str(db_path.parent)]

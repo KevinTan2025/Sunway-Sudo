@@ -48,14 +48,22 @@ def test_running_changes_coalesce_only_the_latest_followup(db_path):
     queue.enqueue(RELEASE, "a" * 64, provenance="fixture", now=1)
     first = queue.claim("worker", now=2)
     for stamp, fingerprint in enumerate(("b", "c", "d"), start=3):
-        assert queue.enqueue(RELEASE, fingerprint * 64, provenance="fixture", now=stamp).disposition == "coalesced"
+        assert (
+            queue.enqueue(RELEASE, fingerprint * 64, provenance="fixture", now=stamp).disposition
+            == "coalesced"
+        )
     assert len(queue.list_jobs()) == 1
     with connect(db_path, readonly=True) as connection:
-        row = connection.execute("SELECT resync_required, pending_fingerprint FROM releases WHERE id = ?", (RELEASE,)).fetchone()
+        row = connection.execute(
+            "SELECT resync_required, pending_fingerprint FROM releases WHERE id = ?", (RELEASE,)
+        ).fetchone()
         assert tuple(row) == (1, "d" * 64)
     queue.complete(first["id"], first["lease_token"], now=6)
     jobs = queue.list_jobs()
-    assert [(job["fingerprint"], job["state"]) for job in jobs] == [("a" * 64, "succeeded"), ("d" * 64, "queued")]
+    assert [(job["fingerprint"], job["state"]) for job in jobs] == [
+        ("a" * 64, "succeeded"),
+        ("d" * 64, "queued"),
+    ]
     assert queue.claim("worker", now=7)["fingerprint"] == "d" * 64
 
 
@@ -128,13 +136,23 @@ def test_pending_queue_and_resync_survive_a_fresh_python_process(db_path):
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(Path(__file__).resolve().parents[1] / "src")
     environment["SUDO_DB_PATH"] = str(db_path)
-    result = subprocess.run([sys.executable, "-m", "sudo_mirror", "queue", "list"],
-                            env=environment, capture_output=True, text=True, check=True)
+    result = subprocess.run(
+        [sys.executable, "-m", "sudo_mirror", "queue", "list"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
     restored = json.loads(result.stdout)
     assert restored[0]["lease_owner"] == "process-before-restart"
     assert restored[0]["state"] == "running"
     with connect(db_path, readonly=True) as connection:
-        assert connection.execute("SELECT pending_fingerprint FROM releases WHERE id = ?", (RELEASE,)).fetchone()[0] == "b" * 64
+        assert (
+            connection.execute(
+                "SELECT pending_fingerprint FROM releases WHERE id = ?", (RELEASE,)
+            ).fetchone()[0]
+            == "b" * 64
+        )
 
 
 def test_latest_queued_metadata_supersedes_unstarted_work(db_path):
@@ -151,7 +169,9 @@ def test_finishing_a_job_does_not_invent_a_verified_publication(db_path):
     job = queue.claim("worker", now=2)
     queue.complete(job["id"], job["lease_token"], now=3)
     with connect(db_path, readonly=True) as connection:
-        row = connection.execute("SELECT state, published_at, download_url FROM releases WHERE id = ?", (RELEASE,)).fetchone()
+        row = connection.execute(
+            "SELECT state, published_at, download_url FROM releases WHERE id = ?", (RELEASE,)
+        ).fetchone()
         assert tuple(row) == ("unknown", None, None)
 
 
@@ -173,7 +193,10 @@ def test_failed_obsolete_job_immediately_creates_only_the_latest_followup(db_pat
     queue.enqueue(RELEASE, "b" * 64, provenance="fixture", now=3)
     queue.enqueue(RELEASE, "c" * 64, provenance="fixture", now=4)
     queue.fail(job["id"], job["lease_token"], "fixture error", now=5)
-    assert [(job["fingerprint"], job["state"]) for job in queue.list_jobs()] == [("a" * 64, "superseded"), ("c" * 64, "queued")]
+    assert [(job["fingerprint"], job["state"]) for job in queue.list_jobs()] == [
+        ("a" * 64, "superseded"),
+        ("c" * 64, "queued"),
+    ]
     assert queue.claim("worker", now=6)["fingerprint"] == "c" * 64
 
 
@@ -187,7 +210,12 @@ def test_return_to_completed_fingerprint_requeues_with_attempt_history(db_path):
     assert restored.job_id == first.job_id
     assert queue.claim("worker", now=6)["fingerprint"] == "a" * 64
     with connect(db_path, readonly=True) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM job_attempts WHERE job_id=?", (first.job_id,)).fetchone()[0] == 2
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM job_attempts WHERE job_id=?", (first.job_id,)
+            ).fetchone()[0]
+            == 2
+        )
 
 
 def test_manual_retry_requires_exhausted_current_job_and_retains_failure_evidence(db_path):
@@ -203,7 +231,12 @@ def test_manual_retry_requires_exhausted_current_job_and_retains_failure_evidenc
     assert queue.retry(first.job_id, now=now) == first.job_id
     assert queue.claim("worker", now=now)["attempts"] == 1
     with connect(db_path, readonly=True) as connection:
-        assert connection.execute("SELECT COUNT(*) FROM job_attempts WHERE outcome='failed'").fetchone()[0] == 5
+        assert (
+            connection.execute(
+                "SELECT COUNT(*) FROM job_attempts WHERE outcome='failed'"
+            ).fetchone()[0]
+            == 5
+        )
 
 
 def test_superseded_fingerprint_can_become_latest_followup_of_running_job(db_path):

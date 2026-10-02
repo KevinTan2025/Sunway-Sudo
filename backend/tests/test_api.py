@@ -10,8 +10,16 @@ from sudo_mirror.queue import Queue
 
 
 def client_for(path: Path) -> TestClient:
-    return TestClient(create_app(Settings(path, version="0.1.0-dev.1", commit="abc1234",
-                                          public_base_url="https://dev.sudo.kevin.moe")))
+    return TestClient(
+        create_app(
+            Settings(
+                path,
+                version="0.1.0-dev.1",
+                commit="abc1234",
+                public_base_url="https://dev.sudo.kevin.moe",
+            )
+        )
+    )
 
 
 def test_initial_catalog_is_complete_but_not_healthy(db_path):
@@ -24,14 +32,23 @@ def test_initial_catalog_is_complete_but_not_healthy(db_path):
         assert body["generated_at"].endswith("Z")
         assert len(body["packages"]) == 6
         assert len(body["releases"]) == 9
-        assert {item["version"] for item in body["packages"] if item["name"] == "Ubuntu"} == {"22.04", "24.04", "26.04"}
-        assert {item["variant"] for item in body["releases"] if item["distribution"] == "Debian"} == {"dvd-1"}
+        assert {item["version"] for item in body["packages"] if item["name"] == "Ubuntu"} == {
+            "22.04",
+            "24.04",
+            "26.04",
+        }
+        assert {
+            item["variant"] for item in body["releases"] if item["distribution"] == "Debian"
+        } == {"dvd-1"}
         assert {item["state"] for item in body["releases"]} == {"not_configured"}
         assert {item["provenance"] for item in body["releases"]} == {"unobserved"}
         assert body["summary"] == {"package_state": "not_configured", "iso_state": "not_configured"}
         assert all(value is None for value in body["stats"].values())
         assert body["alerts"] == []
-        assert all(item["published_at"] is None and item["download_url"] is None for item in body["releases"])
+        assert all(
+            item["published_at"] is None and item["download_url"] is None
+            for item in body["releases"]
+        )
         assert client.get("/api/v1/version").json()["commit"] == "abc1234"
 
 
@@ -60,17 +77,27 @@ def test_queue_state_is_real_and_private_diagnostics_are_not_public(db_path):
     queue = Queue(db_path)
     queue.enqueue("ubuntu-24.04-desktop-amd64", "a" * 64, provenance="fixture", now=1000)
     job = queue.claim("worker-private-identifier", now=1001)
-    queue.fail(job["id"], job["lease_token"], "secret-token at /root/private client 192.0.2.1", now=1002)
+    queue.fail(
+        job["id"], job["lease_token"], "secret-token at /root/private client 192.0.2.1", now=1002
+    )
     with client_for(db_path) as client:
         result = client.get("/api/v1/status")
         body = result.json()
-        release = next(item for item in body["releases"] if item["id"] == "ubuntu-24.04-desktop-amd64")
+        release = next(
+            item for item in body["releases"] if item["id"] == "ubuntu-24.04-desktop-amd64"
+        )
         assert release["state"] == "RETRY_SCHEDULED"
         assert release["provenance"] == "fixture"
         assert release["published_at"] is None
         assert release["download_url"] is None
         assert "retry" in release["warning"]
-        for private in ("secret-token", "/root/private", "192.0.2.1", "lease_token", "worker-private"):
+        for private in (
+            "secret-token",
+            "/root/private",
+            "192.0.2.1",
+            "lease_token",
+            "worker-private",
+        ):
             assert private not in result.text
 
 
@@ -78,7 +105,14 @@ def test_alerts_are_read_from_sqlite_without_internal_details(db_path):
     with transaction(db_path) as connection:
         connection.execute(
             "INSERT INTO alerts (fingerprint, severity, code, first_seen, last_seen, details) VALUES (?, ?, ?, ?, ?, ?)",
-            ("integrity:fixture", "critical", "integrity_failed", 1000, 1100, "private traceback /srv/mirror/staging/token"),
+            (
+                "integrity:fixture",
+                "critical",
+                "integrity_failed",
+                1000,
+                1100,
+                "private traceback /srv/mirror/staging/token",
+            ),
         )
     with client_for(db_path) as client:
         response = client.get("/api/v1/status")
@@ -93,7 +127,9 @@ def test_alerts_are_read_from_sqlite_without_internal_details(db_path):
 def test_unconfigured_and_private_urls_are_not_advertised(db_path):
     with transaction(db_path) as connection:
         connection.execute("UPDATE releases SET download_url = 'http://127.0.0.1/private'")
-        connection.execute("UPDATE packages SET base_url = 'https://user:secret@dev.sudo.kevin.moe/ubuntu'")
+        connection.execute(
+            "UPDATE packages SET base_url = 'https://user:secret@dev.sudo.kevin.moe/ubuntu'"
+        )
     with client_for(db_path) as client:
         body = client.get("/api/v1/status").json()
         assert all(item["download_url"] is None for item in body["releases"])
@@ -116,13 +152,20 @@ def test_init_is_idempotent_and_preserves_real_state(db_path):
         assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
         assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
         assert connection.execute("SELECT COUNT(*) FROM releases").fetchone()[0] == 9
-        assert connection.execute("SELECT health FROM packages WHERE id='debian-13-amd64'").fetchone()[0] == "degraded"
+        assert (
+            connection.execute("SELECT health FROM packages WHERE id='debian-13-amd64'").fetchone()[
+                0
+            ]
+            == "degraded"
+        )
 
 
 def test_foreign_keys_prevent_orphan_work(db_path):
     with connect(db_path) as connection:
         try:
-            connection.execute("INSERT INTO jobs (release_id, fingerprint, provenance, state, queued_at, available_at) VALUES ('missing', 'x', 'fixture', 'queued', 1, 1)")
+            connection.execute(
+                "INSERT INTO jobs (release_id, fingerprint, provenance, state, queued_at, available_at) VALUES ('missing', 'x', 'fixture', 'queued', 1, 1)"
+            )
         except sqlite3.IntegrityError:
             pass
         else:

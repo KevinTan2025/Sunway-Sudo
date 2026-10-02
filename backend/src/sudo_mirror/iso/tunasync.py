@@ -29,17 +29,42 @@ def transfer_command(settings: IsoSettings, candidate: dict) -> list[str]:
     filename = candidate["filename"]
     if not re.fullmatch(r"[A-Za-z0-9_.-]+\.iso", filename) or filename.startswith("."):
         raise TransferError("Unsafe ISO filename")
-    return [settings.curl_binary, "--fail", "--silent", "--show-error", "--retry", "0",
-            "--proto", "=http" if settings.fixture else "=https", "--max-redirs", "0",
-            "--connect-timeout", "30", "--max-time", str(settings.timeout_seconds),
-            "--max-filesize", str(candidate["declared_bytes"]), "--output", filename,
-            "--url", candidate["source_url"]]
+    return [
+        settings.curl_binary,
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--retry",
+        "0",
+        "--proto",
+        "=http" if settings.fixture else "=https",
+        "--max-redirs",
+        "0",
+        "--connect-timeout",
+        "30",
+        "--max-time",
+        str(settings.timeout_seconds),
+        "--max-filesize",
+        str(candidate["declared_bytes"]),
+        "--output",
+        filename,
+        "--url",
+        candidate["source_url"],
+    ]
 
 
-def worker_config(settings: IsoSettings, candidate: dict, *, directory: Path, manager_url: str,
-                  worker_port: int, worker_name: str, mirror_name: str) -> str:
+def worker_config(
+    settings: IsoSettings,
+    candidate: dict,
+    *,
+    directory: Path,
+    manager_url: str,
+    worker_port: int,
+    worker_name: str,
+    mirror_name: str,
+) -> str:
     quote = json.dumps
-    return f'''[global]
+    return f"""[global]
 name = {quote(worker_name)}
 log_dir = {quote(str(directory / "logs"))}
 mirror_dir = {quote(str(directory / "content"))}
@@ -69,17 +94,24 @@ command = {quote(shlex.join(transfer_command(settings, candidate)))}
 retry = 1
 interval = 525600
 timeout = {settings.timeout_seconds}
-'''
+"""
 
 
 class TunasyncExecutor:
     def __init__(self, settings: IsoSettings):
         self.settings = settings
 
-    def transfer(self, candidate: dict, directory: Path, *, heartbeat, lock_descriptors: tuple[int, ...]) -> dict:
+    def transfer(
+        self, candidate: dict, directory: Path, *, heartbeat, lock_descriptors: tuple[int, ...]
+    ) -> dict:
         if os.name != "posix":
             raise TransferError("The pinned tunasync executor requires Linux")
-        version = subprocess.run([self.settings.tunasync_binary, "--version"], capture_output=True, timeout=10, check=False)
+        version = subprocess.run(
+            [self.settings.tunasync_binary, "--version"],
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
         if version.returncode or not re.search(rb"Version:\s*v?0\.10\.0(?:\s|$)", version.stdout):
             raise TransferError("The required tunasync v0.10.0 binary is unavailable")
         worker_name, mirror_name, nonce = "sudo-" + uuid4().hex, "iso", uuid4().hex
@@ -136,9 +168,18 @@ class TunasyncExecutor:
             reservation.bind(("127.0.0.1", 0))
             worker_port = reservation.getsockname()[1]
         config = directory / "worker.toml"
-        config.write_text(worker_config(self.settings, candidate, directory=directory,
-                          manager_url=f"http://127.0.0.1:{server.server_port}{manager_prefix}",
-                          worker_port=worker_port, worker_name=worker_name, mirror_name=mirror_name), encoding="utf-8")
+        config.write_text(
+            worker_config(
+                self.settings,
+                candidate,
+                directory=directory,
+                manager_url=f"http://127.0.0.1:{server.server_port}{manager_prefix}",
+                worker_port=worker_port,
+                worker_name=worker_name,
+                mirror_name=mirror_name,
+            ),
+            encoding="utf-8",
+        )
         os.chmod(config, 0o600)
         process = None
         read_pipe = write_pipe = None
@@ -147,8 +188,12 @@ class TunasyncExecutor:
         control_url = f"http://127.0.0.1:{worker_port}/"
 
         def command(verb):
-            request = Request(control_url, data=json.dumps({"cmd": verb, "mirror_id": mirror_name, "options": {}}).encode(),
-                              headers={"Content-Type": "application/json"}, method="POST")
+            request = Request(
+                control_url,
+                data=json.dumps({"cmd": verb, "mirror_id": mirror_name, "options": {}}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
             with urlopen(request, timeout=5) as response:
                 if response.status != 200:
                     raise TransferError("The tunasync control command was rejected")
@@ -157,10 +202,23 @@ class TunasyncExecutor:
             (directory / "content").mkdir(mode=0o700, exist_ok=True)
             with (directory / "tunasync.log").open("wb") as output:
                 read_pipe, write_pipe = os.pipe()
-                process = subprocess.Popen([sys.executable, "-m", "sudo_mirror.iso.watchdog", str(read_pipe),
-                                            self.settings.tunasync_binary, "worker", "--config", str(config)],
-                                            pass_fds=(read_pipe, *lock_descriptors), stdin=subprocess.DEVNULL,
-                                            stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+                process = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-m",
+                        "sudo_mirror.iso.watchdog",
+                        str(read_pipe),
+                        self.settings.tunasync_binary,
+                        "worker",
+                        "--config",
+                        str(config),
+                    ],
+                    pass_fds=(read_pipe, *lock_descriptors),
+                    stdin=subprocess.DEVNULL,
+                    stdout=output,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
                 os.close(read_pipe)
                 read_pipe = None
                 sent = False
@@ -179,10 +237,19 @@ class TunasyncExecutor:
                             sent = True
                         except URLError:
                             if current - started > 20:
-                                raise TransferError("Tunasync did not expose its loopback control endpoint") from None
+                                raise TransferError(
+                                    "Tunasync did not expose its loopback control endpoint"
+                                ) from None
                 heartbeat()
-                if not sent or statuses.count("syncing") != 1 or statuses.count("success") != 1 or "failed" in statuses:
-                    raise TransferError("Tunasync did not report exactly one successful transfer attempt")
+                if (
+                    not sent
+                    or statuses.count("syncing") != 1
+                    or statuses.count("success") != 1
+                    or "failed" in statuses
+                ):
+                    raise TransferError(
+                        "Tunasync did not report exactly one successful transfer attempt"
+                    )
                 command("disable")
                 return {"engine": "tunasync-v0.10.0/curl", "statuses": statuses, "attempts": 1}
         finally:

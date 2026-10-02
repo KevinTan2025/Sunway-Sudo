@@ -2,25 +2,86 @@ import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.vue'
 
-vi.mock('../src/AlertCenter.vue', () => ({ default: { template: '<section aria-label="Alert center stub"></section>' } }))
-vi.mock('../src/TrafficHistory.vue', () => ({ default: { template: '<section aria-label="Traffic history stub"></section>' } }))
+vi.mock('../src/AlertCenter.vue', () => ({
+  default: { template: '<section aria-label="Alert center stub"></section>' },
+}))
+vi.mock('../src/TrafficHistory.vue', () => ({
+  default: { template: '<section aria-label="Traffic history stub"></section>' },
+}))
 
 function snapshot() {
   return {
-    environment: 'development', generated_at: new Date().toISOString(), version: { version: '0.1.0-dev.1', commit: 'a'.repeat(40) },
+    environment: 'development',
+    generated_at: new Date().toISOString(),
+    version: { version: '0.1.0-dev.1', commit: 'a'.repeat(40) },
     summary: { package_state: 'not_configured', iso_state: 'not_configured' },
-    packages: [{ id: 'ubuntu-24.04', name: 'Ubuntu', version: '24.04', architecture: 'amd64', health: 'not_configured', last_check: null, description: null, base_url: null }],
-    releases: [{ id: 'u-desktop', distribution: 'Ubuntu', version: '24.04', variant: 'Desktop', architecture: 'amd64', state: 'not_configured', last_check: null, published_at: null, checksum_url: null, signature_url: null, download_url: null, queued_at: null, bytes: null, warning: null, provenance: 'unobserved' }],
-    stats: { download_bytes: null, cache_hit_ratio: null, storage_total_bytes: null, storage_free_bytes: null }, alerts: [],
+    packages: [
+      {
+        id: 'ubuntu-24.04',
+        name: 'Ubuntu',
+        version: '24.04',
+        architecture: 'amd64',
+        health: 'not_configured',
+        last_check: null,
+        description: null,
+        base_url: null,
+      },
+    ],
+    releases: [
+      {
+        id: 'u-desktop',
+        distribution: 'Ubuntu',
+        version: '24.04',
+        variant: 'Desktop',
+        architecture: 'amd64',
+        state: 'not_configured',
+        last_check: null,
+        published_at: null,
+        checksum_url: null,
+        signature_url: null,
+        download_url: null,
+        queued_at: null,
+        bytes: null,
+        warning: null,
+        provenance: 'unobserved',
+      },
+    ],
+    stats: {
+      download_bytes: null,
+      cache_hit_ratio: null,
+      storage_total_bytes: null,
+      storage_free_bytes: null,
+    },
+    alerts: [],
   }
 }
-const response = (data: unknown) => Promise.resolve({ ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => data } as Response)
+const response = (data: unknown) =>
+  Promise.resolve({
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': 'application/json' }),
+    json: async () => data,
+  } as Response)
 function measurements() {
   return {
-    state: 'observed', generated_at: '2026-10-02T06:00:00Z', window_start: '2026-10-01T06:00:00Z', window_seconds: 86400,
+    state: 'observed',
+    generated_at: '2026-10-02T06:00:00Z',
+    window_start: '2026-10-01T06:00:00Z',
+    window_seconds: 86400,
     sources: {
-      nginx: { state: 'observed', coverage: 'partial_log_window', last_event_at: '2026-10-02T05:59:00Z', download_bytes: 1024 },
-      acng: { state: 'observed', coverage: 'bounded_log_window', last_event_at: '2026-10-02T05:58:00Z', cache_hit_ratio: 0.5, cache_hit_ratio_basis: 'acng_log_request_efficiency_estimate' },
+      nginx: {
+        state: 'observed',
+        coverage: 'partial_log_window',
+        last_event_at: '2026-10-02T05:59:00Z',
+        download_bytes: 1024,
+      },
+      acng: {
+        state: 'observed',
+        coverage: 'bounded_log_window',
+        last_event_at: '2026-10-02T05:58:00Z',
+        cache_hit_ratio: 0.5,
+        cache_hit_ratio_basis: 'acng_log_request_efficiency_estimate',
+      },
     },
   }
 }
@@ -30,12 +91,20 @@ beforeEach(() => {
   vi.setSystemTime('2026-10-02T06:00:00Z')
   Object.defineProperty(document, 'hidden', { configurable: true, value: false })
 })
-afterEach(() => { wrapper?.unmount(); wrapper = undefined; vi.useRealTimers(); vi.unstubAllGlobals() })
+afterEach(() => {
+  wrapper?.unmount()
+  wrapper = undefined
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
 
 describe('development dashboard API behavior', () => {
   it('shows source-specific measurements with their requested window and incomplete coverage', async () => {
     const data = { ...snapshot(), metrics: measurements() }
-    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)),
+    )
     wrapper = mount(App)
     await flushPromises()
     const cards = wrapper.findAll('.metric-card')
@@ -43,16 +112,23 @@ describe('development dashboard API behavior', () => {
     expect(cards[1].text()).toContain('ACNG request efficiency')
     expect(cards[1].text()).toContain('50%')
     expect(wrapper.find('.measurement-context').text()).toContain('2026-10-01 06:00:00 UTC')
-    expect(wrapper.find('.measurement-context').text()).toContain('Partial log window; coverage is incomplete')
+    expect(wrapper.find('.measurement-context').text()).toContain(
+      'Partial log window; coverage is incomplete',
+    )
     expect(wrapper.find('.measurement-context').text()).toContain('continuity is not verified')
-    expect(wrapper.find('.measurement-context').text()).toContain('not a measured hit rate for individual requests')
+    expect(wrapper.find('.measurement-context').text()).toContain(
+      'not a measured hit rate for individual requests',
+    )
     expect(wrapper.find('.measurement-context').text()).toContain('include local metadata probes')
   })
   it('does not display a percentage with an unknown measurement basis', async () => {
     const measured = measurements()
     measured.sources.acng.cache_hit_ratio_basis = 'undocumented_counter'
     const data = { ...snapshot(), metrics: measured }
-    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)),
+    )
     wrapper = mount(App)
     await flushPromises()
     expect(wrapper.findAll('.metric-card')[1].text()).toContain('Not measured')
@@ -60,7 +136,10 @@ describe('development dashboard API behavior', () => {
   })
   it('suppresses stale collector values even inside a fresh API response', async () => {
     const data = { ...snapshot(), metrics: { ...measurements(), state: 'stale' } }
-    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)),
+    )
     wrapper = mount(App)
     await flushPromises()
     expect(wrapper.findAll('.metric-card')[0].text()).toContain('Not measured')
@@ -68,8 +147,14 @@ describe('development dashboard API behavior', () => {
     expect(wrapper.find('.measurement-context').text()).toContain('Collection stale')
   })
   it('keeps legacy unqualified totals hidden and reports absent measurement context', async () => {
-    const data = { ...snapshot(), stats: { ...snapshot().stats, download_bytes: 123456, cache_hit_ratio: 0.8 } }
-    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)))
+    const data = {
+      ...snapshot(),
+      stats: { ...snapshot().stats, download_bytes: 123456, cache_hit_ratio: 0.8 },
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)),
+    )
     wrapper = mount(App)
     await flushPromises()
     expect(wrapper.findAll('.metric-card')[0].text()).toContain('Not measured')
@@ -81,7 +166,10 @@ describe('development dashboard API behavior', () => {
     measured.sources.nginx.download_bytes = 0
     measured.sources.acng.state = 'no_samples'
     const data = { ...snapshot(), metrics: measured }
-    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)),
+    )
     wrapper = mount(App)
     await flushPromises()
     expect(wrapper.findAll('.metric-card')[0].text()).toContain('0 B')
@@ -89,7 +177,12 @@ describe('development dashboard API behavior', () => {
     expect(wrapper.find('.measurement-context').text()).toContain('traffic is unknown')
   })
   it('renders real unconfigured entries without fabricated health, downloads or statistics', async () => {
-    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? snapshot().version : snapshot())))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) =>
+        response(path.endsWith('/version') ? snapshot().version : snapshot()),
+      ),
+    )
     wrapper = mount(App)
     await flushPromises()
     expect(wrapper.text()).toContain('Ubuntu 24.04')
@@ -104,8 +197,12 @@ describe('development dashboard API behavior', () => {
     vi.stubGlobal('fetch', fetchMock)
     wrapper = mount(App)
     await flushPromises()
-    expect(wrapper.find('[role="alert"]').text()).toContain('No service health or statistics can be confirmed')
-    fetchMock.mockImplementation((path: string) => response(path.endsWith('/version') ? snapshot().version : snapshot()))
+    expect(wrapper.find('[role="alert"]').text()).toContain(
+      'No service health or statistics can be confirmed',
+    )
+    fetchMock.mockImplementation((path: string) =>
+      response(path.endsWith('/version') ? snapshot().version : snapshot()),
+    )
     await wrapper.find('button.text-button').trigger('click')
     await flushPromises()
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
@@ -113,8 +210,21 @@ describe('development dashboard API behavior', () => {
   })
   it('identifies fixtures and offers only their reported verified publication links', async () => {
     const data = snapshot()
-    const published = { ...data.releases[0], state: 'UP_TO_DATE', provenance: 'fixture', published_at: data.generated_at, download_url: '/fixtures/image.iso', checksum_url: '/fixtures/SHA256SUMS', signature_url: '/fixtures/SHA256SUMS.gpg' }
-    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? data.version : { ...data, releases: [published] })))
+    const published = {
+      ...data.releases[0],
+      state: 'UP_TO_DATE',
+      provenance: 'fixture',
+      published_at: data.generated_at,
+      download_url: '/fixtures/image.iso',
+      checksum_url: '/fixtures/SHA256SUMS',
+      signature_url: '/fixtures/SHA256SUMS.gpg',
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) =>
+        response(path.endsWith('/version') ? data.version : { ...data, releases: [published] }),
+      ),
+    )
     wrapper = mount(App)
     await flushPromises()
     expect(wrapper.find('.fixture-badge').text()).toContain('not an official image')
@@ -123,7 +233,10 @@ describe('development dashboard API behavior', () => {
   })
   it('renders empty API lists without inventing distribution entries', async () => {
     const data = { ...snapshot(), packages: [], releases: [] }
-    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)),
+    )
     wrapper = mount(App)
     await flushPromises()
     expect(wrapper.text()).toContain('No package entries have been reported.')
@@ -131,7 +244,9 @@ describe('development dashboard API behavior', () => {
     expect(wrapper.text()).not.toContain('Ubuntu 24.04')
   })
   it('retains the last report and clearly marks it stale after a refresh failure', async () => {
-    const fetchMock = vi.fn((path: string) => response(path.endsWith('/version') ? snapshot().version : snapshot()))
+    const fetchMock = vi.fn((path: string) =>
+      response(path.endsWith('/version') ? snapshot().version : snapshot()),
+    )
     vi.stubGlobal('fetch', fetchMock)
     wrapper = mount(App)
     await flushPromises()
@@ -143,7 +258,9 @@ describe('development dashboard API behavior', () => {
     expect(wrapper.find('.live-label').text()).toBe('Report stale')
   })
   it('polls every 30 seconds, pauses hidden tabs, and refreshes when visible again', async () => {
-    const fetchMock = vi.fn((path: string) => response(path.endsWith('/version') ? snapshot().version : snapshot()))
+    const fetchMock = vi.fn((path: string) =>
+      response(path.endsWith('/version') ? snapshot().version : snapshot()),
+    )
     vi.stubGlobal('fetch', fetchMock)
     wrapper = mount(App)
     await flushPromises()
@@ -161,19 +278,30 @@ describe('development dashboard API behavior', () => {
   })
   it('aborts an in-flight request when the component is removed', async () => {
     let signal: AbortSignal | undefined
-    vi.stubGlobal('fetch', vi.fn((_path: string, options: RequestInit) => {
-      signal = options.signal as AbortSignal
-      return new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError'))))
-    }))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((_path: string, options: RequestInit) => {
+        signal = options.signal as AbortSignal
+        return new Promise((_resolve, reject) =>
+          signal?.addEventListener('abort', () =>
+            reject(new DOMException('Aborted', 'AbortError')),
+          ),
+        )
+      }),
+    )
     wrapper = mount(App)
     expect(signal?.aborted).toBe(false)
-    wrapper.unmount(); wrapper = undefined
+    wrapper.unmount()
+    wrapper = undefined
     expect(signal?.aborted).toBe(true)
     await flushPromises()
   })
   it('marks old API snapshots stale even when HTTP requests succeed', async () => {
     const old = { ...snapshot(), generated_at: '2026-10-02T05:00:00Z' }
-    vi.stubGlobal('fetch', vi.fn((path: string) => response(path.endsWith('/version') ? old.version : old)))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => response(path.endsWith('/version') ? old.version : old)),
+    )
     wrapper = mount(App)
     await flushPromises()
     expect(wrapper.text()).toContain('This report is stale.')
