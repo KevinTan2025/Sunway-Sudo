@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>SUDO</title>
+  <rect x="2" y="2" width="60" height="60" rx="14" fill="#e8f0e9" stroke="#1c5a59" stroke-width="2"/>
+  <path d="M33 19c-3-3-8-4-12-2-4 2-5 7-2 10 2 2 5 3 8 4 4 1 6 3 6 6 0 4-3 7-8 7-4 0-8-2-10-5M48 17 39 46" fill="none" stroke="#123445" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
