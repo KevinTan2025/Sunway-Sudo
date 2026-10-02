@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import App from '../src/App.vue'
 
 vi.mock('../src/AlertCenter.vue', () => ({ default: { template: '<section aria-label="Alert center stub"></section>' } }))
+vi.mock('../src/TrafficHistory.vue', () => ({ default: { template: '<section aria-label="Traffic history stub"></section>' } }))
 
 function snapshot() {
   return {

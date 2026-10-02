@@ -32,6 +32,8 @@ def main() -> int:
     metrics_parser.add_argument("--nginx-log", type=Path, action="append", default=[])
     metrics_parser.add_argument("--acng-log", type=Path, action="append", default=[])
     metrics_parser.add_argument("--window-seconds", type=int, default=86400)
+    metrics_parser.add_argument("--rollup", action="store_true",
+                                help="Persist managed apt.log, iso.log and cache log cursors with UTC daily totals")
     alert_parser = commands.add_parser("alerts")
     alert_commands = alert_parser.add_subparsers(dest="alert_command", required=True)
     alert_list = alert_commands.add_parser("list")
@@ -93,7 +95,15 @@ def main() -> int:
                 from .metrics import MetricsSettings, collect_metrics
                 result = collect_metrics(MetricsSettings(nginx_logs=tuple(arguments.nginx_log), acng_logs=tuple(arguments.acng_log),
                                                        window_seconds=arguments.window_seconds))
-                save_metrics(settings.db_path, result)
+                if arguments.rollup:
+                    from .rollups import save_with_rollups
+                    logs = {path.name: path for path in arguments.nginx_log}
+                    if len(arguments.nginx_log) != 2 or set(logs) != {"apt.log", "iso.log"} or len(arguments.acng_log) != 1:
+                        raise ValueError("Rollups require exactly apt.log, iso.log and one ACNG log")
+                    save_with_rollups(settings.db_path, result, {"nginx-apt": logs["apt.log"],
+                                      "nginx-iso": logs["iso.log"], "acng": arguments.acng_log[0]})
+                else:
+                    save_metrics(settings.db_path, result)
         elif arguments.command == "alerts":
             alerts = AlertStore(settings.db_path)
             if arguments.alert_command == "list":

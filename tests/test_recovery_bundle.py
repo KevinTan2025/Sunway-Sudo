@@ -67,7 +67,7 @@ def rewrite_archive(path, *, member_change=None, extra=None):
 def test_archive_roundtrip_preserves_only_allowlisted_bytes(archive, contents):
     manifest, restored = recovery.validate_archive(archive, 'ci-reduced', COMMIT)
     assert restored == contents
-    assert manifest['schema_version'] == 3
+    assert manifest['schema_version'] == 4
     assert 'without_cached_or_published_content' in manifest['scope']
 
 
@@ -213,6 +213,56 @@ def test_restore_keeps_queue_and_alert_history_but_requires_new_observations(dat
     with pytest.raises(Exception, match='lease'):
         queue.heartbeat(running.job_id, lease['lease_token'], now=31)
     assert Queue(database).claim('new-host', now=32)['id'] == queued.job_id
+
+
+@pytest.mark.parametrize('version', [3, 5])
+def test_recovery_refuses_older_or_newer_schema_instead_of_silent_upgrade(database, version):
+    with sqlite3.connect(database) as connection:
+        connection.execute(f'PRAGMA user_version={version}')
+    with pytest.raises(recovery.RecoveryError, match='database_schema_unsupported'):
+        recovery.normalize_restored_database(database)
+    with sqlite3.connect(database) as connection:
+        assert connection.execute('PRAGMA user_version').fetchone()[0] == version
+
+
+def test_restore_preserves_daily_history_and_baselines_each_source_once(database, tmp_path):
+    from sudo_mirror.database import connect
+    from sudo_mirror.rollups import history, save_with_rollups
+    from sudo_mirror.timestamps import utc
+    now = 1790942400.0  # 2026-10-02, a fixed fixture clock
+    paths = {name: tmp_path / (name + '.log') for name in ('nginx-apt', 'nginx-iso', 'acng')}
+    record = lambda amount, at: f'{utc(at)} GET 200 {amount} 0.1\n'.encode()
+    paths['nginx-apt'].write_bytes(record(100, now))
+    paths['nginx-iso'].write_bytes(record(200, now))
+    paths['acng'].write_bytes(f'{int(now)}|I|10\n'.encode())
+    save_with_rollups(database, {'generated_at': now}, paths)
+    recovery.normalize_restored_database(database)
+    with connect(database) as connection:
+        document = history(connection, now=now)
+        assert document['summary']['download_bytes'] == 300
+        assert document['summary']['peak_completed_bytes_per_second'] is None
+        assert document['collector']['state'] == 'not_configured'
+        assert connection.execute('SELECT count(*) FROM metric_cursors').fetchone()[0] == 0
+        assert connection.execute('SELECT count(*) FROM metric_peak_buckets').fetchone()[0] == 0
+        assert tuple(connection.execute('SELECT last_collected,sealed_before,recovery_pending FROM metric_rollup_state').fetchone()) == (None, None, 1)
+    # The absent source must retain its recovery requirement while another
+    # source continues counting fresh records after its own successful baseline.
+    old_iso = paths['nginx-iso'].read_bytes()
+    paths['nginx-iso'].unlink()
+    save_with_rollups(database, {'generated_at': now + 1}, paths)
+    with paths['nginx-apt'].open('ab') as stream:
+        stream.write(record(7, now + 2))
+    save_with_rollups(database, {'generated_at': now + 3}, paths)
+    paths['nginx-iso'].write_bytes(old_iso)
+    save_with_rollups(database, {'generated_at': now + 4}, paths)
+    with paths['nginx-iso'].open('ab') as stream:
+        stream.write(record(9, now + 5))
+    save_with_rollups(database, {'generated_at': now + 6}, paths)
+    with connect(database) as connection:
+        document = history(connection, now=now + 6)
+        assert document['summary']['download_bytes'] == 316
+        assert 'recovery_gap' in next(day for day in document['days'] if day['download_bytes'])['reasons']
+        assert connection.execute('SELECT recovery_pending FROM metric_rollup_state').fetchone()[0] == 0
 
 
 def test_read_regular_refuses_symlink(tmp_path):

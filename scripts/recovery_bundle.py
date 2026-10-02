@@ -23,7 +23,7 @@ import tomllib
 DATABASE_LIMIT = 32 * 1024**2
 CONFIG_LIMIT = 256 * 1024
 ARCHIVE_LIMIT = DATABASE_LIMIT + 8 * CONFIG_LIMIT
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 BASE = Path('/var/lib/sudo-recovery')
 DATABASE = Path('/var/lib/sudo-mirror/state.sqlite3')
 WRITERS = ('sudo-monitor', 'sudo-packages', 'sudo-metrics',
@@ -245,6 +245,8 @@ def validate_database(path: Path) -> dict:
                   for name in ('packages', 'releases', 'jobs', 'alerts')}
         if counts['packages'] != 6 or counts['releases'] != 9:
             raise RecoveryError('database_catalog_invalid')
+        for table in ('metric_cursors', 'metric_daily', 'metric_peak_buckets', 'metric_rollup_state'):
+            connection.execute(f'SELECT 1 FROM {table} LIMIT 1').fetchone()
         return counts
 
 
@@ -443,6 +445,14 @@ def normalize_restored_database(path: Path) -> dict:
             connection.execute('DELETE FROM runtime_snapshots')
             # Observations belong to the old host; alert/event history is separate.
             connection.execute('DELETE FROM monitor_observations')
+            # Durable daily facts survive. Open seconds cannot safely be joined
+            # with logs on another host, so their peak loses completeness.
+            connection.execute("UPDATE metric_daily SET peak_complete=0 WHERE day IN "
+                               "(SELECT date(second,'unixepoch') FROM metric_peak_buckets)")
+            connection.execute('DELETE FROM metric_cursors')
+            connection.execute('DELETE FROM metric_peak_buckets')
+            connection.execute('DELETE FROM metric_rollup_state')
+            connection.execute('INSERT INTO metric_rollup_state(id,recovery_pending) VALUES(1,1)')
         connection.execute('PRAGMA wal_checkpoint(TRUNCATE)')
     validate_database(path)
     return counts
