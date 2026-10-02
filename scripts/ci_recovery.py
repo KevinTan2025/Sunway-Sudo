@@ -185,7 +185,23 @@ class Guest:
                 '-drive', f'file={self.seed},if=virtio,format=raw,readonly=on',
                 '-netdev', f'user,id=net0,hostfwd=tcp:127.0.0.1:{self.port}-:22,hostfwd=tcp:127.0.0.1:{self.https_port}-:443',
                 '-device', 'virtio-net-pci,netdev=net0']
-        self.process = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=(self.work / 'qemu.stderr').open('wb'))
+        self.qemu_args = args
+        self.launch()
+
+    def launch(self):
+        require_stopped = self.process is None or self.process.poll() is not None
+        if not require_stopped:
+            raise RuntimeError('cannot_launch_over_running_guest')
+        self.process = subprocess.Popen(self.qemu_args, stdout=subprocess.DEVNULL,
+                                        stderr=(self.work / 'qemu.stderr').open('ab'))
+
+    def power_cycle(self):
+        """Kill this actual VM process; boot the exact same overlay and seed."""
+        if self.process is None or self.process.poll() is not None:
+            raise RuntimeError('power_cycle_requires_running_guest')
+        self.process.kill()
+        self.process.wait(timeout=30)
+        self.launch()
 
     def ssh(self):
         return ['ssh', '-p', str(self.port), '-i', str(self.key), '-o', 'BatchMode=yes',
@@ -483,6 +499,17 @@ def run(args):
                 b.wait_api()
                 stage['boot_changed'] = True
                 stage['fixture'] = b.fixture('check-running')
+                stage['https'] = https_check(b, password, work, args.commit)
+            with rehearsal.stage('guest_B_active_iso_transfer_power_interruption') as stage:
+                script = ['/opt/sudo/current/.venv/bin/python', GUEST + '/source/scripts/ci_iso_interruption.py']
+                stage['before'] = b.json([*script, 'start'], timeout=1200, phase='iso_interruption_start')
+                b.power_cycle()
+                stage['interruption'] = 'qemu_process_sigkill_same_overlay'
+                b.wait()
+                b.execute(['python3', '-c', "from pathlib import Path; p=Path('/run/sudo-recovery-ci.json'); p.write_text('{\"profile\":\"ci-reduced\",\"format\":1}'); p.chmod(0o600)"])
+                stage['after'] = b.json([*script, 'finish'], timeout=1200, phase='iso_interruption_finish')
+                b.wait_api()
+                stage['restored_application_unchanged'] = b.fixture('check-running')
                 stage['https'] = https_check(b, password, work, args.commit)
             rehearsal.report['result'] = 'passed'
         finally:
