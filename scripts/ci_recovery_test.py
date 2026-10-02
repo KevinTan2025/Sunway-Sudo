@@ -113,6 +113,42 @@ class RecoveryRunnerBoundaryTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, 'did_not_fail_at_age'):
                     ci.negative_restore_checks(guest, root, 'a' * 40, 'b' * 64)
 
+    def test_guest_error_reports_only_structured_safe_fields(self):
+        result = ci.safe_guest_diagnostic(b'raw private command output',
+            b'private stderr\nSUDO_CI_DIAGNOSTIC phase=package_install line=37 exit=100\nprivate trailing data\n')
+        self.assertEqual(result, {'guest_phase': 'package_install', 'guest_script_line': 37, 'guest_exit_code': 100})
+        self.assertNotIn('private', json.dumps(result))
+        self.assertEqual(ci.safe_guest_diagnostic(b'', b'SUDO_CI_DIAGNOSTIC phase=/private/key line=1 exit=1'), {})
+
+    def test_cloud_init_host_keys_use_schema_valid_configuration(self):
+        with tempfile.TemporaryDirectory(prefix='sudo-recovery-') as folder:
+            root = Path(folder)
+            base, key = root / 'base.qcow2', root / 'ssh-key'
+            base.write_bytes(b'base')
+            key.write_text('fixture private client key')
+            key.with_suffix('.pub').write_text('ssh-ed25519 fixture-client')
+
+            def prepare_command(arguments, **_):
+                if arguments[0] == 'ssh-keygen':
+                    target = Path(arguments[-1])
+                    target.write_text('fixture private host key')
+                    target.with_suffix('.pub').write_text('ssh-ed25519 fixture-host')
+                return subprocess.CompletedProcess(arguments, 0, b'', b'')
+
+            def process(*_, **kwargs):
+                kwargs['stderr'].close()
+                return Mock()
+
+            with patch.object(ci, 'command', side_effect=prepare_command), patch.object(ci.subprocess, 'Popen', side_effect=process):
+                guest = ci.Guest('A', root, base, key, 'tcg')
+            config = json.loads((guest.work / 'user-data').read_text().split('\n', 1)[1])
+            # Cloud-init 25.1.4 requires >=1 item if ssh_genkeytypes is given;
+            # provided ssh_keys already disables independent key generation.
+            self.assertTrue('ssh_genkeytypes' not in config or len(config['ssh_genkeytypes']) >= 1)
+            self.assertTrue(config['ssh_deletekeys'])
+            self.assertEqual(config['ssh_keys']['ed25519_public'], 'ssh-ed25519 fixture-host')
+            self.assertIn('HostKeyAlgorithms=ssh-ed25519', guest.ssh())
+
 
 if __name__ == '__main__':
     unittest.main()
