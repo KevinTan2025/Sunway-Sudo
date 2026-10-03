@@ -1,6 +1,7 @@
 """Bounded browsing of supported upstream directories and verified ISO URLs."""
 
 from collections import OrderedDict
+import codecs
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -33,7 +34,11 @@ NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+:@~_-]{0,254}")
 POOL_NAME = re.compile(r"[a-z0-9][a-z0-9+.-]{0,254}")
 EXTENSION = r"(?:\.(?:xz|gz|bz2|lz4|zst))?"
 READ_LIMIT = 2 * 1024 * 1024
+POOL_READ_LIMIT = 16 * 1024 * 1024
 ENTRY_LIMIT = 10000
+POOL_ANCHOR_LIMIT = 65536
+PENDING_HTML_LIMIT = 64 * 1024
+PARSE_CHUNK_SIZE = 16384
 DEADLINE = 8
 CACHE_TTL = 30
 CACHE_BYTES = 4 * 1024 * 1024
@@ -157,6 +162,14 @@ def _apt(path: str, *, directory: bool) -> bool:
     return bool(re.fullmatch(patterns[category] + EXTENSION, leaf))
 
 
+def upstream_limits(path: str) -> tuple[int, int]:
+    # Pool indexes contain every upstream architecture before our file filter.
+    # Keep the larger transport/work budget separate from retained entries.
+    if len(path.split("/")) > 2 and path.split("/")[2] == "pool":
+        return POOL_READ_LIMIT, POOL_ANCHOR_LIMIT
+    return READ_LIMIT, ENTRY_LIMIT + 32
+
+
 def entry(name: str, href: str, directory: bool, *, size=None, label=None, modified=None) -> dict:
     return {
         "name": name,
@@ -169,18 +182,42 @@ def entry(name: str, href: str, directory: bool, *, size=None, label=None, modif
 
 
 class DirectoryParser(HTMLParser):
-    def __init__(self, path: str):
+    def __init__(self, path: str, *, deadline: float | None = None):
         super().__init__(convert_charrefs=True)
-        self.path, self.items, self.current, self.metadata = path, {}, None, []
+        self.path, self.items, self.current, self.metadata = path, {}, None, ""
+        self.deadline = deadline
+        _, self.anchor_limit = upstream_limits(path)
         self.anchors = 0
         self.in_anchor = False
         self.in_heading = False
+        self.heading = ""
         self.is_index = False
+
+    def check_deadline(self):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise TimeoutError("Origin parse deadline exceeded")
+
+    def feed(self, data):
+        # HTMLParser retains unfinished tags/entities/comments in rawdata.
+        # Small feeds bound temporary growth as well as retained parser state.
+        for offset in range(0, len(data), PARSE_CHUNK_SIZE):
+            self.check_deadline()
+            super().feed(data[offset : offset + PARSE_CHUNK_SIZE])
+            if len(self.rawdata) > PENDING_HTML_LIMIT:
+                raise BrowseError(
+                    502, "Official upstream directory markup exceeds the parsing limit"
+                )
+            self.check_deadline()
+
+    def close(self):
+        self.check_deadline()
+        super().close()
+        self.check_deadline()
 
     def finish(self):
         if self.current is None:
             return
-        text = " ".join(self.metadata)[:256]
+        text = self.metadata
         modified = re.search(r"(?<!\d)(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})(?!\d)", text)
         label = re.search(
             r"(?:^|\s)(\d+(?:\.\d+)?[KMGTPE]?)(?:\s|$)", text[modified.end() :] if modified else ""
@@ -193,17 +230,18 @@ class DirectoryParser(HTMLParser):
             if value.isdecimal():
                 self.current["size_bytes"] = int(value) if int(value) <= 2**53 - 1 else None
         self.current = None
-        self.metadata = []
+        self.metadata = ""
 
     def handle_starttag(self, tag, attributes):
         if tag in ("title", "h1"):
             self.in_heading = True
+            self.heading = ""
         if tag != "a":
             return
         self.finish()
         self.in_anchor = True
         self.anchors += 1
-        if self.anchors > ENTRY_LIMIT + 32:
+        if self.anchors > self.anchor_limit:
             raise BrowseError(502, "Upstream directory exceeds the supported listing limit")
         attrs = dict(attributes)
         href = attrs.get("href", "")
@@ -214,6 +252,8 @@ class DirectoryParser(HTMLParser):
         path = self.path + href
         if not _apt(path, directory=directory) or path in self.items:
             return
+        if len(self.items) >= ENTRY_LIMIT:
+            raise BrowseError(502, "Upstream directory exceeds the supported listing limit")
         self.current = entry(name, path, directory)
         self.items[path] = self.current
 
@@ -222,14 +262,18 @@ class DirectoryParser(HTMLParser):
             self.in_heading = False
         if tag == "a":
             self.in_anchor = False
+        elif tag == "td" and self.current is not None:
+            self.metadata = (self.metadata + " ")[:256]
         elif tag in ("tr", "pre"):
             self.finish()
 
     def handle_data(self, data):
-        if self.in_heading and data.strip().lower().startswith("index of "):
-            self.is_index = True
-        if self.current is not None and not self.in_anchor and sum(map(len, self.metadata)) < 256:
-            self.metadata.append(data[:256])
+        if self.in_heading:
+            self.heading += data[: 256 - len(self.heading)]
+            if self.heading.lstrip().lower().startswith("index of "):
+                self.is_index = True
+        if self.current is not None and not self.in_anchor:
+            self.metadata += data[: 256 - len(self.metadata)]
 
 
 class OriginConnection(http.client.HTTPSConnection):
@@ -261,6 +305,7 @@ def fetch(path: str) -> list[dict]:
         raise BrowseError(404, "Directory is outside the supported repository scope")
     route, _, suffix = path[1:].partition("/")
     host, prefix = ORIGINS[route]
+    read_limit, _ = upstream_limits(path)
     connection = OriginConnection(host, timeout=3)
     deadline = time.monotonic() + DEADLINE
     try:
@@ -276,26 +321,32 @@ def fetch(path: str) -> list[dict]:
         ):
             raise BrowseError(502, "Official upstream did not return a directory listing")
         declared = response.getheader("Content-Length")
-        if declared is not None and (not declared.isdecimal() or int(declared) > READ_LIMIT):
+        if declared is not None and (
+            len(declared) > 20
+            or not declared.isascii()
+            or not declared.isdecimal()
+            or int(declared) > read_limit
+        ):
             raise BrowseError(502, "Upstream directory exceeds the supported listing limit")
-        chunks, size = [], 0
+        parser = DirectoryParser(path, deadline=deadline)
+        decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        size = 0
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("Origin read deadline exceeded")
             if connection.sock is not None:
                 connection.sock.settimeout(min(3, remaining))
-            block = response.read1(min(16384, READ_LIMIT + 1 - size))
+            block = response.read1(min(PARSE_CHUNK_SIZE, read_limit + 1 - size))
             if not block:
                 break
             size += len(block)
-            if size > READ_LIMIT:
+            if size > read_limit:
                 raise BrowseError(502, "Upstream directory exceeds the supported listing limit")
-            chunks.append(block)
+            parser.feed(decoder.decode(block))
         if declared is not None and size != int(declared):
             raise BrowseError(502, "Official upstream directory response was incomplete")
-        parser = DirectoryParser(path)
-        parser.feed(b"".join(chunks).decode("utf-8", errors="strict"))
+        parser.feed(decoder.decode(b"", final=True))
         parser.close()
         parser.finish()
         if not parser.is_index:
