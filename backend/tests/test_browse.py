@@ -8,6 +8,7 @@ import socket
 import ssl
 from threading import Event, Thread
 import time
+from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
 import pytest
@@ -320,6 +321,233 @@ def test_excessive_anchor_count_rejected_without_partial_result(monkeypatch):
         parser.feed(index([(f"a{number}/", "", "") for number in range(34)]).decode())
 
 
+@pytest.fixture
+def chunks_origin(monkeypatch):
+    state = {"chunks": [], "headers": {"Content-Type": "text/html"}, "reads": 0, "closed": False}
+
+    class Response:
+        status = 200
+
+        def getheader(self, name, default=None):
+            return state["headers"].get(name, default)
+
+        def read1(self, maximum):
+            state["reads"] += 1
+            if not state["chunks"]:
+                return b""
+            block = state["chunks"].pop(0)
+            if len(block) > maximum:
+                state["chunks"].insert(0, block[maximum:])
+                block = block[:maximum]
+            return block
+
+    class Connection:
+        sock = None
+
+        def request(self, *args, **kwargs):
+            pass
+
+        def getresponse(self):
+            return Response()
+
+        def close(self):
+            state["closed"] = True
+
+    # Deterministic transport chunk boundaries exercise the real fetch decoder,
+    # parser, limits and finalization; real HTTP behavior is tested separately.
+    monkeypatch.setattr(browse, "OriginConnection", lambda *args, **kwargs: Connection())
+    return state
+
+
+@pytest.mark.parametrize("preformatted", [False, True])
+def test_streaming_matches_whole_listing_at_every_byte_boundary(chunks_origin, preformatted):
+    path = "/debian/pool/main/l/linux/"
+    link = '<a href="linux_1_amd64.deb">édition &amp; 安全</a>'
+    body = (
+        "<title>  Index of /debian/</title><h1>Index of /debian/</h1>"
+        + (
+            "<pre>" + link + " 2026-10-03 00:48 819\n</pre>"
+            if preformatted
+            else "<table><tr><td>"
+            + link
+            + "</td><td>2026-10-03 00:48</td><td>819</td></tr></table>"
+        )
+    ).encode()
+    chunks_origin["chunks"] = [body]
+    whole = browse.fetch(path)
+    assert len(whole) == 1
+    assert whole[0]["modified_label"] == "2026-10-03 00:48"
+    assert whole[0]["size_label"] == "819" and whole[0]["size_bytes"] == 819
+    for boundary in range(1, len(body)):
+        chunks_origin["chunks"] = [body[:boundary], body[boundary:]]
+        assert browse.fetch(path) == whole
+    chunks_origin["chunks"] = [body[pos : pos + 1] for pos in range(len(body))]
+    assert browse.fetch(path) == whole
+
+
+@pytest.mark.parametrize("suffix", [b"\xff", b"\xe5\xae"])
+def test_streaming_rejects_invalid_or_incomplete_utf8(chunks_origin, suffix):
+    chunks_origin["chunks"] = [index([]), suffix]
+    with pytest.raises(browse.BrowseError) as failure:
+        browse.fetch("/debian/pool/main/l/linux/")
+    assert failure.value.status == 502 and chunks_origin["closed"]
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_large_pool_filters_architectures_without_exceeding_retained_limit(server, declared):
+    response, requests = server
+    response["body"] = index(
+        [(f"linux_{number}_arm64.deb", "2026-10-03 00:48", "1M") for number in range(22000)]
+        + [("linux_1_amd64.deb", "2026-10-03 00:48", "819")]
+    )
+    assert browse.READ_LIMIT < len(response["body"]) < browse.POOL_READ_LIMIT
+    if declared:
+        response["headers"]["Content-Length"] = str(len(response["body"]))
+    result = browse.fetch("/debian/pool/main/l/linux/")
+    assert len(result) == 1 and result[0]["size_bytes"] == 819
+    assert requests == [("/debian/pool/main/l/linux/", None, None)]
+
+
+@pytest.mark.parametrize("path", ["/debian/", "/debian/dists/trixie/main/source/"])
+def test_nonpool_keeps_original_budget(path):
+    assert browse.upstream_limits(path) == (2 * 1024 * 1024, 10032)
+    assert browse.upstream_limits("/debian/pool/main/l/linux/") == (16 * 1024 * 1024, 65536)
+
+
+@pytest.mark.parametrize("declared", [False, True])
+def test_pool_oversize_rejected_with_and_without_content_length(server, monkeypatch, declared):
+    response, requests = server
+    monkeypatch.setattr(browse, "POOL_READ_LIMIT", 1024)
+    response["body"] = index([]) + b" " * 1024
+    if declared:
+        response["headers"]["Content-Length"] = str(len(response["body"]))
+    with pytest.raises(browse.BrowseError) as failure:
+        browse.fetch("/ubuntu/pool/main/l/linux/")
+    assert failure.value.status == 502 and len(requests) == 1
+
+
+@pytest.mark.parametrize("header", ["-1", "not-a-size", "9" * 5000])
+def test_invalid_content_length_is_safe_upstream_error(chunks_origin, header):
+    chunks_origin["headers"]["Content-Length"] = header
+    with pytest.raises(browse.BrowseError) as failure:
+        browse.fetch("/debian/pool/main/l/linux/")
+    assert failure.value.status == 502 and chunks_origin["reads"] == 0
+
+
+def test_raw_anchor_work_limit_counts_filtered_and_duplicate_entries(monkeypatch):
+    monkeypatch.setattr(browse, "POOL_ANCHOR_LIMIT", 3)
+    parser = browse.DirectoryParser("/debian/pool/main/l/linux/")
+    parser.feed(index([("linux_1_arm64.deb", "", "")] * 3).decode())
+    assert parser.anchors == 3 and not parser.items
+    with pytest.raises(browse.BrowseError):
+        parser.feed('<a href="linux_1_arm64.deb">ignored</a>')
+
+
+def test_retained_limit_is_independent_and_duplicates_do_not_consume_it(monkeypatch):
+    monkeypatch.setattr(browse, "ENTRY_LIMIT", 2)
+    parser = browse.DirectoryParser("/debian/pool/main/l/linux/")
+    parser.feed(
+        index(
+            [("linux_1_arm64.deb", "", "")] * 40
+            + [("linux_1_amd64.deb", "", "")] * 3
+            + [("linux_1_all.deb", "", "")]
+        ).decode()
+    )
+    assert len(parser.items) == 2 and parser.anchors == 44
+    with pytest.raises(browse.BrowseError):
+        parser.feed('<a href="linux_2_amd64.deb">third</a>')
+    assert len(parser.items) == 2
+
+
+def test_listing_limit_failure_never_returns_partial_api_success(server, db_path, monkeypatch):
+    response, _ = server
+    monkeypatch.setattr(browse, "ENTRY_LIMIT", 2)
+    response["body"] = index([(f"linux_{number}_amd64.deb", "", "") for number in range(3)])
+    with TestClient(create_app(Settings(db_path))) as client:
+        result = client.get("/api/v1/browse", params={"path": "/debian/pool/main/l/linux/"})
+    assert result.status_code == 502
+    assert "entries" not in result.json() and "total" not in result.json()
+
+
+@pytest.mark.parametrize("start", ['<a href="', "<!--", "<script>"])
+def test_unfinished_markup_is_bounded_across_small_feeds(start):
+    parser = browse.DirectoryParser("/debian/pool/main/l/linux/")
+    parser.feed(start)
+    with pytest.raises(browse.BrowseError) as failure:
+        for _ in range(80):
+            parser.feed("x" * 1024)
+    assert failure.value.status == 502
+    assert len(parser.rawdata) <= browse.PENDING_HTML_LIMIT + 1024
+    assert len(parser.heading) <= 256 and len(parser.metadata) <= 256
+
+
+def test_large_valid_text_does_not_fill_pending_or_heading_metadata_buffers():
+    parser = browse.DirectoryParser("/debian/pool/main/l/linux/")
+    parser.feed("<h1>Index of /debian/" + "x" * 100000 + "</h1>")
+    parser.feed('<pre><a href="linux_1_amd64.deb">one</a> 2026-10-03 00:48 137K ')
+    for _ in range(100):
+        parser.feed("extra " * 1000)
+    parser.feed("</pre>")
+    parser.close()
+    assert parser.is_index and len(parser.heading) == 256 and not parser.rawdata
+    item = next(iter(parser.items.values()))
+    assert item["size_label"] == "137K" and item["size_bytes"] is None
+    assert item["modified_label"] == "2026-10-03 00:48"
+
+
+def test_incomplete_entity_cannot_grow_parser_memory_without_a_bound():
+    parser = browse.DirectoryParser("/debian/pool/main/l/linux/")
+    parser.feed("&unfinished")
+    try:
+        for _ in range(80):
+            parser.feed("x" * 1024)
+            assert len(parser.rawdata) <= browse.PENDING_HTML_LIMIT
+    except browse.BrowseError as failure:
+        # Python HTMLParser versions differ in when invalid entities become
+        # text; either bounded consumption or explicit rejection is safe.
+        assert failure.status == 502
+        assert len(parser.rawdata) <= browse.PENDING_HTML_LIMIT + 1024
+
+
+def test_parse_time_counts_against_fetch_deadline(chunks_origin, monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(browse, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    original = browse.DirectoryParser.handle_data
+
+    def slow_parse(self, data):
+        original(self, data)
+        clock[0] += browse.DEADLINE
+
+    monkeypatch.setattr(browse.DirectoryParser, "handle_data", slow_parse)
+    chunks_origin["chunks"] = [index([]), b"more"]
+    with pytest.raises(browse.BrowseError) as failure:
+        browse.fetch("/debian/pool/main/l/linux/")
+    assert failure.value.status == 502 and chunks_origin["reads"] == 1
+    assert chunks_origin["closed"]
+
+
+def test_large_filtered_listing_paginates_from_one_bounded_cache(server, db_path):
+    response, requests = server
+    response["body"] = index(
+        [(f"linux_{number:05d}_amd64.deb", "2026-10-03 00:48", "137K") for number in range(8012)]
+    )
+    browser = browse.Browser()
+    path = "/ubuntu/pool/main/l/linux/"
+    try:
+        first = browse.listing(browser, Settings(db_path), path, 0, 200)
+        second = browse.listing(browser, Settings(db_path), path, 200, 200)
+        last = browse.listing(browser, Settings(db_path), path, 8000, 200)
+        assert first["total"] == second["total"] == last["total"] == 8012
+        assert first["has_more"] and second["has_more"] and not last["has_more"]
+        assert len(first["entries"]) == len(second["entries"]) == 200
+        assert len(last["entries"]) == 12
+        assert not {x["href"] for x in first["entries"]} & {x["href"] for x in second["entries"]}
+        assert first["observed_at"] == last["observed_at"] and len(requests) == 1
+        assert sum(item.bytes for item in browser.cache.values()) <= browse.CACHE_BYTES
+    finally:
+        browser.close()
+
+
 def test_fetch_deadline_and_concurrency_remain_bounded(monkeypatch):
     entered, release = Event(), Event()
     count = []
@@ -337,7 +565,7 @@ def test_fetch_deadline_and_concurrency_remain_bounded(monkeypatch):
     try:
         with ThreadPoolExecutor(2) as executor:
             first = executor.submit(browser.upstream, "/debian/")
-            second = executor.submit(browser.upstream, "/ubuntu/")
+            second = executor.submit(browser.upstream, "/ubuntu/pool/main/l/linux/")
             assert entered.wait(1)
             with pytest.raises(browse.BrowseError) as busy:
                 browser.upstream("/debian-security/")
