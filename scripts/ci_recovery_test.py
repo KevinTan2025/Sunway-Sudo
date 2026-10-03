@@ -355,6 +355,9 @@ class RecoveryRunnerBoundaryTests(unittest.TestCase):
             ):
                 guest = ci.Guest("A", root, base, key, "tcg")
             config = json.loads((guest.work / "user-data").read_text().split("\n", 1)[1])
+            # Explicitly override the image default: True rewrites /etc/hosts
+            # at every boot and removes the guest-managed HTTPS loopback pin.
+            self.assertIs(config["manage_etc_hosts"], False)
             # Cloud-init 25.1.4 requires >=1 item if ssh_genkeytypes is given;
             # provided ssh_keys already disables independent key generation.
             self.assertTrue("ssh_genkeytypes" not in config or len(config["ssh_genkeytypes"]) >= 1)

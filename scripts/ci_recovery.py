@@ -217,7 +217,9 @@ class Guest:
         )
         config = {
             "hostname": "sudo-recovery-" + name.lower(),
-            "manage_etc_hosts": True,
+            # Guest setup owns the loopback-only HTTPS pin. Cloud-init must not
+            # regenerate /etc/hosts and remove it on reboot or power recovery.
+            "manage_etc_hosts": False,
             "disable_root": False,
             "ssh_pwauth": False,
             "users": [
