@@ -197,21 +197,27 @@ class DirectoryParser(HTMLParser):
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise TimeoutError("Origin parse deadline exceeded")
 
+    def check_buffer(self):
+        # Recent HTMLParser versions defer feeds in a separate pending list
+        # before joining rawdata. Count both buffers, including before close.
+        buffered = len(self.rawdata) + getattr(self, "_pending_len", 0)
+        if buffered > PENDING_HTML_LIMIT:
+            raise BrowseError(502, "Official upstream directory markup exceeds the parsing limit")
+
     def feed(self, data):
-        # HTMLParser retains unfinished tags/entities/comments in rawdata.
         # Small feeds bound temporary growth as well as retained parser state.
         for offset in range(0, len(data), PARSE_CHUNK_SIZE):
             self.check_deadline()
+            self.check_buffer()
             super().feed(data[offset : offset + PARSE_CHUNK_SIZE])
-            if len(self.rawdata) > PENDING_HTML_LIMIT:
-                raise BrowseError(
-                    502, "Official upstream directory markup exceeds the parsing limit"
-                )
+            self.check_buffer()
             self.check_deadline()
 
     def close(self):
         self.check_deadline()
+        self.check_buffer()
         super().close()
+        self.check_buffer()
         self.check_deadline()
 
     def finish(self):

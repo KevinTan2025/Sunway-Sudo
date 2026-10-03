@@ -476,9 +476,27 @@ def test_unfinished_markup_is_bounded_across_small_feeds(start):
     with pytest.raises(browse.BrowseError) as failure:
         for _ in range(80):
             parser.feed("x" * 1024)
+            # Count actual fragments independently of HTMLParser's counter.
+            buffered = len(parser.rawdata) + sum(map(len, getattr(parser, "_pending", ())))
+            assert buffered <= browse.PENDING_HTML_LIMIT
     assert failure.value.status == 502
-    assert len(parser.rawdata) <= browse.PENDING_HTML_LIMIT + 1024
+    buffered = len(parser.rawdata) + sum(map(len, getattr(parser, "_pending", ())))
+    assert browse.PENDING_HTML_LIMIT < buffered <= browse.PENDING_HTML_LIMIT + 1024
     assert len(parser.heading) <= 256 and len(parser.metadata) <= 256
+
+
+@pytest.mark.parametrize("start", [b'<a href="', b"<!--", b"<script>"])
+def test_excessive_unfinished_markup_never_returns_partial_listing(server, db_path, start):
+    response, _ = server
+    response["body"] = (
+        index([("linux_1_amd64.deb", "2026-10-03 00:48", "819")])
+        + start
+        + b"x" * (browse.PENDING_HTML_LIMIT + 2 * browse.PARSE_CHUNK_SIZE)
+    )
+    with TestClient(create_app(Settings(db_path))) as client:
+        result = client.get("/api/v1/browse", params={"path": "/debian/pool/main/l/linux/"})
+    assert result.status_code == 502
+    assert "entries" not in result.json() and "total" not in result.json()
 
 
 def test_large_valid_text_does_not_fill_pending_or_heading_metadata_buffers():
@@ -501,12 +519,14 @@ def test_incomplete_entity_cannot_grow_parser_memory_without_a_bound():
     try:
         for _ in range(80):
             parser.feed("x" * 1024)
-            assert len(parser.rawdata) <= browse.PENDING_HTML_LIMIT
+            buffered = len(parser.rawdata) + sum(map(len, getattr(parser, "_pending", ())))
+            assert buffered <= browse.PENDING_HTML_LIMIT
     except browse.BrowseError as failure:
         # Python HTMLParser versions differ in when invalid entities become
         # text; either bounded consumption or explicit rejection is safe.
         assert failure.status == 502
-        assert len(parser.rawdata) <= browse.PENDING_HTML_LIMIT + 1024
+        buffered = len(parser.rawdata) + sum(map(len, getattr(parser, "_pending", ())))
+        assert buffered <= browse.PENDING_HTML_LIMIT + 1024
 
 
 def test_parse_time_counts_against_fetch_deadline(chunks_origin, monkeypatch):
