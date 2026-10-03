@@ -16,6 +16,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import ssl
 import subprocess
 import time
 import tomllib
@@ -690,6 +691,13 @@ def main():
             if isinstance(error, recovery.RecoveryError)
             else "platform_validation_failed"
         )
+        if isinstance(error, urllib.error.URLError) and isinstance(
+            error.reason, ssl.SSLCertVerificationError
+        ):
+            code = getattr(error.reason, "verify_code", None)
+            reason = "tls_certificate_verification_failed"
+            if type(code) is int and 0 <= code <= 9999:
+                reason += "_" + str(code)
         frames = traceback.extract_tb(error.__traceback__)
         local = [frame for frame in frames if frame.filename == __file__]
         print(

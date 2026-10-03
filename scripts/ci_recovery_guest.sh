@@ -77,11 +77,18 @@ PY
     ci_phase=temporary_tls
     # New per-guest CA/certificate. No ACME calls, public DNS or old TLS keys.
     install -d -m 0700 "$base/tls"
+    # Python 3.13+ verifies X.509 strictly: do not rely on distro CA defaults.
     openssl req -x509 -newkey rsa:2048 -nodes -keyout "$base/tls/ca.key" \
-        -out "$base/tls/ca.pem" -days 2 -subj '/CN=SUDO disposable recovery CI CA' >/dev/null 2>&1
+        -out "$base/tls/ca.pem" -days 2 -subj '/CN=SUDO disposable recovery CI CA' \
+        -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' \
+        -addext 'keyUsage=critical,keyCertSign,cRLSign' \
+        -addext 'subjectKeyIdentifier=hash' >/dev/null 2>&1
     openssl req -newkey rsa:2048 -nodes -keyout "$base/tls/server.key" \
         -out "$base/tls/server.csr" -subj '/CN=dev.sudo.kevin.moe' >/dev/null 2>&1
-    printf 'subjectAltName=DNS:dev.sudo.kevin.moe\nextendedKeyUsage=serverAuth\n' > "$base/tls/extensions"
+    printf '%s\n' 'basicConstraints=critical,CA:FALSE' \
+        'keyUsage=critical,digitalSignature,keyEncipherment' \
+        'subjectAltName=DNS:dev.sudo.kevin.moe' 'extendedKeyUsage=serverAuth' \
+        'subjectKeyIdentifier=hash' 'authorityKeyIdentifier=keyid,issuer' > "$base/tls/extensions"
     openssl x509 -req -in "$base/tls/server.csr" -CA "$base/tls/ca.pem" -CAkey "$base/tls/ca.key" \
         -CAcreateserial -out "$base/tls/server.pem" -days 2 -extfile "$base/tls/extensions" >/dev/null 2>&1
     install -d -m 0755 /etc/letsencrypt/live/dev.sudo.kevin.moe /etc/nginx/sudo-routes
