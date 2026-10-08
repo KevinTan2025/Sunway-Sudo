@@ -1,7 +1,9 @@
 import importlib.util
 import json
-from pathlib import Path
+import shutil
+import subprocess
 import zipfile
+from pathlib import Path
 
 import pytest
 
@@ -61,6 +63,8 @@ def test_preserves_text_without_exporting_build_machine_paths(tmp_path):
     assert str(tmp_path) not in text
     assert "npm: example 1.0.0" in text and "pypi: example 1.0.0" in text
     assert "does not assign a license" in text
+    assert "THIRD_PARTY_NOTICES - deployment component register" in text
+    assert "Role:" in text and "Source:" in text
 
 
 def test_rejects_inventory_outside_installed_modules(tmp_path):
@@ -86,3 +90,137 @@ def test_changed_package_identity_is_rejected(tmp_path):
     (package / "package.json").write_text('{"name":"other","version":"1.0.0"}')
     with pytest.raises(ValueError, match="does not match"):
         notices.frontend_notices(inventory, modules)
+
+
+def test_runtime_register_distinguishes_pins_from_installed_inventory():
+    entries = {entry["name"]: entry for entry in notices.runtime_components()}
+    required = {
+        "Nginx",
+        "Apt-Cacher NG",
+        "tunasync",
+        "Prometheus",
+        "Grafana OSS",
+        "Prometheus Node Exporter",
+        "rsync",
+        "WireGuard tools",
+        "Linux WireGuard module",
+    }
+    assert required <= entries.keys()
+    for entry in entries.values():
+        assert set(entry) == {
+            "name",
+            "inventory_key",
+            "role",
+            "source",
+            "version",
+            "license",
+            "license_source",
+            "installed_license",
+        }
+        assert all(isinstance(value, str) and value for value in entry.values())
+        assert entry["source"].startswith("https://")
+        assert entry["license_source"].startswith("https://")
+    assert "Source pin v0.10.0" in entries["tunasync"]["version"]
+    assert (
+        "a0fd99e18b9b04c1b30e610d24915ab3a1d5cfdb669358659a7719815e651411"
+        in entries["tunasync"]["version"]
+    )
+    assert "Source package pin 13.2.3" in entries["Grafana OSS"]["version"]
+    for name in required - {"tunasync", "Grafana OSS", "Linux WireGuard module"}:
+        assert entries[name]["version"].startswith(
+            "OS-managed; exact installed identity: dpkg-query"
+        )
+    text = notices.runtime_notice()
+    assert "do not assert a host's installed version" in text
+    assert "This product includes software developed by Eduard Bloch." in text
+    assert "corresponding source" in text and "modified network-facing versions" in text
+
+
+@pytest.mark.parametrize(
+    "filename,old,new",
+    [
+        ("install-iso-tools.sh", "/v0.10.0/", "/v0.11.0/"),
+        ("observability-bootstrap.sh", "grafana_version=13.2.3", "grafana_version=14.0.0"),
+    ],
+)
+def test_changed_runtime_pins_need_an_explicit_license_review(tmp_path, filename, old, new):
+    for name in ("install-iso-tools.sh", "observability-bootstrap.sh"):
+        shutil.copyfile(notices.DEPLOY / name, tmp_path / name)
+    path = tmp_path / filename
+    text = path.read_text()
+    assert old in text
+    path.write_text(text.replace(old, new))
+    with pytest.raises(ValueError, match="pins changed"):
+        notices.runtime_components(tmp_path)
+
+
+def observed_inventory():
+    return {
+        "schema": 1,
+        "collected_utc": "2026-10-08T09:00:00+00:00",
+        "versions": {
+            entry["inventory_key"]: "0.10.0"
+            if entry["name"] == "tunasync"
+            else "13.2.3"
+            if entry["name"] == "Grafana OSS"
+            else "1.0-test"
+            for entry in notices.runtime_components()
+        },
+        "license_material_sha256": {},
+    }
+
+
+def test_observed_inventory_is_displayed_separately_from_source_pins():
+    observed = observed_inventory()
+    observed["versions"]["nginx"] = "1.22.1-9+deb12u3"
+    text = notices.runtime_notice(observed=observed)
+    assert "Installed version: 1.22.1-9+deb12u3" in text
+    assert "Source pin v0.10.0" in text
+    assert "observed values from that host" in text
+    assert "Installed version:" not in notices.runtime_notice()
+    del observed["versions"]["rsync"]
+    with pytest.raises(ValueError, match="incomplete"):
+        notices.runtime_notice(observed=observed)
+
+
+def test_installed_inventory_reads_only_target_identities(monkeypatch):
+    observed = observed_inventory()
+    calls = []
+
+    def run(arguments, **options):
+        calls.append(arguments)
+        assert options["capture_output"] and options["timeout"] <= 15
+        if arguments[0].endswith("dpkg-query"):
+            assert arguments[:3] == [
+                "/usr/bin/dpkg-query",
+                "-W",
+                "-f=${Package}\t${Version}\t${db:Status-Status}\n",
+            ]
+            return subprocess.CompletedProcess(
+                arguments,
+                0,
+                stdout="".join(
+                    f"{package}\t{observed['versions'][package]}\tinstalled\n"
+                    for package in arguments[3:]
+                ),
+            )
+        assert arguments == ["/usr/local/bin/tunasync", "--version"]
+        return subprocess.CompletedProcess(arguments, 0, stdout="Version: v0.10.0\n")
+
+    monkeypatch.setattr(notices.sys, "platform", "linux")
+    monkeypatch.setattr(notices.platform, "release", lambda: "6.1.0-test-amd64")
+    monkeypatch.setattr(notices.platform, "python_version", lambda: "3.13.8")
+    monkeypatch.setattr(notices.subprocess, "run", run)
+    inventory = notices.installed_runtime_inventory()
+    assert len(calls) == 2
+    assert inventory["versions"]["tunasync"] == "0.10.0"
+    assert inventory["versions"]["grafana"] == "13.2.3"
+    assert "Python " in inventory["versions"]["python-sqlite"]
+    assert inventory["versions"]["linux-kernel"] == notices.platform.release()
+
+
+def test_wrong_installed_pin_cannot_be_relabelled_as_an_observed_match():
+    observed = observed_inventory()
+    observed["versions"]["tunasync"] = "0.11.0"
+    with pytest.raises(ValueError, match="do not match"):
+        notices.runtime_notice(observed=observed)
