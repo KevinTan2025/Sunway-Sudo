@@ -226,7 +226,13 @@ def test_snapshot_is_bounded_read_only_status_without_response_bodies(monkeypatc
     monkeypatch.setattr(platform, "request", request)
     snapshot = platform.monitoring_failure_snapshot()
     assert units == [
-        ["systemctl", "show", unit, "--property=ActiveState,SubState,Result,ExecMainStatus"]
+        [
+            "systemctl",
+            "show",
+            unit,
+            "--property=ActiveState,SubState,Result,ExecMainStatus,NRestarts,"
+            "ExecMainStartTimestampMonotonic,MemoryCurrent,MemoryPeak,ControlGroup",
+        ]
         for unit in platform.MONITORING
     ]
     assert urls == [
@@ -245,3 +251,50 @@ def test_snapshot_is_bounded_read_only_status_without_response_bodies(monkeypatc
         "grafana": {"endpoint": "grafana", "error_type": "ConnectionRefusedError", "errno": 111},
     }
     assert "private-secret" not in json.dumps(snapshot)
+
+
+def test_resident_readiness_counts_survive_guest_runner_boundary_without_shell_round_claim(
+    monkeypatch,
+):
+    summary = {
+        "result": "failed",
+        "reason": "deadline_exhausted",
+        "deadline_seconds": 180,
+        "attempts": {"prometheus": 87, "node-exporter": 87, "grafana": 87},
+        "last": {
+            "prometheus": {"http_status": 200, "reason": "ready"},
+            "node-exporter": {"http_status": 200, "reason": "ready"},
+            "grafana": {"reason": "connection_refused", "errno": 111, "body": "private-secret"},
+        },
+        "ready": ["prometheus", "node-exporter"],
+        "pending": ["grafana"],
+        "stderr": "private-secret",
+    }
+    monkeypatch.setattr(platform, "monitoring_failure_snapshot", lambda: {})
+    stdout = b"private-secret\nSUDO_OBSERVABILITY_READINESS " + json.dumps(summary).encode() + b"\n"
+    stderr = b"SUDO_OBSERVABILITY_DIAGNOSTIC phase=http_readiness attempt=0 exit=1\n"
+    error = platform.MonitoringActivationFailure(stderr, exit_code=1, stdout=stdout)
+    assert error.bootstrap["attempt"] == 0
+    assert error.bootstrap["readiness_method"] == "resident_deadline"
+    assert error.activation_readiness["attempts"] == {name: 87 for name in summary["attempts"]}
+    evidence = runner.safe_guest_diagnostic(
+        json.dumps(
+            {
+                "result": "failed",
+                "reason": str(error),
+                "bootstrap": error.bootstrap,
+                "activation_readiness": error.activation_readiness,
+            }
+        ).encode(),
+        b"",
+    )
+    assert evidence["guest_activation_readiness"] == error.activation_readiness
+    assert evidence["guest_bootstrap"]["readiness_method"] == "resident_deadline"
+    assert "private-secret" not in json.dumps(evidence)
+    for invalid in (stdout + stdout, b"SUDO_OBSERVABILITY_READINESS {bad}\n", stdout + b"x" * 8192):
+        assert (
+            platform.MonitoringActivationFailure(
+                stderr, exit_code=1, stdout=invalid
+            ).activation_readiness
+            == {}
+        )

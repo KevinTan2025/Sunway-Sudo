@@ -75,13 +75,10 @@ activate_observability() {
     activation_phase=service_start
     systemctl enable --now "${units[@]}"
     activation_phase=http_readiness
-    ready=0
-    for attempt in {1..45}; do
-        activation_attempt=$attempt
-        if curl -fsS --max-time 2 http://127.0.0.1:9090/-/ready >/dev/null && curl -fsS --max-time 2 http://127.0.0.1:9100/metrics >/dev/null && curl -fsS --max-time 2 -H 'Host: localhost:3000' http://127.0.0.1:3000/api/health >/dev/null; then ready=1; break; fi
-        sleep 1
-    done
-    [[ $ready == 1 ]] || die 'Monitoring services did not become ready; inspect their journals.'
+    # Zero means no shell retry loop; the resident helper reports actual counts
+    # separately for each endpoint within its common 180-second deadline.
+    activation_attempt=0
+    python3 "$script_dir/observability_readiness.py"
     activation_phase=listeners
     python3 - <<'PY'
 import subprocess

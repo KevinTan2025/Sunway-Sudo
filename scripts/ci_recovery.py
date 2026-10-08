@@ -27,6 +27,9 @@ import tempfile
 import time
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+from observability_readiness import safe_summary as safe_activation_readiness
+
 IMAGE_BUILD = "20261001-2618"
 IMAGE_URL = (
     "https://cloud.debian.org/images/cloud/trixie/"
@@ -173,6 +176,26 @@ def safe_readiness_diagnostic(value):
                 and 0 <= int(code) <= 255
             ):
                 selected["ExecMainStatus"] = code
+            restarts = fields.get("NRestarts")
+            if (
+                isinstance(restarts, str)
+                and re.fullmatch(r"[0-9]{1,7}", restarts)
+                and int(restarts) <= 1000000
+            ):
+                selected["NRestarts"] = restarts
+            for field, limit in (
+                ("MemoryCurrent", 64 * 1024**3),
+                ("MemoryPeak", 64 * 1024**3),
+                ("ExecMainStartAgeSeconds", 365 * 86400),
+            ):
+                if type(fields.get(field)) is int and 0 <= fields[field] <= limit:
+                    selected[field] = fields[field]
+            events = fields.get("memory_events")
+            if isinstance(events, dict) and all(
+                type(events.get(field)) is int and 0 <= events[field] <= 1000000
+                for field in ("oom", "oom_kill")
+            ):
+                selected["memory_events"] = {field: events[field] for field in ("oom", "oom_kill")}
             result["units"][name] = selected
     return result
 
@@ -191,6 +214,8 @@ def safe_bootstrap_diagnostic(value):
         "snapshot_after_failure": True,
         "http_status_only": True,
     }
+    if value.get("readiness_method") == "resident_deadline":
+        result["readiness_method"] = "resident_deadline"
     if type(value.get("exit_code")) is int and 1 <= value["exit_code"] <= 255:
         result["exit_code"] = value["exit_code"]
     if (
@@ -262,6 +287,9 @@ def safe_guest_diagnostic(stdout, stderr):
                 bootstrap = safe_bootstrap_diagnostic(value.get("bootstrap"))
                 if bootstrap:
                     diagnostic["guest_bootstrap"] = bootstrap
+                activation = safe_activation_readiness(value.get("activation_readiness"))
+                if activation:
+                    diagnostic["guest_activation_readiness"] = activation
                 storage = value.get("storage")
                 if isinstance(storage, dict) and storage.get("image") in ("iso", "apt", "metrics"):
                     fields = ("expected_bytes", "logical_bytes", "allocated_bytes")
@@ -323,7 +351,29 @@ def safe_qemu_diagnostic(stderr):
     lowered = stderr[:65536].lower()
     for pattern, reason in patterns:
         if pattern in lowered:
-            return {"qemu_reason": reason}
+            diagnostic = {"qemu_reason": reason}
+            if reason == "kvm_initialization_failed":
+                categories = {
+                    b"permission denied": "permission_denied",
+                    b"operation not permitted": "operation_not_permitted",
+                    b"device or resource busy": "device_busy",
+                    b"invalid argument": "invalid_argument",
+                    b"operation not supported": "not_supported",
+                    b"not supported": "not_supported",
+                }
+                lines = lowered.split(b"\n")
+                # A capped read may end mid-message; never classify its tail.
+                if len(lowered) == 65536:
+                    lines.pop()
+                for line in lines:
+                    line = line.removesuffix(b"\r").removeprefix(b"qemu-system-x86_64: ")
+                    prefix = b"failed to initialize kvm: "
+                    if line.startswith(prefix):
+                        category = categories.get(line[len(prefix) :])
+                        if category:
+                            diagnostic["qemu_kvm_category"] = category
+                            break
+            return diagnostic
     return {"qemu_reason": "unclassified_startup_error"}
 
 

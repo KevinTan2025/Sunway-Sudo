@@ -18,6 +18,7 @@ import socket
 import sqlite3
 import ssl
 import subprocess
+import sys
 import time
 import tomllib
 import traceback
@@ -26,6 +27,9 @@ import urllib.parse
 import urllib.request
 
 import recovery_bundle as recovery
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+from observability_readiness import safe_summary as safe_activation_readiness
 
 BASE = Path("/root/recovery-ci")
 SOURCE = BASE / "source"
@@ -94,7 +98,7 @@ class MonitoringReadinessFailure(recovery.RecoveryError):
 
 
 class MonitoringActivationFailure(recovery.RecoveryError):
-    def __init__(self, stderr, *, exit_code=None, timed_out=False):
+    def __init__(self, stderr, *, exit_code=None, timed_out=False, stdout=None):
         super().__init__("platform_observability_activate_failed")
         self.bootstrap = {
             "outcome": "timeout" if timed_out else "nonzero_exit",
@@ -121,6 +125,20 @@ class MonitoringActivationFailure(recovery.RecoveryError):
                     and not timed_out
                 ):
                     self.bootstrap.update(phase=phase.decode(), attempt=int(attempt))
+        self.activation_readiness = {}
+        if isinstance(stdout, bytes):
+            summaries = re.findall(
+                rb"^SUDO_OBSERVABILITY_READINESS (\{[^\r\n]{1,4096}\})$",
+                stdout[-8192:],
+                re.MULTILINE,
+            )
+            if len(summaries) == 1:
+                try:
+                    self.activation_readiness = safe_activation_readiness(json.loads(summaries[0]))
+                except (ValueError, UnicodeError):
+                    pass
+        if self.activation_readiness:
+            self.bootstrap["readiness_method"] = "resident_deadline"
         try:
             self.readiness = monitoring_failure_snapshot()
         except Exception:
@@ -158,9 +176,13 @@ def profile_script(name, mode, commit, timeout=1800):
         try:
             result = subprocess.run(arguments, capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired as error:
-            raise MonitoringActivationFailure(error.stderr, timed_out=True) from None
+            raise MonitoringActivationFailure(
+                error.stderr, timed_out=True, stdout=error.stdout
+            ) from None
         if result.returncode:
-            raise MonitoringActivationFailure(result.stderr, exit_code=result.returncode)
+            raise MonitoringActivationFailure(
+                result.stderr, exit_code=result.returncode, stdout=result.stdout
+            )
     else:
         run(
             arguments,
@@ -300,6 +322,50 @@ def request(url, *, authenticated=False, monitoring=False, headers=None, timeout
 
 def monitoring_failure_snapshot():
     """Observe fixed local services once after failure; never repair or read bodies."""
+
+    def memory_events(name, group):
+        if group != "/system.slice/" + name:
+            return {}
+        descriptors = []
+        try:
+            import stat
+
+            directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            descriptor = os.open("/", directory_flags)
+            descriptors.append(descriptor)
+            for component in ("sys", "fs", "cgroup", "system.slice", name):
+                descriptor = os.open(component, directory_flags, dir_fd=descriptor)
+                descriptors.append(descriptor)
+            descriptor = os.open(
+                "memory.events",
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                dir_fd=descriptor,
+            )
+            descriptors.append(descriptor)
+            if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                return {}
+            data = os.read(descriptor, 4097)
+            if len(data) > 4096:
+                return {}
+            counts = {}
+            for row in data.splitlines():
+                field, _, value = row.partition(b" ")
+                if field not in (b"oom", b"oom_kill"):
+                    continue
+                key = field.decode("ascii")
+                if key in counts or not re.fullmatch(rb"[0-9]{1,7}", value) or int(value) > 1000000:
+                    return {}
+                counts[key] = int(value)
+            return counts if set(counts) == {"oom", "oom_kill"} else {}
+        except (OSError, ValueError, AttributeError):
+            return {}
+        finally:
+            for descriptor in reversed(descriptors):
+                try:
+                    os.close(descriptor)
+                except OSError:
+                    pass
+
     evidence = {"attempts": {}, "last": {}, "units": {}}
     enums = {
         "ActiveState": {
@@ -347,7 +413,8 @@ def monitoring_failure_snapshot():
                     "systemctl",
                     "show",
                     name,
-                    "--property=ActiveState,SubState,Result,ExecMainStatus",
+                    "--property=ActiveState,SubState,Result,ExecMainStatus,NRestarts,"
+                    "ExecMainStartTimestampMonotonic,MemoryCurrent,MemoryPeak,ControlGroup",
                 ],
                 capture_output=True,
                 text=True,
@@ -355,9 +422,18 @@ def monitoring_failure_snapshot():
             )
             fields["query_result"] = "ok" if result.returncode == 0 else "nonzero_exit"
             if result.returncode == 0:
-                for row in result.stdout[:4096].splitlines():
-                    field, separator, value = row.partition("=")
-                    if separator and field in enums and value in enums[field]:
+                rows = result.stdout[:4096].split("\n")
+                if len(result.stdout) >= 4096:
+                    rows.pop()  # Do not interpret a possibly truncated property.
+                properties = {}
+                for row in rows:
+                    field, separator, value = row.removesuffix("\r").partition("=")
+                    if separator:
+                        properties[field] = value if field not in properties else None
+                for field, value in properties.items():
+                    if not isinstance(value, str):
+                        continue
+                    if field in enums and value in enums[field]:
                         fields[field] = value
                     elif (
                         field == "ExecMainStatus"
@@ -365,6 +441,28 @@ def monitoring_failure_snapshot():
                         and int(value) <= 255
                     ):
                         fields[field] = value
+                    elif (
+                        field == "NRestarts"
+                        and re.fullmatch(r"[0-9]{1,7}", value)
+                        and int(value) <= 1000000
+                    ):
+                        fields[field] = value
+                    elif (
+                        field in {"MemoryCurrent", "MemoryPeak"}
+                        and re.fullmatch(r"[0-9]{1,11}", value)
+                        and int(value) <= 64 * GIB
+                    ):
+                        fields[field] = int(value)
+                started = properties.get("ExecMainStartTimestampMonotonic")
+                if isinstance(started, str) and re.fullmatch(r"[0-9]{1,20}", started):
+                    now = time.monotonic_ns() // 1000
+                    if 0 < int(started) <= now:
+                        age = (now - int(started)) // 1000000
+                        if age <= 365 * 86400:
+                            fields["ExecMainStartAgeSeconds"] = age
+                counts = memory_events(name, properties.get("ControlGroup"))
+                if counts:
+                    fields["memory_events"] = counts
         except subprocess.TimeoutExpired:
             fields["query_result"] = "timeout"
         except Exception:
@@ -984,6 +1082,12 @@ def main():
                     **(
                         {"bootstrap": error.bootstrap}
                         if isinstance(error, MonitoringActivationFailure)
+                        else {}
+                    ),
+                    **(
+                        {"activation_readiness": error.activation_readiness}
+                        if isinstance(error, MonitoringActivationFailure)
+                        and error.activation_readiness
                         else {}
                     ),
                 }
