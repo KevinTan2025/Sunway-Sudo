@@ -173,6 +173,8 @@ def confirmation(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(management, "firewall_boundary", lambda: events.append("firewall"))
     monkeypatch.setattr(management, "effective_policy", lambda: events.append("effective-policy"))
+    monkeypatch.setattr(management, "write", lambda path, content, mode: path.write_text(content))
+    monkeypatch.setattr(management, "sync_state", lambda: events.append("durable-confirmation"))
 
     @contextmanager
     def lock():
@@ -190,32 +192,63 @@ def confirmation(monkeypatch, tmp_path):
     return events, tmp_path
 
 
-def test_confirmation_cancels_a_waiting_rollback_before_committing(confirmation):
+def test_confirmation_atomically_commits_before_cancelling_a_waiting_rollback(confirmation):
     events, directory = confirmation
     assert management.confirm({}) == {"ssh_restricted": True, "confirmed": True}
     assert not (directory / "pending").exists()
+    assert json.loads((directory / "confirmed").read_text())["nonce"] == "current"
     assert events[0] == "lock" and events[-1] == "unlock"
     timer = events.index(("systemctl", "stop", "sudo-management-rollback.timer"))
     service = events.index(("systemctl", "stop", "sudo-management-rollback.service"))
-    assert events.index("external-probes") < timer < service < events.index("unlock")
+    assert (
+        events.index("external-probes")
+        < events.index("durable-confirmation")
+        < timer
+        < service
+        < events.index("unlock")
+    )
 
 
-def test_confirmation_failure_after_stopping_timer_restores_public_access(
-    confirmation, monkeypatch
+@pytest.mark.parametrize(
+    "error",
+    [management.ManagementError("test_service_failure"), KeyboardInterrupt(), SystemExit(143)],
+)
+def test_confirmation_cancellation_after_atomic_commit_retains_verified_access(
+    confirmation, monkeypatch, error
 ):
     events, directory = confirmation
 
     def run(args):
         if "--property=LoadState" in args:
-            raise management.ManagementError("test_service_failure")
+            raise error
         return ""
 
     monkeypatch.setattr(management, "run", run)
+    with pytest.raises(type(error)):
+        management.confirm({})
+    assert not (directory / "pending").exists()
+    assert (directory / "confirmed").exists()
+    assert (directory / "policy").read_text() == management.ssh_policy()
+    assert management.rollback_locked() is False
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt(), SystemExit(143)])
+def test_cancellation_before_atomic_commit_keeps_pending_or_rolls_back_under_lock(
+    confirmation, monkeypatch, error
+):
+    events, directory = confirmation
+
+    def interrupted(*args):
+        raise error
+
+    monkeypatch.setattr(management.os, "replace", interrupted)
     monkeypatch.setattr(management, "rollback_locked", lambda: events.append("rollback-under-lock"))
-    with pytest.raises(management.ManagementError, match="test_service_failure"):
+    with pytest.raises(type(error)):
         management.confirm({})
     assert "rollback-under-lock" in events
     assert (directory / "pending").exists()
+    assert not (directory / "confirmed").exists()
+    assert not any(isinstance(event, tuple) and "stop" in event for event in events)
 
 
 def test_a_preexisting_private_session_cannot_cancel_rollback(confirmation, monkeypatch):
