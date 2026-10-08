@@ -37,7 +37,7 @@ done
 ((EUID == 0)) || die 'Run this script as root.'
 [[ -n "$admin_key_file" && -f "$admin_key_file" ]] || die 'Provide an existing public key file.'
 for command in install getent id useradd usermod groupadd gpasswd chown chmod cp date flock \
-    stat readlink mktemp grep cut rm ln cat ssh-keygen visudo nginx logrotate systemctl; do
+    stat readlink mktemp grep cut rm ln cat ssh-keygen visudo nginx logrotate systemctl setfacl; do
     command -v "$command" >/dev/null 2>&1 || die "Required command is missing: $command"
 done
 
@@ -305,6 +305,8 @@ cat >/etc/logrotate.d/sudo-development <<'LOGROTATE'
 LOGROTATE
 chmod 0644 /etc/logrotate.d/sudo-development
 install -d -m 0750 -o root -g adm /var/log/sudo-development
+# Workers reopen their own logs after rotation; directory listing stays private.
+setfacl --no-mask -m u:www-data:--x /var/log/sudo-development
 for log_file in /var/log/sudo-development/access.log; do
     [[ ! -L "$log_file" ]] || die "Refusing a symbolic link at $log_file"
     if [[ ! -e "$log_file" ]]; then

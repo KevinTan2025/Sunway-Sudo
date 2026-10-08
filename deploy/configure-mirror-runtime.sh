@@ -19,6 +19,7 @@ source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 guard=(--profile "$profile")
 [[ -z $commit ]] || guard+=(--commit "$commit")
 profile_json=$(python3 "$source_dir/runtime_profile.py" "${guard[@]}")
+command -v setfacl >/dev/null || die 'Missing prerequisite: setfacl (install the acl package).'
 size=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["iso_size_bytes"])' "$profile_json")
 [[ -f /etc/sudo-mirror/app.env && ! -L /etc/sudo-mirror/app.env ]] || die 'Configure the application environment before mirror storage.'
 exec 9>/run/lock/sudo-mirror-runtime.lock
@@ -61,7 +62,7 @@ for suffix in timer service; do
 done
 image_dir=/var/lib/sudo-storage
 image=$image_dir/iso.ext4
-for path in "$image_dir" "$image" /srv/mirror /srv/mirror/staging /srv/mirror/published; do
+for path in "$image_dir" "$image" /srv/mirror /srv/mirror/staging /srv/mirror/published /var/log/sudo-downloads; do
     [[ ! -L $path ]] || die "Refusing storage symlink: $path"
 done
 install -d -m 0700 -o root -g root "$image_dir"
@@ -140,6 +141,8 @@ fi
 test -s /usr/share/keyrings/debian-role-keys.pgp || die 'Install the Debian-signed debian-keyring package first.'
 test -x /usr/local/bin/tunasync || die 'Install the pinned tunasync binary first.'
 install -d -m 2750 -o root -g sudo-app /var/log/sudo-downloads
+# Grant log reopening without adding workers to the log-reader group.
+setfacl --no-mask -m u:www-data:--x /var/log/sudo-downloads
 if [[ ! -e /var/log/sudo-downloads/iso.log ]]; then install -m 0640 -o www-data -g sudo-app /dev/null /var/log/sudo-downloads/iso.log; fi
 [[ ! -L /var/log/sudo-downloads/iso.log ]] || die 'Unexpected download log symlink.'
 for name in "${names[@]}"; do

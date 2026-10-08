@@ -6,7 +6,7 @@ ip -4 -o addr show scope global | grep -Fq ' 45.77.174.139/'
 [[ $(dpkg --print-architecture) == amd64 ]]
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install --no-install-recommends -y debian-keyring ubuntu-keyring gpgv curl rsync
+apt-get install --no-install-recommends -y debian-keyring ubuntu-keyring gpgv curl rsync acl
 test -s /usr/share/keyrings/debian-role-keys.pgp
 temporary=$(mktemp -d /var/tmp/sudo-iso-tools.XXXXXX)
 trap 'rm -f -- "$temporary/archive.tar.gz" "$temporary/tunasync"; rmdir -- "$temporary"' EXIT

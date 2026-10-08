@@ -154,7 +154,7 @@ PY
     apt-get update -qq
     apt-get install -y --no-install-recommends python3-venv nginx apache2-utils age \
         curl openssl gpg gpg-agent gpgv logrotate sudo e2fsprogs util-linux ca-certificates \
-        apt-cacher-ng debian-keyring ubuntu-keyring wireguard-tools rsync
+        apt-cacher-ng debian-keyring ubuntu-keyring wireguard-tools rsync acl
     apt-get clean
     ci_phase=temporary_authentication
     python3 - <<'PY'
