@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from contextlib import closing
+import argparse
 import hashlib
 import json
 import os
@@ -26,6 +27,44 @@ WORK = Path("/var/lib/sudo-deploy")
 CURRENT = BASE / "current"
 MAX_ARCHIVE = 128 * 1024**2
 MAX_EXPANDED = 256 * 1024**2
+
+
+def validate_install_host(profile: str) -> None:
+    """Load the host guard from the root-owned installer directory, never PYTHONPATH."""
+    source = Path(__file__).absolute()
+    installed = Path("/usr/local/sbin/sudo-deploy-release").absolute()
+    if source == installed:
+        if profile != "mirror-development":
+            raise ValueError("installed_target_profile_is_fixed")
+    elif source.name != "deploy_release.py" or source.parent.name != "deploy":
+        raise ValueError("unexpected_installer_location")
+    guard = source.parent / "runtime_profile.py"
+    for directory in (guard.parent, *guard.parent.parents):
+        metadata = directory.lstat()
+        if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != 0 or metadata.st_mode & 0o022:
+            raise ValueError("unsafe_host_guard_directory")
+    original = guard.lstat()
+    if not stat.S_ISREG(original.st_mode):
+        raise ValueError("unsafe_host_guard_file")
+    descriptor = os.open(guard, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        metadata = os.fstat(stream.fileno())
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_nlink != 1
+            or metadata.st_uid != 0
+            or metadata.st_mode & 0o022
+            or metadata.st_size > 65536
+        ):
+            raise ValueError("unsafe_host_guard_file")
+        if (original.st_dev, original.st_ino) != (metadata.st_dev, metadata.st_ino):
+            raise ValueError("host_guard_file_changed")
+        content = stream.read(65537)
+    if len(content) > 65536:
+        raise ValueError("unsafe_host_guard_file")
+    namespace = {"__name__": "_trusted_runtime_profile", "__file__": str(guard)}
+    exec(compile(content, str(guard), "exec"), namespace)
+    namespace["validate_install_target"](profile)
 
 
 def validate_manifest(manifest: object, commit: str, names: set[str]) -> dict:
@@ -342,7 +381,7 @@ def restore_writers(states: dict[str, tuple[bool, bool]]):
         execute(["systemctl", "start", "--no-block", *manual])
 
 
-def install(commit: str):
+def install(commit: str, profile: str = "mirror-development"):
     import fcntl
     import grp
     import pwd
@@ -351,6 +390,7 @@ def install(commit: str):
         raise ValueError("expected a complete commit SHA")
     if os.geteuid() != 0:
         raise PermissionError("installer must run as root")
+    validate_install_host(profile)
     code_gid = grp.getgrnam("sudo-code").gr_gid
     app_uid = pwd.getpwnam("sudo-app").pw_uid
     app_gid = grp.getgrnam("sudo-app").gr_gid
@@ -610,6 +650,12 @@ def install(commit: str):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
-        raise SystemExit("Usage: sudo-deploy-release COMMIT_SHA < artifact.tar.gz")
-    install(sys.argv[1])
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("commit")
+    parser.add_argument(
+        "--profile",
+        choices=("mirror-development", "development", "ci-reduced"),
+        default="mirror-development",
+    )
+    arguments = parser.parse_args()
+    install(arguments.commit, arguments.profile)

@@ -11,6 +11,7 @@ import sys
 import tarfile
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -108,10 +109,126 @@ def test_archive_rejects_content_changed_after_manifest(archive):
         recovery.validate_archive(archive, "ci-reduced", COMMIT)
 
 
-@pytest.mark.parametrize("profile,commit", [("development", COMMIT), ("ci-reduced", "b" * 40)])
+@pytest.mark.parametrize(
+    "profile,commit",
+    [("development", COMMIT), ("mirror-development", COMMIT), ("ci-reduced", "b" * 40)],
+)
 def test_archive_does_not_cross_profile_or_release(archive, profile, commit):
     with pytest.raises(recovery.RecoveryError, match="bundle_identity_mismatch"):
         recovery.validate_archive(archive, profile, commit)
+
+
+@pytest.mark.parametrize("source", ["development", "mirror-development"])
+def test_real_host_archive_identity_is_not_remapped(contents, tmp_path, source):
+    path = tmp_path / "source.tar"
+    created = recovery.create_archive(path, contents, source, COMMIT, {})
+    original = path.read_bytes()
+    manifest, restored = recovery.validate_archive(path, source, COMMIT)
+    assert manifest == created
+    assert manifest["profile"] == source
+    assert manifest["commit"] == COMMIT
+    assert restored == contents
+    other = "mirror-development" if source == "development" else "development"
+    for target, commit in ((other, COMMIT), ("ci-reduced", COMMIT), (source, "b" * 40)):
+        with pytest.raises(recovery.RecoveryError, match="bundle_identity_mismatch"):
+            recovery.validate_archive(path, target, commit)
+    assert path.read_bytes() == original
+
+
+def test_mirror_host_uses_exact_shared_validator_and_installed_commit(monkeypatch):
+    runtime_profile = recovery.load_runtime_profile()
+    assert Path(runtime_profile.__file__).resolve() == ROOT / "deploy" / "runtime_profile.py"
+    calls = []
+    monkeypatch.setattr(runtime_profile, "validate_profile", lambda *args: calls.append(args))
+    monkeypatch.setattr(recovery, "load_runtime_profile", lambda: runtime_profile)
+    recovery.verify_host("mirror-development", COMMIT)
+    assert calls == [("mirror-development", COMMIT)]
+
+
+@pytest.mark.parametrize("commit", [None, "", "main", "a" * 39, "A" * 40])
+def test_mirror_recovery_cannot_use_shared_preinstall_commit_semantics(monkeypatch, commit):
+    monkeypatch.setattr(
+        recovery, "load_runtime_profile", lambda: pytest.fail("missing installed commit")
+    )
+    with pytest.raises(recovery.RecoveryError, match="full_commit_required"):
+        recovery.verify_host("mirror-development", commit)
+
+
+@pytest.mark.parametrize("profile", ["development", "ci-reduced"])
+def test_legacy_host_guard_does_not_switch_to_new_target_validator(monkeypatch, profile):
+    monkeypatch.setattr(
+        recovery, "load_runtime_profile", lambda: pytest.fail("legacy profile was remapped")
+    )
+    monkeypatch.setattr(recovery, "os", SimpleNamespace(name="nt"))
+    with pytest.raises(recovery.RecoveryError, match="root_linux_required"):
+        recovery.verify_host(profile, COMMIT)
+
+
+@pytest.mark.parametrize("operation", ["export", "restore", "rollback-interrupted"])
+@pytest.mark.parametrize(
+    "reason,reported",
+    [
+        ("mirror_host_identity_invalid", "mirror_host_identity_invalid"),
+        ("installed_commit_mismatch", "installed_commit_mismatch"),
+        ("SECRET /private/path 89.23.82.43", "recovery_operation_failed"),
+    ],
+)
+def test_mirror_identity_failure_precedes_recovery_mutations(
+    monkeypatch, tmp_path, capsys, operation, reason, reported
+):
+    class ProfileError(RuntimeError):
+        pass
+
+    calls = []
+
+    def refuse(profile, commit):
+        calls.append((profile, commit))
+        raise ProfileError(reason)
+
+    monkeypatch.setattr(
+        recovery,
+        "load_runtime_profile",
+        lambda: SimpleNamespace(validate_profile=refuse, ProfileError=ProfileError),
+    )
+    for name in ("operation_lock", "unit_states", "stop_units", "atomic_write", "age_transform"):
+        monkeypatch.setattr(
+            recovery, name, lambda *a, **k: pytest.fail("mutation before host validation")
+        )
+    arguments = ["recovery_bundle.py", operation, "--profile", "mirror-development"]
+    if operation == "restore":
+        arguments += [
+            "--expected-commit",
+            COMMIT,
+            "--expected-sha256",
+            "a" * 64,
+            "--identity",
+            str(tmp_path / "absent-identity"),
+            "--bundle",
+            str(tmp_path / "absent-bundle"),
+            "--confirm-empty-state",
+        ]
+    else:
+        arguments += ["--commit", COMMIT]
+        if operation == "export":
+            arguments += ["--recipient", "age1" + "a" * 58, "--output", str(tmp_path / "new.age")]
+    monkeypatch.setattr(sys, "argv", arguments)
+    assert recovery.main() == 1
+    assert calls == [("mirror-development", COMMIT)]
+    assert list(tmp_path.iterdir()) == []
+    assert json.loads(capsys.readouterr().out) == {
+        "operation": operation,
+        "result": "failed",
+        "reason": reported,
+    }
+
+
+@pytest.mark.parametrize("operation", ["export", "restore", "rollback-interrupted"])
+def test_recovery_cli_still_requires_an_explicit_source_profile(monkeypatch, capsys, operation):
+    monkeypatch.setattr(sys, "argv", ["recovery_bundle.py", operation])
+    with pytest.raises(SystemExit) as error:
+        recovery.main()
+    assert error.value.code == 2
+    assert "--profile" in capsys.readouterr().err
 
 
 def test_archive_member_size_is_bounded_before_read(archive, monkeypatch):
@@ -140,14 +257,14 @@ def management_contents(profile="ci-reduced"):
             "Port 22\nPort 2222\n"
             "AllowUsers root@10.204.43.2/32 sudo-dev@10.204.43.2/32 sudo-deploy\n"
             "Match LocalPort 22\n    DenyUsers root sudo-dev\nMatch all\n"
-            if profile == "development"
+            if profile in {"development", "mirror-development"}
             else "AllowUsers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy\n"
         )
     ).encode()
     return {"management-wireguard": wireguard, "management-ssh": policy}
 
 
-@pytest.mark.parametrize("profile", ["development", "ci-reduced"])
+@pytest.mark.parametrize("profile", ["development", "mirror-development", "ci-reduced"])
 @pytest.mark.parametrize("restricted", [False, True])
 def test_archive_preserves_optional_prepared_or_restricted_management(
     contents, tmp_path, profile, restricted
@@ -192,7 +309,7 @@ def test_management_recovery_rejects_hooks_scope_changes_and_invalid_keys(conten
         recovery.validate_configuration(contents, "ci-reduced")
 
 
-@pytest.mark.parametrize("profile", ["development", "ci-reduced"])
+@pytest.mark.parametrize("profile", ["development", "mirror-development", "ci-reduced"])
 @pytest.mark.parametrize("change", ["wildcard_user", "command_hook", "other_profile"])
 def test_management_recovery_rejects_unsafe_or_cross_profile_ssh_policy(contents, profile, change):
     contents.update(management_contents(profile))
@@ -201,7 +318,7 @@ def test_management_recovery_rejects_unsafe_or_cross_profile_ssh_policy(contents
     elif change == "command_hook":
         contents["management-ssh"] += b"AuthorizedKeysCommand /tmp/program\n"
     else:
-        other = "ci-reduced" if profile == "development" else "development"
+        other = "development" if profile == "ci-reduced" else "ci-reduced"
         contents["management-ssh"] = management_contents(other)["management-ssh"]
     with pytest.raises(recovery.RecoveryError, match="management_ssh_policy_invalid"):
         recovery.validate_configuration(contents, profile)
@@ -298,10 +415,11 @@ def test_configuration_accepts_existing_probe_sha512_crypt(contents):
         recovery.validate_configuration(contents, "development")
 
 
-def test_development_configuration_cannot_restore_fixture_trust(contents):
+@pytest.mark.parametrize("profile", ["development", "mirror-development"])
+def test_development_configuration_cannot_restore_fixture_trust(contents, profile):
     contents["iso.toml"] = contents["iso.toml"].replace(b"fixture = false", b"fixture = true")
     with pytest.raises(recovery.RecoveryError, match="iso_fixture_profile_invalid"):
-        recovery.validate_configuration(contents, "development")
+        recovery.validate_configuration(contents, profile)
 
 
 def test_snapshot_includes_committed_wal_data(database, tmp_path):

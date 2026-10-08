@@ -2,8 +2,8 @@
 set -Eeuo pipefail
 umask 077
 [[ $EUID == 0 && ${1:-} == --apply && $# == 1 ]] || exit 2
-ip -4 -o addr show scope global | grep -Fq ' 45.77.174.139/'
-[[ $(dpkg --print-architecture) == amd64 ]]
+source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+python3 "$source_dir/runtime_profile.py" --profile mirror-development
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install --no-install-recommends -y debian-keyring ubuntu-keyring gpgv curl rsync acl

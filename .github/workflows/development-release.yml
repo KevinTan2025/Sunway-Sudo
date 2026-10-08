@@ -77,4 +77,4 @@ jobs:
           trap 'rm -f "$RUNNER_TEMP/sudo-ssh/key" "$RUNNER_TEMP/sudo-ssh/known_hosts"' EXIT
           cd release
           sha256sum --check "sudo-$DEPLOY_COMMIT.tar.gz.sha256"
-          ssh -o BatchMode=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/sudo-ssh/known_hosts" -i "$RUNNER_TEMP/sudo-ssh/key" sudo-deploy@45.77.174.139 "deploy $DEPLOY_COMMIT" < "sudo-$DEPLOY_COMMIT.tar.gz"
+          ssh -o BatchMode=yes -o IdentitiesOnly=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/sudo-ssh/known_hosts" -i "$RUNNER_TEMP/sudo-ssh/key" sudo-deploy@89.23.82.43 "deploy $DEPLOY_COMMIT" < "sudo-$DEPLOY_COMMIT.tar.gz"

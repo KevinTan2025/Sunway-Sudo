@@ -18,7 +18,7 @@ import subprocess
 import tempfile
 import time
 
-from runtime_profile import validate_profile
+from runtime_profile import MIRROR_IPV4, validate_management_rollback_target, validate_profile
 
 
 INTERFACE = "wg-sudo-dev"
@@ -78,8 +78,8 @@ def validate_config(content: str) -> tuple[str, str]:
         raise ManagementError("unexpected_management_config") from None
 
 
-def ssh_policy(profile: str = "development") -> str:
-    if profile not in ("development", "ci-reduced"):
+def ssh_policy(profile: str = "mirror-development") -> str:
+    if profile not in ("mirror-development", "development", "ci-reduced"):
         raise ManagementError("invalid_management_profile")
     if profile == "ci-reduced":
         return MARKER + "AllowUsers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy\n"
@@ -340,7 +340,7 @@ def public_boundary_proof(proof: dict, pending: dict) -> None:
         not isinstance(proof, dict)
         or set(proof) != expected
         or proof["nonce"] != pending["nonce"]
-        or proof["origin"] != "45.77.174.139"
+        or proof["origin"] != MIRROR_IPV4
         or proof["public_root_key_auth_denied"] is not True
         or proof["public_admin_port_closed"] is not True
         or type(proof["observed_at"]) not in (int, float)
@@ -357,7 +357,7 @@ def effective_policy() -> None:
                 "/usr/sbin/sshd",
                 "-T",
                 "-C",
-                f"user={user},addr=203.0.113.1,host=public-check,laddr=45.77.174.139,lport=22",
+                f"user={user},addr=203.0.113.1,host=public-check,laddr={MIRROR_IPV4},lport=22",
             ]
         )
         try:
@@ -377,9 +377,14 @@ def rollback_locked() -> bool:
     pending = STATE / "pending"
     if not pending.exists() and not pending.is_symlink():
         return False
-    read_private(pending)
+    journal = json.loads(read_private(pending))
+    if not isinstance(journal, dict) or journal.get("profile") != "mirror-development":
+        raise ManagementError("management_transaction_profile_mismatch")
+    if SSH_POLICY.exists() or SSH_POLICY.is_symlink():
+        if read_private(SSH_POLICY) != ssh_policy():
+            raise ManagementError("management_policy_changed")
     previous = STATE / "previous-ssh-policy"
-    if previous.exists():
+    if previous.exists() or previous.is_symlink():
         write(SSH_POLICY, read_private(previous), 0o600)
     else:
         SSH_POLICY.unlink(missing_ok=True)
@@ -432,7 +437,12 @@ def activate_locked(source: Path, commit: str) -> dict:
         effective = run(["/usr/sbin/sshd", "-T"]).splitlines()
         if any(line.startswith(("allowusers ", "denyusers ")) for line in effective):
             raise ManagementError("existing_ssh_user_policy")
-    pending = {"commit": commit, "started": time.time(), "nonce": secrets.token_hex(16)}
+    pending = {
+        "profile": "mirror-development",
+        "commit": commit,
+        "started": time.time(),
+        "nonce": secrets.token_hex(16),
+    }
     write(STATE / "pending", json.dumps(pending) + "\n", 0o600)
     try:
         run(
@@ -469,6 +479,8 @@ def confirm(proof: dict) -> dict:
     with transaction_lock():
         recent_peer(confirm_port=True)
         pending = json.loads(read_private(STATE / "pending"))
+        if not isinstance(pending, dict) or pending.get("profile") != "mirror-development":
+            raise ManagementError("management_transaction_profile_mismatch")
         if ssh_session_started() <= pending["started"]:
             raise ManagementError("fresh_private_admin_session_required")
         public_boundary_proof(proof, pending)
@@ -517,7 +529,10 @@ def main() -> int:
     parser.add_argument("--client-public-key")
     args = parser.parse_args()
     try:
-        validate_profile("development", None if args.operation == "rollback" else args.commit)
+        if args.operation == "rollback":
+            validate_management_rollback_target()
+        else:
+            validate_profile("mirror-development", args.commit)
         if args.operation == "prepare":
             result = prepare(args.client_public_key or "")
         elif args.operation == "activate":

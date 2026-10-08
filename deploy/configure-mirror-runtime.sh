@@ -4,8 +4,8 @@ set -Eeuo pipefail
 umask 027
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 mode=${1:-}; shift || true
-[[ $mode == --apply || $mode == --activate ]] || die 'Usage: configure-mirror-runtime.sh --apply|--activate [--profile development|ci-reduced] [--commit SHA]'
-profile=development commit=''
+[[ $mode == --apply || $mode == --activate ]] || die 'Usage: configure-mirror-runtime.sh --apply|--activate [--profile mirror-development|development|ci-reduced] [--commit SHA]'
+profile=mirror-development commit=''
 while (($#)); do
     case "$1" in
         --profile|--commit)
@@ -21,11 +21,23 @@ guard=(--profile "$profile")
 profile_json=$(python3 "$source_dir/runtime_profile.py" "${guard[@]}")
 command -v setfacl >/dev/null || die 'Missing prerequisite: setfacl (install the acl package).'
 size=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["iso_size_bytes"])' "$profile_json")
+physical=0
+[[ $profile != mirror-development ]] || physical=1
+physical_args=()
+[[ -z $commit ]] || physical_args+=(--commit "$commit")
+if ((physical)); then
+    for path in /srv/mirror /srv/mirror/staging /srv/mirror/published /var/log/sudo-downloads; do
+        [[ ! -L $path ]] || die "Refusing storage symlink: $path"
+    done
+fi
 [[ -f /etc/sudo-mirror/app.env && ! -L /etc/sudo-mirror/app.env ]] || die 'Configure the application environment before mirror storage.'
 exec 9>/run/lock/sudo-mirror-runtime.lock
 flock -n 9 || die 'Another runtime configuration is running.'
 names=(sudo-packages sudo-metrics sudo-iso-discovery sudo-iso-worker sudo-iso-reconcile)
 if [[ $mode == --activate ]]; then
+    if ((physical)); then
+        python3 "$source_dir/physical_storage.py" "${physical_args[@]}"
+    else
     image=/var/lib/sudo-storage/iso.ext4
     [[ -f $image && ! -L $image && $(stat -c '%u:%s' "$image") == "0:$size" ]] || die 'ISO activation image identity differs from its profile.'
     (( $(stat -c %b "$image") * 512 >= size )) || die 'ISO backing capacity is not physically reserved.'
@@ -36,11 +48,12 @@ if [[ $mode == --activate ]]; then
     for option in nodev nosuid noexec; do
         findmnt -n -o OPTIONS --mountpoint /srv/mirror | tr ',' '\n' | grep -Fxq "$option" || die "ISO mount lacks $option."
     done
+    fi
     /opt/sudo/current/.venv/bin/python -c 'from sudo_mirror.database import SCHEMA_VERSION; assert SCHEMA_VERSION >= 3'
     curl --fail --silent --max-time 5 http://127.0.0.1:8000/readyz
     install -m 0640 -o root -g sudo-app /dev/null /etc/sudo-mirror/runtime-enabled
     systemctl start sudo-iso-reconcile.service
-    if [[ $profile == development ]]; then
+    if [[ $profile != ci-reduced ]]; then
         systemctl start sudo-packages.service sudo-metrics.service
         for name in "${names[@]}"; do systemctl enable --now "$name.timer"; done
     else
@@ -60,6 +73,16 @@ for suffix in timer service; do
         fi
     done
 done
+if ((physical)); then
+    root_free=$(df --output=avail -B1 / | tail -n 1 | tr -d ' ')
+    (( root_free >= 2147483648 )) || die 'Root filesystem must retain its independent 2 GiB reserve.'
+    for path in /srv/mirror /srv/mirror/staging /srv/mirror/published /var/log/sudo-downloads; do
+        [[ ! -L $path ]] || die "Refusing storage symlink: $path"
+    done
+    python3 "$source_dir/physical_storage.py" --apply-options "${physical_args[@]}"
+    # Reuse the UUID fstab mount; never install an ISO image or shadow its mount unit.
+    mount_unit=/run/systemd/generator/srv-mirror.mount
+else
 image_dir=/var/lib/sudo-storage
 image=$image_dir/iso.ext4
 for path in "$image_dir" "$image" /srv/mirror /srv/mirror/staging /srv/mirror/published /var/log/sudo-downloads; do
@@ -115,6 +138,7 @@ device=$(findmnt -n -o SOURCE --mountpoint /srv/mirror)
 for option in nodev nosuid noexec; do findmnt -n -o OPTIONS --mountpoint /srv/mirror | tr ',' '\n' | grep -Fxq "$option" || die "ISO mount lacks $option"; done
 chmod 0755 /srv/mirror
 chown root:root /srv/mirror
+fi
 getent group sudo-publish >/dev/null || groupadd --system sudo-publish
 usermod -a -G sudo-publish sudo-app
 usermod -a -G sudo-publish www-data

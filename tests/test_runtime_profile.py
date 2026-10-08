@@ -202,3 +202,231 @@ def test_cli_refuses_unprivileged_or_unidentified_real_host_without_mutation():
     assert result.returncode == 1
     assert json.loads(result.stdout)["result"] == "refused"
     assert not result.stderr
+
+
+@pytest.fixture
+def mirror(host, monkeypatch):
+    root, answers = host
+    addresses = [
+        {
+            "ifname": "eth0",
+            "addr_info": [{"family": "inet", "scope": "global", "local": "89.23.82.43"}],
+        }
+    ]
+    mounts = {
+        "/": {
+            "target": "/",
+            "source": "/dev/sda1",
+            "fstype": "ext4",
+            "uuid": profile.MIRROR_ROOT_UUID,
+            "maj:min": "8:1",
+            "options": "rw,relatime",
+        },
+        "/srv/mirror": {
+            "target": "/srv/mirror",
+            "source": "/dev/sda2",
+            "fstype": "ext4",
+            "uuid": profile.MIRROR_DATA_UUID,
+            "maj:min": "8:2",
+            "options": "rw,relatime",
+        },
+    }
+    disk = {
+        "name": "/dev/sda",
+        "type": "disk",
+        "size": 500 * 1024**3,
+        "children": [
+            {
+                "name": "/dev/sda1",
+                "type": "part",
+                "size": 53551824896,
+                "fstype": "ext4",
+                "uuid": profile.MIRROR_ROOT_UUID,
+                "maj:min": "8:1",
+            },
+            {
+                "name": "/dev/sda2",
+                "type": "part",
+                "size": 450 * 1024**3,
+                "fstype": "ext4",
+                "uuid": profile.MIRROR_DATA_UUID,
+                "maj:min": "8:2",
+            },
+            {
+                "name": "/dev/sda14",
+                "type": "part",
+                "size": 3145728,
+                "fstype": None,
+                "uuid": None,
+                "maj:min": "8:14",
+            },
+            {
+                "name": "/dev/sda15",
+                "type": "part",
+                "size": 130023424,
+                "fstype": "vfat",
+                "uuid": "853A-4DBC",
+                "maj:min": "8:15",
+            },
+        ],
+    }
+    identity = {"vm": profile.MIRROR_VM_UUID}
+    calls = []
+
+    def command(args):
+        calls.append(args)
+        if args[0] == "ip":
+            return json.dumps(addresses)
+        if args[0] == "findmnt":
+            return json.dumps({"filesystems": [mounts[args[4]]]})
+        if args[0] == "lsblk":
+            return json.dumps({"blockdevices": [disk]})
+        return answers[args[0]]
+
+    monkeypatch.setattr(profile, "command", command)
+
+    def root_file(path, **kwargs):
+        assert path == root / "sys/class/dmi/id/product_uuid"
+        return identity["vm"].encode()
+
+    monkeypatch.setattr(profile, "root_file", root_file)
+    directories = []
+    monkeypatch.setattr(profile, "root_directory", lambda path: directories.append(path))
+    return addresses, mounts, disk, identity, calls, directories
+
+
+def test_mirror_adopts_only_exact_existing_partition_without_an_image(mirror, host):
+    result = profile.validate_install_target("mirror-development")
+    assert result["storage_mode"] == "existing-mount"
+    assert result["iso_size_bytes"] == 483183820800
+    assert result["iso_uuid"] == "6ed79e36-f568-4a0d-afe7-dbab869b144f"
+    assert result["iso_device"] == "/dev/sda2"
+    assert result["storage_image_dir"] == "/srv/mirror/.sudo-storage"
+    assert result["public_ipv4"] == "89.23.82.43" and result["network_interface"] == "eth0"
+    assert mirror[-1] == [host[0] / "srv", host[0] / "srv/mirror"]
+    assert {row[0] for row in mirror[-2]} == {"dpkg", "ip", "findmnt", "lsblk"}
+
+
+@pytest.mark.parametrize(
+    "kind",
+    ["old-host", "wrong-interface", "missing-addresses", "wrong-family", "wrong-scope", "wrong-vm"],
+)
+def test_mirror_refuses_address_or_machine_substitution(mirror, kind):
+    addresses, _, _, identity, *_ = mirror
+    if kind == "wrong-vm":
+        identity["vm"] = "00000000-0000-0000-0000-000000000000"
+    elif kind == "old-host":
+        addresses[0]["addr_info"][0]["local"] = "45.77.174.139"
+    elif kind == "wrong-interface":
+        addresses[0]["ifname"] = "enp1s0"
+    elif kind == "missing-addresses":
+        addresses[0]["addr_info"] = None
+    else:
+        addresses[0]["addr_info"][0]["family" if kind == "wrong-family" else "scope"] = "unexpected"
+    with pytest.raises(profile.ProfileError, match="mirror_.*_invalid"):
+        profile.validate_install_target("mirror-development")
+
+
+@pytest.mark.parametrize("target", ["/", "/srv/mirror"])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("target", "/srv"),
+        ("source", "/dev/loop0"),
+        ("fstype", "xfs"),
+        ("uuid", "unknown"),
+        ("maj:min", "unknown"),
+        ("options", "ro,relatime"),
+    ],
+)
+def test_mirror_requires_exact_rw_ext4_mount_identity(mirror, target, field, value):
+    mirror[1][target][field] = value
+    with pytest.raises(profile.ProfileError, match="mirror_mount_identity_invalid"):
+        profile.validate_install_target("mirror-development")
+
+
+def test_mirror_mount_must_be_distinct_from_root(mirror):
+    mirror[1]["/srv/mirror"]["maj:min"] = "8:1"
+    with pytest.raises(profile.ProfileError, match="mirror_data_must_be_distinct"):
+        profile.validate_install_target("mirror-development")
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("name", "/dev/sdb2"),
+        ("type", "loop"),
+        ("size", 10 * 1024**3),
+        ("size", "483183820800"),
+        ("fstype", "xfs"),
+        ("uuid", "unknown"),
+        ("maj:min", "8:3"),
+    ],
+)
+def test_mirror_partition_must_match_the_mounted_filesystem_and_capacity(mirror, field, value):
+    mirror[2]["children"][1][field] = value
+    with pytest.raises(profile.ProfileError, match="mirror_partition_identity_invalid"):
+        profile.validate_install_target("mirror-development")
+
+
+def test_mirror_rejects_capacity_overrides_and_checks_installed_commit(mirror, monkeypatch):
+    with pytest.raises(profile.ProfileError, match="mirror_capacity_is_fixed"):
+        profile.validate_profile("mirror-development", None, 10 * 1024**3)
+    checked = []
+    monkeypatch.setattr(profile, "managed_release", lambda commit: checked.append(commit))
+    profile.validate_profile("mirror-development", COMMIT)
+    assert checked == [COMMIT]
+
+
+def test_ci_initial_install_still_requires_marker_and_qemu_but_not_existing_release(guest):
+    root, answers = guest
+    (root / "opt/sudo/current").unlink()
+    assert profile.validate_install_target("ci-reduced")["iso_size_bytes"] == profile.CI_ISO_BYTES
+    with pytest.raises(profile.ProfileError, match="full_commit_required"):
+        profile.validate_profile("ci-reduced", None)
+    answers["systemd-detect-virt"] = "docker"
+    with pytest.raises(profile.ProfileError, match="qemu_guest_required"):
+        profile.validate_install_target("ci-reduced")
+
+
+def test_management_rollback_does_not_depend_on_data_mount_or_installed_release(
+    mirror, monkeypatch
+):
+    del mirror[1]["/srv/mirror"]
+    monkeypatch.setattr(
+        profile, "managed_release", lambda _: pytest.fail("rollback needs no release")
+    )
+    profile.validate_management_rollback_target()
+    assert not any(args[0] == "lsblk" or "/srv/mirror" in args for args in mirror[-2])
+    assert mirror[-1] == []
+
+
+@pytest.mark.parametrize("kind", ["vm", "ip", "interface", "root-uuid", "root-device"])
+def test_management_rollback_still_refuses_wrong_host_identity(mirror, kind):
+    addresses, mounts, _, identity, *_ = mirror
+    if kind == "vm":
+        identity["vm"] = "wrong"
+    elif kind == "ip":
+        addresses[0]["addr_info"][0]["local"] = "45.77.174.139"
+    elif kind == "interface":
+        addresses[0]["ifname"] = "enp1s0"
+    else:
+        mounts["/"]["uuid" if kind == "root-uuid" else "source"] = "wrong"
+    with pytest.raises(profile.ProfileError):
+        profile.validate_management_rollback_target()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="actual Unix directory mode and symbolic link guard")
+@pytest.mark.parametrize("damage", ["writable", "symlink", "file"])
+def test_mirror_mount_directory_cannot_be_aliased_or_writable(host, damage):
+    root, _ = host
+    directory = root / "mirror"
+    if damage == "file":
+        directory.write_text("not a directory")
+    elif damage == "symlink":
+        directory.symlink_to(root, target_is_directory=True)
+    else:
+        directory.mkdir()
+        directory.chmod(0o777)
+    with pytest.raises(profile.ProfileError, match="unsafe_mirror_mount_directory"):
+        profile.root_directory(directory)

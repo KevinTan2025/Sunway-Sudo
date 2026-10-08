@@ -9,6 +9,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -26,6 +27,7 @@ DATABASE_LIMIT = 32 * 1024**2
 CONFIG_LIMIT = 256 * 1024
 ARCHIVE_LIMIT = DATABASE_LIMIT + 8 * CONFIG_LIMIT
 SCHEMA_VERSION = 5
+PROFILES = ("ci-reduced", "development", "mirror-development")
 BASE = Path("/var/lib/sudo-recovery")
 DATABASE = Path("/var/lib/sudo-mirror/state.sqlite3")
 WRITERS = (
@@ -162,7 +164,26 @@ def command(arguments: list[str], *, timeout=120) -> str:
     return result.stdout.strip()
 
 
+def load_runtime_profile():
+    path = Path(__file__).resolve().parents[1] / "deploy" / "runtime_profile.py"
+    spec = importlib.util.spec_from_file_location("sudo_recovery_runtime_profile", path)
+    if spec is None or spec.loader is None:
+        raise RecoveryError("runtime_profile_unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def verify_host(profile: str, commit: str) -> None:
+    if profile == "mirror-development":
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise RecoveryError("full_commit_required")
+        runtime_profile = load_runtime_profile()
+        try:
+            runtime_profile.validate_profile(profile, commit)
+        except runtime_profile.ProfileError as error:
+            raise RecoveryError(str(error)) from None
+        return
     if os.name != "posix" or os.geteuid() != 0:
         raise RecoveryError("root_linux_required")
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
@@ -413,7 +434,9 @@ def validate_configuration(contents: dict[str, bytes], profile: str) -> None:
         raise RecoveryError("iso_configuration_paths_invalid")
     if iso.get("rsync_binary", "/usr/bin/rsync") != "/usr/bin/rsync":
         raise RecoveryError("iso_configuration_paths_invalid")
-    if type(iso.get("fixture")) is not bool or profile == "development" and iso["fixture"]:
+    if type(iso.get("fixture")) is not bool or (
+        profile in {"development", "mirror-development"} and iso["fixture"]
+    ):
         raise RecoveryError("iso_fixture_profile_invalid")
     allowed = set(paths) | {
         "rsync_binary",
@@ -531,7 +554,7 @@ def validate_configuration(contents: dict[str, bytes], profile: str) -> None:
             marker + "Port 22\nPort 2222\n"
             "AllowUsers root@10.204.43.2/32 sudo-dev@10.204.43.2/32 sudo-deploy\n"
             "Match LocalPort 22\n    DenyUsers root sudo-dev\nMatch all\n"
-            if profile == "development"
+            if profile in {"development", "mirror-development"}
             else marker + "AllowUsers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy\n"
         )
         if contents["management-ssh"] != expected_policy.encode():
@@ -955,19 +978,19 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     export = commands.add_parser("export")
-    export.add_argument("--profile", required=True, choices=("ci-reduced", "development"))
+    export.add_argument("--profile", required=True, choices=PROFILES)
     export.add_argument("--commit", required=True)
     export.add_argument("--recipient", required=True)
     export.add_argument("--output", required=True, type=Path)
     restore = commands.add_parser("restore")
-    restore.add_argument("--profile", required=True, choices=("ci-reduced", "development"))
+    restore.add_argument("--profile", required=True, choices=PROFILES)
     restore.add_argument("--expected-commit", required=True)
     restore.add_argument("--expected-sha256", required=True)
     restore.add_argument("--identity", required=True, type=Path)
     restore.add_argument("--bundle", required=True, type=Path)
     restore.add_argument("--confirm-empty-state", action="store_true")
     rollback = commands.add_parser("rollback-interrupted")
-    rollback.add_argument("--profile", required=True, choices=("ci-reduced", "development"))
+    rollback.add_argument("--profile", required=True, choices=PROFILES)
     rollback.add_argument("--commit", required=True)
     arguments = parser.parse_args()
     os.umask(0o077)

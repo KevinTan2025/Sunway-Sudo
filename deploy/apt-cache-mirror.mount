@@ -1,0 +1,18 @@
+# Managed by SUDO development APT. Existing physical mirror data backs this bounded image.
+[Unit]
+Description=SUDO mirror development 1 GiB APT cache filesystem
+After=srv-mirror.mount
+Requires=srv-mirror.mount
+BindsTo=srv-mirror.mount
+ConditionPathIsMountPoint=/srv/mirror
+Before=apt-cacher-ng.service
+
+[Mount]
+What=/srv/mirror/.sudo-storage/apt-cache.ext4
+Where=/var/cache/sudoapt
+Type=ext4
+Options=loop,nodev,nosuid,noexec
+TimeoutSec=30
+
+[Install]
+WantedBy=local-fs.target
