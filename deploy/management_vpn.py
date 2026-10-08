@@ -90,6 +90,31 @@ def ssh_policy(profile: str = "development") -> str:
     )
 
 
+def validate_ssh_users(
+    output: str, *, allowed: tuple[str, ...], denied: tuple[str, ...] = ()
+) -> None:
+    """Compare effective principals regardless of sshd's one-line or split output."""
+    if not isinstance(output, str) or len(output) > 1024 * 1024:
+        raise ManagementError("unexpected_effective_ssh_users")
+    observed = {"allowusers": [], "denyusers": []}
+    for line in output.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        keyword = fields[0].lower()
+        if keyword not in observed:
+            if keyword.split("=", 1)[0] in observed:
+                raise ManagementError("unexpected_effective_ssh_users")
+            continue
+        if fields[0] != keyword or len(fields) < 2:
+            raise ManagementError("unexpected_effective_ssh_users")
+        observed[keyword].extend(fields[1:])
+    for keyword, expected in (("allowusers", allowed), ("denyusers", denied)):
+        principals = observed[keyword]
+        if len(principals) != len(set(principals)) or set(principals) != set(expected):
+            raise ManagementError("unexpected_effective_ssh_users")
+
+
 def run(arguments: list[str], *, input: str | None = None, timeout: int = 60) -> str:
     result = subprocess.run(
         arguments,
@@ -334,11 +359,15 @@ def effective_policy() -> None:
                 "-C",
                 f"user={user},addr=203.0.113.1,host=public-check,laddr=45.77.174.139,lport=22",
             ]
-        ).splitlines()
-        if "denyusers root sudo-dev" not in result or (
-            f"allowusers root@{CLIENT}/32 sudo-dev@{CLIENT}/32 sudo-deploy" not in result
-        ):
-            raise ManagementError("public_admin_policy_not_enforcing")
+        )
+        try:
+            validate_ssh_users(
+                result,
+                allowed=(f"root@{CLIENT}/32", f"sudo-dev@{CLIENT}/32", "sudo-deploy"),
+                denied=("root", "sudo-dev"),
+            )
+        except ManagementError:
+            raise ManagementError("public_admin_policy_not_enforcing") from None
     listening = run(["ss", "-H", "-ltn", "sport = :2222"])
     if not listening:
         raise ManagementError("private_admin_port_not_listening")

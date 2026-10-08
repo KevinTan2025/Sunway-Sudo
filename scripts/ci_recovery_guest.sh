@@ -20,7 +20,7 @@ case $operation in
 esac
 
 if [[ $operation == management-* ]]; then
-    ci_phase=$operation
+    ci_phase=${operation//-/_}
     # Only the independently marked QEMU profile may install this NAT-scoped policy.
     # Real development activation still requires its live WireGuard SSH handshake.
     python3 - "$operation" "$commit" "$source_dir" <<'PY'
@@ -31,66 +31,108 @@ from pathlib import Path
 import subprocess
 import sys
 
-operation, commit, source = sys.argv[1:]
-sys.path.insert(0, str(Path(source) / 'deploy'))
-import management_vpn as management
-from runtime_profile import validate_profile
+def management_failure(error):
+    # Fixed enums only: command arguments, raw stderr and key material stay private.
+    reasons = {
+        'trusted_qemu_ssh_required', 'management_fixture_already_exists',
+        'restored_management_policy_changed', 'management_service_not_enabled',
+        'management_service_not_active', 'management_listen_port_changed',
+        'management_peers_changed', 'management_peer_scope_changed',
+        'management_server_identity_changed', 'management_interface_changed',
+        'management_address_changed', 'management_secret_readable_by_application_or_deploy',
+        'invalid_wireguard_key', 'unexpected_management_config',
+        'unsafe_management_directory', 'unsafe_management_file',
+        'management_file_changed', 'management_command_failed',
+        'unexpected_effective_ssh_users',
+    }
+    error_types = {
+        'AssertionError', 'ManagementError', 'ProfileError', 'OSError',
+        'FileNotFoundError', 'PermissionError', 'TimeoutExpired', 'ValueError',
+        'KeyError', 'TypeError', 'SystemExit', 'KeyboardInterrupt',
+    }
+    reason = error.args[0] if len(error.args) == 1 else None
+    result = {
+        'result': 'failed',
+        'reason': reason if isinstance(reason, str) and reason in reasons else 'management_validation_failed',
+        'error_type': type(error).__name__ if type(error).__name__ in error_types else 'Exception',
+    }
+    trace = error.__traceback__
+    while trace is not None:
+        if trace.tb_frame.f_code.co_filename == '<stdin>' and 1 <= trace.tb_lineno <= 10000:
+            result['script_line'] = trace.tb_lineno
+        trace = trace.tb_next
+    return result
 
-validate_profile('ci-reduced', commit)
-connection = os.environ.get('SSH_CONNECTION', '').split()
-assert len(connection) == 4 and connection[0] == '10.0.2.2' and connection[3] == '22', 'trusted_qemu_ssh_required'
-unit = 'wg-quick@' + management.INTERFACE + '.service'
-policy = management.ssh_policy('ci-reduced')
-if operation == 'management-fixture':
-    for path in (management.CONFIG, management.SSH_POLICY):
-        assert not path.exists() and not path.is_symlink(), 'management_fixture_already_exists'
-    management.directory(management.CONFIG.parent)
-    management.directory(management.SSH_POLICY.parent)
-    private = management.key(management.run(['/usr/bin/wg', 'genkey']))
-    # A fresh disposable peer is sufficient to verify service/configuration recovery.
-    # No client key or real development credential enters this guest or its report.
-    peer_private = management.key(management.run(['/usr/bin/wg', 'genkey']))
-    peer = management.key(management.run(['/usr/bin/wg', 'pubkey'], input=peer_private + '\n'))
-    management.write(management.CONFIG, management.server_config(private, peer), 0o600)
-    management.write(management.SSH_POLICY, policy, 0o600)
 
-config = management.read_private(management.CONFIG)
-private, peer = management.validate_config(config)
-assert management.read_private(management.SSH_POLICY) == policy, 'restored_management_policy_changed'
-if operation != 'management-check':
-    management.run(['modprobe', 'wireguard'])
-    management.run(['systemctl', 'enable', '--now', unit])
-    management.run(['/usr/sbin/sshd', '-t'])
-    management.run(['systemctl', 'reload', 'ssh.service'])
+def main():
+    operation, commit, source = sys.argv[1:]
+    sys.path.insert(0, str(Path(source) / 'deploy'))
+    import management_vpn as management
+    from runtime_profile import validate_profile
 
-assert management.run(['systemctl', 'is-enabled', unit]) == 'enabled', 'management_service_not_enabled'
-assert management.run(['systemctl', 'is-active', unit]) == 'active', 'management_service_not_active'
-assert management.run(['/usr/bin/wg', 'show', management.INTERFACE, 'listen-port']) == str(management.PORT), 'management_listen_port_changed'
-assert management.run(['/usr/bin/wg', 'show', management.INTERFACE, 'peers']).splitlines() == [peer], 'management_peers_changed'
-assert management.run(['/usr/bin/wg', 'show', management.INTERFACE, 'allowed-ips']).split() == [peer, management.CLIENT + '/32'], 'management_peer_scope_changed'
-public = management.run(['/usr/bin/wg', 'pubkey'], input=private + '\n')
-assert management.run(['/usr/bin/wg', 'show', management.INTERFACE, 'public-key']) == public, 'management_server_identity_changed'
-interfaces = json.loads(management.run(['ip', '-j', 'address', 'show', 'dev', management.INTERFACE]))
-assert len(interfaces) == 1 and interfaces[0]['mtu'] == 1420, 'management_interface_changed'
-ipv4 = [(item['local'], item['prefixlen']) for item in interfaces[0]['addr_info'] if item['family'] == 'inet']
-assert ipv4 == [(management.SERVER, 30)], 'management_address_changed'
-expected_users = 'allowusers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy'
-for user in ('root', 'sudo-dev', 'sudo-deploy'):
-    effective = management.run(['/usr/sbin/sshd', '-T', '-C', f'user={user},addr=10.0.2.2,host=ci-control,laddr=10.0.2.15,lport=22']).splitlines()
-    assert expected_users in effective and not any(line.startswith('denyusers ') for line in effective), 'management_effective_policy_changed'
-for user in ('sudo-app', 'sudo-deploy'):
-    for path in (management.CONFIG, management.SSH_POLICY):
-        result = subprocess.run(['runuser', '-u', user, '--', 'test', '-r', str(path)], capture_output=True, timeout=15)
-        assert result.returncode == 1, 'management_secret_readable_by_application_or_deploy'
+    validate_profile('ci-reduced', commit)
+    connection = os.environ.get('SSH_CONNECTION', '').split()
+    assert len(connection) == 4 and connection[0] == '10.0.2.2' and connection[3] == '22', 'trusted_qemu_ssh_required'
+    unit = 'wg-quick@' + management.INTERFACE + '.service'
+    policy = management.ssh_policy('ci-reduced')
+    if operation == 'management-fixture':
+        for path in (management.CONFIG, management.SSH_POLICY):
+            assert not path.exists() and not path.is_symlink(), 'management_fixture_already_exists'
+        management.directory(management.CONFIG.parent)
+        management.directory(management.SSH_POLICY.parent)
+        private = management.key(management.run(['/usr/bin/wg', 'genkey']))
+        # A fresh disposable peer is sufficient to verify service/configuration recovery.
+        # No client key or real development credential enters this guest or its report.
+        peer_private = management.key(management.run(['/usr/bin/wg', 'genkey']))
+        peer = management.key(management.run(['/usr/bin/wg', 'pubkey'], input=peer_private + '\n'))
+        management.write(management.CONFIG, management.server_config(private, peer), 0o600)
+        management.write(management.SSH_POLICY, policy, 0o600)
 
-print(json.dumps({
-    'result': 'passed', 'profile': 'ci-reduced', 'operation': operation,
-    'wireguard_enabled_and_active': True, 'peer_scope': management.CLIENT + '/32',
-    'ssh_control_source': '10.0.2.2/32', 'root_owned_private_files': True,
-    'application_and_deploy_read_denied': True,
-    'configuration_sha256': hashlib.sha256(config.encode()).hexdigest(),
-    'ssh_policy_sha256': hashlib.sha256(policy.encode()).hexdigest(),
-}, sort_keys=True))
+    config = management.read_private(management.CONFIG)
+    private, peer = management.validate_config(config)
+    assert management.read_private(management.SSH_POLICY) == policy, 'restored_management_policy_changed'
+    if operation != 'management-check':
+        management.run(['modprobe', 'wireguard'])
+        management.run(['systemctl', 'enable', '--now', unit])
+        management.run(['/usr/sbin/sshd', '-t'])
+        management.run(['systemctl', 'reload', 'ssh.service'])
+
+    assert management.run(['systemctl', 'is-enabled', unit]) == 'enabled', 'management_service_not_enabled'
+    assert management.run(['systemctl', 'is-active', unit]) == 'active', 'management_service_not_active'
+    assert management.run(['/usr/bin/wg', 'show', management.INTERFACE, 'listen-port']) == str(management.PORT), 'management_listen_port_changed'
+    assert management.run(['/usr/bin/wg', 'show', management.INTERFACE, 'peers']).splitlines() == [peer], 'management_peers_changed'
+    assert management.run(['/usr/bin/wg', 'show', management.INTERFACE, 'allowed-ips']).split() == [peer, management.CLIENT + '/32'], 'management_peer_scope_changed'
+    public = management.run(['/usr/bin/wg', 'pubkey'], input=private + '\n')
+    assert management.run(['/usr/bin/wg', 'show', management.INTERFACE, 'public-key']) == public, 'management_server_identity_changed'
+    interfaces = json.loads(management.run(['ip', '-j', 'address', 'show', 'dev', management.INTERFACE]))
+    assert len(interfaces) == 1 and interfaces[0]['mtu'] == 1420, 'management_interface_changed'
+    ipv4 = [(item['local'], item['prefixlen']) for item in interfaces[0]['addr_info'] if item['family'] == 'inet']
+    assert ipv4 == [(management.SERVER, 30)], 'management_address_changed'
+    expected_users = ('root@10.0.2.2/32', 'sudo-dev@10.0.2.2/32', 'sudo-deploy')
+    for user in ('root', 'sudo-dev', 'sudo-deploy'):
+        effective = management.run(['/usr/sbin/sshd', '-T', '-C', f'user={user},addr=10.0.2.2,host=ci-control,laddr=10.0.2.15,lport=22'])
+        management.validate_ssh_users(effective, allowed=expected_users)
+    for user in ('sudo-app', 'sudo-deploy'):
+        for path in (management.CONFIG, management.SSH_POLICY):
+            result = subprocess.run(['runuser', '-u', user, '--', 'test', '-r', str(path)], capture_output=True, timeout=15)
+            assert result.returncode == 1, 'management_secret_readable_by_application_or_deploy'
+
+    print(json.dumps({
+        'result': 'passed', 'profile': 'ci-reduced', 'operation': operation,
+        'wireguard_enabled_and_active': True, 'peer_scope': management.CLIENT + '/32',
+        'ssh_control_source': '10.0.2.2/32', 'root_owned_private_files': True,
+        'application_and_deploy_read_denied': True,
+        'configuration_sha256': hashlib.sha256(config.encode()).hexdigest(),
+        'ssh_policy_sha256': hashlib.sha256(policy.encode()).hexdigest(),
+    }, sort_keys=True))
+
+
+try:
+    main()
+except BaseException as error:
+    print(json.dumps(management_failure(error), sort_keys=True))
+    raise SystemExit(1) from None
+
 PY
     exit 0
 fi
