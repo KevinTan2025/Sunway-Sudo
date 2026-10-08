@@ -1231,6 +1231,8 @@ td a {
   max-width: 960px;
 }
 .directory-table {
+  /* Keep clipped accessibility labels inside the scrolling table. */
+  position: relative;
   margin-top: 20px;
 }
 .directory-table table {
