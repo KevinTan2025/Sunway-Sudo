@@ -17,6 +17,13 @@ ROOT_GID = 0
 DEVELOPMENT_IPV4 = "45.77.174.139"
 DEVELOPMENT_ISO_BYTES = 10 * 1024**3
 CI_ISO_BYTES = 4 * 1024**3
+DEFAULT_PROFILE = "mirror-development"
+MIRROR_IPV4 = "89.23.82.43"
+MIRROR_INTERFACE = "eth0"
+MIRROR_VM_UUID = "d42228d9-9d34-4d33-acbc-a05a4af26eef"
+MIRROR_ROOT_UUID = "796f4e79-26cc-4520-bc07-f924f3293952"
+MIRROR_DATA_UUID = "6ed79e36-f568-4a0d-afe7-dbab869b144f"
+MIRROR_ISO_BYTES = 450 * 1024**3
 
 
 class ProfileError(RuntimeError):
@@ -96,7 +103,139 @@ def managed_release(commit: str) -> None:
         raise ProfileError("installed_commit_mismatch")
 
 
-def validate_profile(profile: str, commit: str | None, iso_size_bytes: int | None = None) -> dict:
+def root_directory(path: Path) -> None:
+    metadata = path.lstat()
+    if (
+        not stat.S_ISDIR(metadata.st_mode)
+        or metadata.st_uid != ROOT_UID
+        or metadata.st_mode & 0o022
+    ):
+        raise ProfileError("unsafe_mirror_mount_directory")
+
+
+def mirror_system_identity() -> dict:
+    """Bind management recovery to this VM and root, independently of data readiness."""
+    addresses = unique_json(command(["ip", "-j", "-4", "address", "show", "scope", "global"]))
+    if not isinstance(addresses, list) or not any(
+        isinstance(interface, dict)
+        and interface.get("ifname") == MIRROR_INTERFACE
+        and isinstance(interface.get("addr_info"), list)
+        and any(
+            isinstance(address, dict)
+            and address.get("local") == MIRROR_IPV4
+            and address.get("family") == "inet"
+            and address.get("scope") == "global"
+            for address in interface.get("addr_info", [])
+        )
+        for interface in addresses
+    ):
+        raise ProfileError("mirror_host_address_invalid")
+    if (
+        root_file(ROOT / "sys/class/dmi/id/product_uuid", limit=4096).decode().strip().lower()
+        != MIRROR_VM_UUID
+    ):
+        raise ProfileError("mirror_vm_identity_invalid")
+    return mirror_mount("/", "/dev/sda1", MIRROR_ROOT_UUID)
+
+
+def mirror_mount(target: str, device: str, uuid: str) -> dict:
+    payload = unique_json(
+        command(
+            [
+                "findmnt",
+                "--json",
+                "--bytes",
+                "--mountpoint",
+                target,
+                "--output",
+                "TARGET,SOURCE,FSTYPE,UUID,MAJ:MIN,OPTIONS",
+            ]
+        )
+    )
+    rows = payload.get("filesystems") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise ProfileError("mirror_mount_identity_invalid")
+    row = rows[0]
+    if (
+        row.get("target") != target
+        or row.get("source") != device
+        or row.get("fstype") != "ext4"
+        or row.get("uuid") != uuid
+        or not isinstance(row.get("maj:min"), str)
+        or not re.fullmatch(r"[0-9]+:[0-9]+", row["maj:min"])
+        or not isinstance(row.get("options"), str)
+        or "rw" not in row["options"].split(",")
+        or "ro" in row["options"].split(",")
+    ):
+        raise ProfileError("mirror_mount_identity_invalid")
+    return row
+
+
+def mirror_identity() -> dict:
+    """Identify the existing partition; this guard never creates or formats storage."""
+    system = mirror_system_identity()
+    for path in (ROOT / "srv", ROOT / "srv/mirror"):
+        root_directory(path)
+    mounts = [system, mirror_mount("/srv/mirror", "/dev/sda2", MIRROR_DATA_UUID)]
+    if mounts[0]["maj:min"] == mounts[1]["maj:min"]:
+        raise ProfileError("mirror_data_must_be_distinct")
+    payload = unique_json(
+        command(
+            [
+                "lsblk",
+                "--json",
+                "--bytes",
+                "--paths",
+                "--output",
+                "NAME,TYPE,SIZE,FSTYPE,UUID,MAJ:MIN",
+                "/dev/sda",
+            ]
+        )
+    )
+    devices = payload.get("blockdevices") if isinstance(payload, dict) else None
+    if not isinstance(devices, list) or len(devices) != 1 or not isinstance(devices[0], dict):
+        raise ProfileError("mirror_partition_identity_invalid")
+    disk = devices[0]
+    if (
+        disk.get("name") != "/dev/sda"
+        or disk.get("type") != "disk"
+        or type(disk.get("size")) is not int
+        or disk["size"] != 500 * 1024**3
+    ):
+        raise ProfileError("mirror_partition_identity_invalid")
+    children = disk.get("children")
+    # The existing disk also has its BIOS/EFI partitions. They are not storage targets.
+    if not isinstance(children, list) or not 2 <= len(children) <= 128:
+        raise ProfileError("mirror_partition_identity_invalid")
+    for mount in mounts:
+        matches = [
+            row for row in children if isinstance(row, dict) and row.get("name") == mount["source"]
+        ]
+        if len(matches) != 1:
+            raise ProfileError("mirror_partition_identity_invalid")
+        partition = matches[0]
+        if (
+            partition.get("type") != "part"
+            or partition.get("fstype") != "ext4"
+            or partition.get("uuid") != mount["uuid"]
+            or partition.get("maj:min") != mount["maj:min"]
+            or type(partition.get("size")) is not int
+            or partition["size"]
+            != (MIRROR_ISO_BYTES if mount["target"] == "/srv/mirror" else 53551824896)
+        ):
+            raise ProfileError("mirror_partition_identity_invalid")
+    return {
+        "storage_mode": "existing-mount",
+        "iso_mount": "/srv/mirror",
+        "iso_uuid": MIRROR_DATA_UUID,
+        "iso_device": "/dev/sda2",
+        "storage_image_dir": "/srv/mirror/.sudo-storage",
+        "network_interface": MIRROR_INTERFACE,
+        "public_ipv4": MIRROR_IPV4,
+    }
+
+
+def validate_platform() -> None:
     require_privileged_host()
     release = dict(
         line.split("=", 1)
@@ -112,7 +251,31 @@ def validate_profile(profile: str, commit: str | None, iso_size_bytes: int | Non
         raise ProfileError("real_systemd_required")
     if command(["dpkg", "--print-architecture"]) != "amd64":
         raise ProfileError("amd64_required")
-    if profile == "development":
+
+
+def validate_management_rollback_target() -> None:
+    """Data-mount failure must not prevent restoring this VM's administrative SSH."""
+    validate_platform()
+    mirror_system_identity()
+
+
+def _validate_profile(
+    profile: str,
+    commit: str | None,
+    iso_size_bytes: int | None = None,
+    *,
+    pre_install: bool = False,
+) -> dict:
+    validate_platform()
+    details = {}
+    if profile == "mirror-development":
+        if iso_size_bytes not in (None, MIRROR_ISO_BYTES):
+            raise ProfileError("mirror_capacity_is_fixed")
+        details = mirror_identity()
+        if commit is not None:
+            managed_release(commit)
+        size = MIRROR_ISO_BYTES
+    elif profile == "development":
         if iso_size_bytes not in (None, DEVELOPMENT_ISO_BYTES):
             raise ProfileError("development_capacity_is_fixed")
         addresses = unique_json(command(["ip", "-j", "-4", "address", "show", "scope", "global"]))
@@ -138,23 +301,50 @@ def validate_profile(profile: str, commit: str | None, iso_size_bytes: int | Non
             raise ProfileError("ci_marker_invalid")
         if command(["systemd-detect-virt", "--vm"]) not in ("qemu", "kvm"):
             raise ProfileError("qemu_guest_required")
-        managed_release(commit or "")
+        if not pre_install:
+            managed_release(commit or "")
         if iso_size_bytes not in (None, CI_ISO_BYTES):
             raise ProfileError("ci_capacity_is_fixed")
         size = CI_ISO_BYTES
     else:
         raise ProfileError("unsupported_profile")
-    return {"profile": profile, "iso_size_bytes": size, "system_reserve_bytes": 2 * 1024**3}
+    return {
+        "profile": profile,
+        "iso_size_bytes": size,
+        "system_reserve_bytes": 2 * 1024**3,
+        **details,
+    }
+
+
+def validate_profile(profile: str, commit: str | None, iso_size_bytes: int | None = None) -> dict:
+    return _validate_profile(profile, commit, iso_size_bytes)
+
+
+def validate_install_target(profile: str) -> dict:
+    """Check a fresh target before a release exists; all host guards still apply."""
+    return _validate_profile(profile, None, pre_install=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=("development", "ci-reduced"), default="development")
-    parser.add_argument("--commit")
+    parser.add_argument(
+        "--profile",
+        choices=("mirror-development", "development", "ci-reduced"),
+        default=DEFAULT_PROFILE,
+    )
+    identity = parser.add_mutually_exclusive_group()
+    identity.add_argument("--commit")
+    identity.add_argument("--pre-install", action="store_true")
     parser.add_argument("--iso-size-bytes", type=int)
     arguments = parser.parse_args()
     try:
-        result = validate_profile(arguments.profile, arguments.commit, arguments.iso_size_bytes)
+        if arguments.pre_install and arguments.iso_size_bytes is not None:
+            raise ProfileError("pre_install_capacity_override_forbidden")
+        result = (
+            validate_install_target(arguments.profile)
+            if arguments.pre_install
+            else validate_profile(arguments.profile, arguments.commit, arguments.iso_size_bytes)
+        )
     except (OSError, ValueError, ProfileError, subprocess.SubprocessError) as error:
         reason = str(error) if isinstance(error, ProfileError) else "host_identity_unavailable"
         print(json.dumps({"result": "refused", "reason": reason}))

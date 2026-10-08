@@ -170,7 +170,7 @@ PY
     # Reuse the real account/directory bootstrap; its public key is disposable.
     ssh-keygen -q -t ed25519 -N '' -f "$base/admin-key"
     ci_phase=account_bootstrap
-    bash "$source_dir/deploy/bootstrap-development.sh" --admin-public-key "$base/admin-key.pub"
+    bash "$source_dir/deploy/bootstrap-development.sh" --profile ci-reduced --admin-public-key "$base/admin-key.pub"
     ci_phase=application_accounts
     getent group sudo-publish >/dev/null || groupadd --system sudo-publish
     usermod -aG sudo-publish sudo-app
@@ -188,7 +188,7 @@ PY
     # SQLite creates its initial file using the caller's umask. Match the real
     # API unit's 0027 so this first installation satisfies the 0640 DB contract.
     # The outer private setup shell retains 0077 for credentials and scratch data.
-    (umask 027; python3 "$source_dir/deploy/deploy_release.py" "$commit" < "$base/release.tar.gz")
+    (umask 027; python3 "$source_dir/deploy/deploy_release.py" "$commit" --profile ci-reduced < "$base/release.tar.gz")
     ci_phase=database_permissions
     [[ $(stat -c '%U:%G:%a' /var/lib/sudo-mirror/state.sqlite3) == sudo-app:sudo-app:640 ]]
     ci_phase=application_config_permissions

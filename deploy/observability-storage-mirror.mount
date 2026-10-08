@@ -1,0 +1,18 @@
+# Managed by SUDO development observability. Existing physical mirror data backs this bounded image.
+[Unit]
+Description=SUDO mirror development 512 MiB metrics filesystem
+After=srv-mirror.mount
+Requires=srv-mirror.mount
+BindsTo=srv-mirror.mount
+ConditionPathIsMountPoint=/srv/mirror
+Before=prometheus.service prometheus-node-exporter.service grafana-server.service
+
+[Mount]
+What=/srv/mirror/.sudo-storage/metrics.ext4
+Where=/var/lib/sudometrics
+Type=ext4
+Options=loop,nodev,nosuid,noexec
+TimeoutSec=30
+
+[Install]
+WantedBy=local-fs.target

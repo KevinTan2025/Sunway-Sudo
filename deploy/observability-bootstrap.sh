@@ -14,8 +14,8 @@ activation_diagnostic() {
 }
 trap activation_diagnostic EXIT
 mode=${1:-}; shift || true
-[[ $mode == --apply || $mode == --configure || $mode == --activate ]] || die 'Usage: observability-bootstrap.sh --apply|--configure|--activate [--profile development|ci-reduced] [--commit SHA]'
-profile=development commit=''
+[[ $mode == --apply || $mode == --configure || $mode == --activate ]] || die 'Usage: observability-bootstrap.sh --apply|--configure|--activate [--profile mirror-development|development|ci-reduced] [--commit SHA]'
+profile=mirror-development commit=''
 while (($#)); do
     case "$1" in
         --profile|--commit)
@@ -29,19 +29,36 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 guard=(--profile "$profile")
 [[ -z $commit ]] || guard+=(--commit "$commit")
 activation_phase=profile_guard
-python3 "$script_dir/runtime_profile.py" "${guard[@]}"
+profile_json=$(python3 "$script_dir/runtime_profile.py" "${guard[@]}")
+printf '%s\n' "$profile_json"
 activation_phase=prerequisites
 for command in apt-get apt-cache dpkg-query curl gpg openssl python3 flock fallocate mkfs.ext4 blkid findmnt losetup systemctl systemd-analyze; do
     command -v "$command" >/dev/null || die "Missing prerequisite: $command"
 done
 activation_phase=lock
-exec 9>/run/lock/sudo-observability-bootstrap.lock
-flock -n 9 || die 'Another observability bootstrap is running.'
 config=/etc/sudo-observability
 image_dir=/var/lib/sudo-storage
+mount_template=observability-storage.mount
+if [[ $profile == mirror-development ]]; then
+    image_dir=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["storage_image_dir"])' "$profile_json")
+    [[ $image_dir == /srv/mirror/.sudo-storage ]] || die 'Unexpected physical storage image directory.'
+    mount_template=observability-storage-mirror.mount
+    root_free=$(df --output=avail -B1 / | tail -n 1 | tr -d ' ')
+    (( root_free >= 2147483648 )) || die 'Root filesystem must retain its independent 2 GiB reserve.'
+    if [[ -e $image_dir || -L $image_dir ]]; then
+        [[ -d $image_dir && ! -L $image_dir && $(stat -c '%U:%G:%a' "$image_dir") == root:root:700 ]] || die 'Existing image directory is not root-private.'
+    fi
+fi
 image=$image_dir/metrics.ext4
 mount_dir=/var/lib/sudometrics
 marker='Managed by SUDO development observability'
+if [[ $profile == mirror-development ]]; then
+    for path in "$config" "$config/secrets" "$image_dir" "$image" "$mount_dir"; do
+        [[ ! -L $path ]] || die 'Refusing a symlink before monitoring configuration writes.'
+    done
+fi
+exec 9>/run/lock/sudo-observability-bootstrap.lock
+flock -n 9 || die 'Another observability bootstrap is running.'
 grafana_version=13.2.3
 units=(prometheus.service prometheus-node-exporter.service grafana-server.service)
 activate_observability() {
@@ -135,6 +152,9 @@ for unit in "${units[@]}" var-lib-sudometrics.mount; do
     fi
 done
 [[ ! -e /etc/apt/sources.list.d/sudo-grafana.list ]] || grep -Fq "$marker" /etc/apt/sources.list.d/sudo-grafana.list || die 'Refusing an unmanaged Grafana source file.'
+if [[ $profile == mirror-development && -e $image_dir ]]; then
+    [[ -d $image_dir && ! -L $image_dir && $(stat -c '%U:%G:%a' "$image_dir") == root:root:700 ]] || die 'Existing image directory is not root-private.'
+fi
 install -d -m 0700 /root/sudo-observability-backups "$image_dir"
 backup=$(mktemp -d "/root/sudo-observability-backups/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
 for path in "$config" /etc/apt/sources.list.d/sudo-grafana.list /etc/apt/keyrings/sudo-grafana.gpg; do
@@ -173,7 +193,7 @@ packages=("prometheus=$prometheus_version" "prometheus-node-exporter=$exporter_v
 apt-cache policy prometheus prometheus-node-exporter grafana >"$backup/package-policy.txt"
 apt-get --simulate --no-install-recommends install "${packages[@]}" >"$backup/install-plan.txt"
 ! grep -q '^Remv ' "$backup/install-plan.txt" || die 'Install plan would remove packages.'
-python3 - "$backup/install-plan.txt" "$image" <<'PY'
+python3 - "$backup/install-plan.txt" "$image" "$profile" <<'PY'
 import json, pathlib, re, shutil, subprocess, sys
 installed = download = 0
 for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
@@ -186,9 +206,9 @@ for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
     download += int(fields['Size'])
 image = pathlib.Path(sys.argv[2])
 reserve = 2 * 1024**3
-image_bytes = 0 if image.exists() else 512 * 1024**2
+image_bytes = 0 if image.exists() or sys.argv[3] == 'mirror-development' else 512 * 1024**2
 required = reserve + image_bytes + installed + download + 128 * 1024**2
-free = shutil.disk_usage('/var/lib/sudo-storage').free
+free = shutil.disk_usage('/').free
 print(json.dumps({'free_bytes':free, 'required_peak_bytes':required, 'new_package_installed_bytes_upper_bound':installed,
                   'download_bytes_upper_bound':download, 'new_metrics_image_bytes':image_bytes, 'os_reserve_bytes':reserve}))
 if free < required:
@@ -234,7 +254,7 @@ if ! mountpoint -q "$mount_dir"; then
     [[ ! -d $mount_dir || -z $(find "$mount_dir" -mindepth 1 -maxdepth 1 -print -quit) ]] || die 'Refusing to hide files beneath the metrics mount.'
     install -d -m 0555 -o root -g root "$mount_dir"
 fi
-install -m 0644 "$script_dir/observability-storage.mount" /etc/systemd/system/var-lib-sudometrics.mount
+install -m 0644 "$script_dir/$mount_template" /etc/systemd/system/var-lib-sudometrics.mount
 systemctl daemon-reload
 systemctl enable --now var-lib-sudometrics.mount
 [[ $(findmnt -n -o FSTYPE --mountpoint "$mount_dir") == ext4 ]] || die 'Metrics mount is not ext4.'

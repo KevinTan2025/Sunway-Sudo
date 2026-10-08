@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import sys
 import tarfile
 from types import SimpleNamespace
@@ -59,6 +60,84 @@ def test_verified_release_extracts_only_manifest_files(tmp_path):
     manifest = installer.unpack_verified(bundle(tmp_path / "valid.tgz"), target, COMMIT)
     assert manifest["commit"] == COMMIT
     assert (target / "frontend/index.html").read_bytes() == b"<h1>SUDO</h1>"
+
+
+def test_installed_entry_cannot_select_legacy_or_guest_profile(monkeypatch):
+    monkeypatch.setattr(
+        installer, "__file__", str(Path("/usr/local/sbin/sudo-deploy-release").absolute())
+    )
+    for profile in ("development", "ci-reduced", "unknown"):
+        with pytest.raises(ValueError, match="installed_target_profile_is_fixed"):
+            installer.validate_install_host(profile)
+
+
+@pytest.fixture
+def trusted_guard(tmp_path, monkeypatch):
+    source = tmp_path / "deploy"
+    source.mkdir()
+    guard = source / "runtime_profile.py"
+    guard.write_text(
+        "def validate_install_target(profile):\n    raise RuntimeError('trusted:' + profile)\n"
+    )
+    monkeypatch.setattr(installer, "__file__", str(source / "deploy_release.py"))
+    original_lstat, original_fstat = Path.lstat, os.fstat
+    flags = {"writable": False, "owner": 0, "links": 1, "changed": False}
+
+    def metadata(value, directory=False):
+        values = list(value)
+        values[0] = (
+            (stat.S_IFDIR | 0o755)
+            if directory
+            else (stat.S_IFREG | (0o666 if flags["writable"] else 0o644))
+        )
+        values[3], values[4] = flags["links"], flags["owner"]
+        return os.stat_result(values)
+
+    def lstat(path, *args, **kwargs):
+        if path == guard:
+            return metadata(original_lstat(path, *args, **kwargs))
+        # Parent ownership is independently enforced; the fixture models a private
+        # root-owned tree while retaining real file/open/inode/size operations.
+        values = list(original_lstat(path, *args, **kwargs))
+        values[0], values[4] = stat.S_IFDIR | 0o755, 0
+        return os.stat_result(values)
+
+    def fstat(fd):
+        value = metadata(original_fstat(fd))
+        if flags["changed"]:
+            values = list(value)
+            values[1] += 1
+            return os.stat_result(values)
+        return value
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(os, "fstat", fstat)
+    return guard, flags
+
+
+def test_installer_loads_only_sibling_guard_despite_import_path_shadow(trusted_guard, monkeypatch):
+    monkeypatch.setitem(
+        sys.modules,
+        "runtime_profile",
+        SimpleNamespace(validate_install_target=lambda _: pytest.fail("shadowed import used")),
+    )
+    with pytest.raises(RuntimeError, match="trusted:mirror-development"):
+        installer.validate_install_host("mirror-development")
+
+
+@pytest.mark.parametrize(
+    "field,value", [("writable", True), ("owner", 1000), ("links", 2), ("changed", True)]
+)
+def test_installer_rejects_unsafe_guard_before_executing_it(trusted_guard, field, value):
+    trusted_guard[1][field] = value
+    with pytest.raises(ValueError, match="unsafe_host_guard_file|host_guard_file_changed"):
+        installer.validate_install_host("mirror-development")
+
+
+def test_installer_rejects_oversized_guard_before_execution(trusted_guard):
+    trusted_guard[0].write_bytes(b"#" * 65537)
+    with pytest.raises(ValueError, match="unsafe_host_guard_file"):
+        installer.validate_install_host("mirror-development")
 
 
 def test_tampered_file_is_rejected(tmp_path):
@@ -180,6 +259,7 @@ def deployment(tmp_path, monkeypatch):
     monkeypatch.setattr(installer, "CURRENT", current)
     monkeypatch.setattr(installer, "switch", lambda target: setattr(current, "target", target))
     monkeypatch.setattr(installer.os, "geteuid", lambda: 0, raising=False)
+    monkeypatch.setattr(installer, "validate_install_host", lambda profile: None)
     for name in ("chown", "fchown", "fchmod"):
         monkeypatch.setattr(installer.os, name, lambda *args, **kwargs: None, raising=False)
     monkeypatch.setitem(sys.modules, "fcntl", SimpleNamespace(LOCK_EX=1, flock=lambda *args: None))
@@ -255,6 +335,27 @@ def test_incomplete_backup_is_not_restored_and_active_monitor_returns(deployment
     assert ["systemctl", "start", "sudo-monitor.timer"] in deployment.commands
     assert deployment.health == [deployment.old.name]
     assert not list(deployment.work.glob("release-*"))
+
+
+def test_wrong_install_host_is_rejected_before_files_services_or_upload_are_touched(
+    deployment, monkeypatch
+):
+    seen = []
+
+    def reject(profile):
+        seen.append(profile)
+        raise ValueError("mirror_vm_identity_invalid")
+
+    monkeypatch.setattr(installer, "validate_install_host", reject)
+    monkeypatch.setattr(
+        installer, "secure_directory", lambda *args: pytest.fail("mutation before host guard")
+    )
+    with pytest.raises(ValueError, match="mirror_vm_identity_invalid"):
+        installer.install(COMMIT)
+    assert seen == ["mirror-development"]
+    assert installer.sys.stdin.buffer.tell() == 0
+    assert deployment.commands == []
+    assert db_value(deployment.database) == "before"
 
 
 def test_metadata_failure_rolls_back_database_code_and_records(deployment, monkeypatch):

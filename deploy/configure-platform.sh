@@ -4,9 +4,7 @@ umask 077
 [[ $EUID -eq 0 ]] || { echo 'Run as root.' >&2; exit 1; }
 [[ ${1:-} == '' || ${1:-} == --activate-web ]] || exit 2
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-ip -4 -o address show scope global | grep -Eq 'inet 45\.77\.174\.139/' || {
-    echo 'Expected development host address is missing.' >&2; exit 1;
-}
+python3 "$source_dir/runtime_profile.py" --profile mirror-development
 exec 9>/run/lock/sudo-development-bootstrap.lock
 flock -n 9 || { echo 'Another infrastructure operation is running.' >&2; exit 1; }
 for account in sudo-app sudo-deploy; do id "$account" >/dev/null; done
@@ -21,6 +19,7 @@ chmod 00751 /opt/sudo/releases
 install -d -m 0710 -o root -g sudo-code /var/lib/sudo-deploy
 install -d -m 0750 -o root -g sudo-app /etc/sudo-mirror
 install -m 0755 -o root -g root "$source_dir/deploy_release.py" /usr/local/sbin/sudo-deploy-release
+install -m 0644 -o root -g root "$source_dir/runtime_profile.py" /usr/local/sbin/runtime_profile.py
 install -m 0755 -o root -g root "$source_dir/deploy_entry.sh" /usr/local/sbin/sudo-deploy-entry
 install -m 0644 -o root -g root "$source_dir/sudo-api.service" /etc/systemd/system/sudo-api.service
 install -m 0644 -o root -g root "$source_dir/sudo-monitor.service" /etc/systemd/system/sudo-monitor.service

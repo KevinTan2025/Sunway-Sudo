@@ -4,8 +4,8 @@ set -Eeuo pipefail
 umask 027
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 mode=${1:-}; shift || true
-[[ $mode == --apply || $mode == --configure || $mode == --activate ]] || die 'Usage: apt-bootstrap.sh --apply|--configure|--activate [--profile development|ci-reduced] [--commit SHA]'
-profile=development commit=''
+[[ $mode == --apply || $mode == --configure || $mode == --activate ]] || die 'Usage: apt-bootstrap.sh --apply|--configure|--activate [--profile mirror-development|development|ci-reduced] [--commit SHA]'
+profile=mirror-development commit=''
 while (($#)); do
     case "$1" in
         --profile|--commit)
@@ -18,7 +18,8 @@ done
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 guard=(--profile "$profile")
 [[ -z $commit ]] || guard+=(--commit "$commit")
-python3 "$script_dir/runtime_profile.py" "${guard[@]}"
+profile_json=$(python3 "$script_dir/runtime_profile.py" "${guard[@]}")
+printf '%s\n' "$profile_json"
 for command in flock stat findmnt mountpoint fallocate mkfs.ext4 blkid losetup systemctl systemd-analyze nginx install python3 setfacl; do
     command -v "$command" >/dev/null || die "Missing prerequisite: $command"
 done
@@ -26,11 +27,27 @@ done
 getent passwd apt-cacher-ng >/dev/null || die 'Package account is missing.'
 [[ -f /etc/sudo-mirror/app.env && ! -L /etc/sudo-mirror/app.env ]] || die 'Configure the application environment before APT storage.'
 image_dir=/var/lib/sudo-storage
+mount_template=apt-cache.mount
+if [[ $profile == mirror-development ]]; then
+    image_dir=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["storage_image_dir"])' "$profile_json")
+    [[ $image_dir == /srv/mirror/.sudo-storage ]] || die 'Unexpected physical storage image directory.'
+    mount_template=apt-cache-mirror.mount
+    root_free=$(df --output=avail -B1 / | tail -n 1 | tr -d ' ')
+    (( root_free >= 2147483648 )) || die 'Root filesystem must retain its independent 2 GiB reserve.'
+    if [[ -e $image_dir || -L $image_dir ]]; then
+        [[ -d $image_dir && ! -L $image_dir && $(stat -c '%U:%G:%a' "$image_dir") == root:root:700 ]] || die 'Existing image directory is not root-private.'
+    fi
+fi
 image=$image_dir/apt-cache.ext4
 mount_dir=/var/cache/sudoapt
 config_dir=/etc/sudo-apt
 service=/etc/systemd/system/apt-cacher-ng.service
 marker='Managed by SUDO development APT'
+if [[ $profile == mirror-development ]]; then
+    for path in "$image_dir" "$image" "$mount_dir" "$config_dir" /var/log/sudo-apt /var/log/sudo-downloads; do
+        [[ ! -L $path ]] || die 'Refusing a symlink before cache configuration writes.'
+    done
+fi
 exec 9>/run/lock/sudo-apt-bootstrap.lock
 flock -n 9 || die 'Another APT bootstrap is running.'
 
@@ -86,6 +103,9 @@ if systemctl is-active --quiet apt-cacher-ng.service; then
     [[ -f $config_dir/acng.conf ]] && grep -Fq "$marker" "$config_dir/acng.conf" || die 'An unmanaged APT cache is already running.'
 fi
 
+if [[ $profile == mirror-development && -e $image_dir ]]; then
+    [[ -d $image_dir && ! -L $image_dir && $(stat -c '%U:%G:%a' "$image_dir") == root:root:700 ]] || die 'Existing image directory is not root-private.'
+fi
 install -d -m 0700 -o root -g root "$image_dir"
 install -d -m 0750 -o root -g apt-cacher-ng "$config_dir"
 install -d -m 2750 -o apt-cacher-ng -g sudo-app /var/log/sudo-apt
@@ -153,7 +173,7 @@ if ! mountpoint -q "$mount_dir"; then
     fi
     install -d -m 0550 -o root -g apt-cacher-ng "$mount_dir"
 fi
-install -m 0644 -o root -g root "$script_dir/apt-cache.mount" /etc/systemd/system/var-cache-sudoapt.mount
+install -m 0644 -o root -g root "$script_dir/$mount_template" /etc/systemd/system/var-cache-sudoapt.mount
 systemctl daemon-reload
 systemctl enable --now var-cache-sudoapt.mount
 [[ $(findmnt -n -o FSTYPE --mountpoint "$mount_dir") == ext4 ]] || die 'Mounted filesystem is not ext4.'

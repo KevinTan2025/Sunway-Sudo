@@ -3,7 +3,7 @@ set -Eeuo pipefail
 umask 077
 
 usage() {
-    printf 'Usage: %s --admin-public-key FILE\n' "$0"
+    printf 'Usage: %s --admin-public-key FILE [--profile mirror-development|development|ci-reduced]\n' "$0"
 }
 
 log() {
@@ -15,12 +15,17 @@ die() {
     exit 1
 }
 
-admin_key_file=''
+admin_key_file='' profile=mirror-development
 while (($#)); do
     case "$1" in
         --admin-public-key)
             (($# >= 2)) || { usage >&2; exit 2; }
             admin_key_file=$2
+            shift 2
+            ;;
+        --profile)
+            (($# >= 2)) || { usage >&2; exit 2; }
+            profile=$2
             shift 2
             ;;
         --help|-h)
@@ -35,6 +40,14 @@ while (($#)); do
 done
 
 ((EUID == 0)) || die 'Run this script as root.'
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+# Identity and the existing physical mount are verified before any account/config/data write.
+python3 "$script_dir/runtime_profile.py" --profile "$profile" --pre-install
+if [[ $profile == mirror-development ]]; then
+    for path in /srv/mirror/staging /srv/mirror/published /srv/mirror/.sudo-storage; do
+        [[ ! -L $path ]] || die 'Refusing a symbolic-link data directory before bootstrap writes.'
+    done
+fi
 [[ -n "$admin_key_file" && -f "$admin_key_file" ]] || die 'Provide an existing public key file.'
 for command in install getent id useradd usermod groupadd gpasswd chown chmod cp date flock \
     stat readlink mktemp grep cut rm ln cat ssh-keygen visudo nginx logrotate systemctl setfacl; do
@@ -185,7 +198,8 @@ install -m 0440 -o root -g root "$sudoers_temp" /etc/sudoers.d/sudo-dev
 visudo -c >/dev/null
 log 'Prepared administrator, deployment and application accounts; administrator key installed.'
 
-install -d -m 0755 -o root -g root /opt/sudo /srv/mirror
+install -d -m 0755 -o root -g root /opt/sudo
+if [[ $profile != mirror-development ]]; then install -d -m 0755 -o root -g root /srv/mirror; fi
 # The trusted installer owns the release namespace; CI can only submit artifacts.
 install -d -m 0751 -o root -g sudo-code /opt/sudo/releases
 chmod 00751 /opt/sudo/releases
