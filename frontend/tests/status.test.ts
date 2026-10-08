@@ -55,6 +55,23 @@ export const sample = () => ({
 })
 
 describe('truthful status and publication presentation', () => {
+  it('keeps retained-archive availability separate from upstream security support', () => {
+    const report = sample()
+    const entry = {
+      ...report.packages[0],
+      id: 'debian-11-amd64',
+      health: 'available',
+      metadata_policy: 'retained_archive',
+      security_support_ended_on: '2026-08-31',
+      support_notice: 'Official security updates have stopped.',
+    }
+    const parsed = parseStatus({ ...report, packages: [entry] }).packages[0]!
+    expect(parsed.health).toBe('available')
+    expect(parsed.metadata_policy).toBe('retained_archive')
+    expect(parsed.security_support_ended_on).toBe('2026-08-31')
+    expect(parsed.support_notice).toContain('stopped')
+    expect(parseStatus(report).packages[0]?.metadata_policy).toBe('standard')
+  })
   it('keeps missing measurements distinct from real zero and recognizes unconfigured states', () => {
     expect(formatBytes(null)).toBe('Not measured')
     expect(formatBytes(0)).toBe('0 B')

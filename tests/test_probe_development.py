@@ -314,6 +314,64 @@ def test_stale_unknown_and_fixture_metadata_are_not_healthy():
     assert [row["state"] for row in checks].count("degraded") == 3
 
 
+@pytest.mark.parametrize("health,age", [("available", 10), ("degraded", 10), ("available", 901)])
+def test_retained_archive_support_is_reported_without_weakening_health(health, age, tmp_path):
+    data = healthy_catalog()
+    entry = next(row for row in data["packages"] if row["id"] == "debian-11-amd64")
+    entry.update(
+        health=health,
+        last_check=probe.utc(NOW - age),
+        metadata_policy="retained_archive",
+        security_support_ended_on="2026-08-31",
+        support_notice="Official security updates ended on 2026-08-31; retained downloads remain available.",
+    )
+    version, checks = probe.catalog_status(data, now=NOW)
+    row = next(item for item in checks if item["name"] == entry["id"])
+    assert row["state"] == ("ok" if health == "available" and age < 900 else "degraded")
+    assert row["security_support_ended_on"] == "2026-08-31"
+    report = probe.probe("", "", now=NOW)
+    report.update(version=version, checks=checks, state=row["state"])
+    summary = tmp_path / "summary.md"
+    probe.write_report(report, tmp_path, summary_path=summary)
+    for path in (tmp_path / "status.html", summary):
+        text = path.read_text(encoding="utf-8")
+        assert "Retained archive" in text
+        assert entry["support_notice"] in text
+    stored = json.loads((tmp_path / "status.json").read_text())
+    assert (
+        next(item for item in stored["checks"] if item["name"] == entry["id"])["metadata_policy"]
+        == "retained_archive"
+    )
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"metadata_policy": "retained_archive"},
+        {
+            "metadata_policy": "ignore_expiry",
+            "security_support_ended_on": None,
+            "support_notice": None,
+        },
+        {
+            "metadata_policy": "standard",
+            "security_support_ended_on": "2026-08-31",
+            "support_notice": "ended",
+        },
+        {
+            "metadata_policy": "retained_archive",
+            "security_support_ended_on": "2026-08-31",
+            "support_notice": 123,
+        },
+    ],
+)
+def test_invalid_lifecycle_fields_cannot_change_probe_contract(values):
+    data = healthy_catalog()
+    next(row for row in data["packages"] if row["id"] == "debian-11-amd64").update(values)
+    with pytest.raises(ValueError, match="catalog_shape"):
+        probe.catalog_status(data, now=NOW)
+
+
 def test_duplicate_json_fields_are_rejected():
     with pytest.raises(ValueError):
         json.loads(

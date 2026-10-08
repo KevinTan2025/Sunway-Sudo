@@ -11,6 +11,9 @@ export interface PackageEntry {
   last_check: string | null
   description: string | null
   base_url: string | null
+  metadata_policy?: 'standard' | 'retained_archive'
+  security_support_ended_on?: string | null
+  support_notice?: string | null
 }
 export interface Release {
   id: string
@@ -149,6 +152,9 @@ export function parseStatus(value: unknown): StatusDocument {
         last_check: timestamp(p.last_check),
         description: optionalText(p.description),
         base_url: optionalText(p.base_url),
+        metadata_policy: p.metadata_policy === 'retained_archive' ? 'retained_archive' : 'standard',
+        security_support_ended_on: optionalText(p.security_support_ended_on),
+        support_notice: optionalText(p.support_notice),
       }
     }),
     releases: array(data.releases).map((entry) => {

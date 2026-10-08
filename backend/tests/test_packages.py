@@ -23,9 +23,10 @@ def metadata(family, suite, *, issued=NOW - 100, expires=NOW + 86400):
     if family == "debian" and suite.endswith("-security"):
         components = " ".join("updates/" + item for item in components.split())
     codename = suite.split("-", 1)[0] if family == "ubuntu" else suite
+    valid_until = "" if expires is None else f"Valid-Until: {formatdate(expires, usegmt=True)}\n"
     return (
         f"Origin: {family.title()}\nSuite: {suite}\nCodename: {codename}\n"
-        f"Date: {formatdate(issued, usegmt=True)}\nValid-Until: {formatdate(expires, usegmt=True)}\n"
+        f"Date: {formatdate(issued, usegmt=True)}\n{valid_until}"
         f"Architectures: amd64 arm64\nComponents: {components}\nSHA256:\n abc 3 main/binary-amd64/Packages\n"
     ).encode()
 
@@ -158,6 +159,159 @@ def test_old_base_metadata_allowed_when_not_expired():
         now=NOW,
         max_age=86400,
     )
+
+
+@pytest.mark.parametrize("suite", ["bullseye-updates", "bullseye-security"])
+def test_reviewed_retained_archive_accepts_only_exact_signed_revision(suite):
+    value = metadata("debian", suite, issued=NOW - 500 * 86400, expires=None)
+    expected = packages.RETAINED_INRELEASE_SHA256[suite]
+    packages._metadata(
+        value, family="debian", suite=suite, now=NOW, max_age=86400, signed_sha256=expected
+    )
+    for unreviewed in (None, "0" * 64):
+        with pytest.raises(packages.ProbeFailure, match="retained_metadata_unreviewed"):
+            packages._metadata(
+                value,
+                family="debian",
+                suite=suite,
+                now=NOW,
+                max_age=86400,
+                signed_sha256=unreviewed,
+            )
+    # A new date cannot silently bless a different frozen archive revision.
+    with pytest.raises(packages.ProbeFailure, match="retained_metadata_unreviewed"):
+        packages._metadata(
+            metadata("debian", suite, expires=None),
+            family="debian",
+            suite=suite,
+            now=NOW,
+            max_age=86400,
+            signed_sha256="0" * 64,
+        )
+
+
+@pytest.mark.parametrize(
+    "family,suite",
+    [
+        ("debian", "bookworm-updates"),
+        ("debian", "bookworm-security"),
+        ("debian", "trixie-security"),
+        ("ubuntu", "jammy-updates"),
+        ("ubuntu", "noble-security"),
+        ("ubuntu", "resolute-security"),
+    ],
+)
+def test_other_suites_keep_age_limit_without_valid_until(family, suite):
+    with pytest.raises(packages.ProbeFailure, match="metadata_stale"):
+        packages._metadata(
+            metadata(family, suite, issued=NOW - 15 * 86400, expires=None),
+            family=family,
+            suite=suite,
+            now=NOW,
+            max_age=14 * 86400,
+            signed_sha256=packages.RETAINED_INRELEASE_SHA256["bullseye-security"],
+        )
+
+
+@pytest.mark.parametrize(
+    "issued,expires,reason",
+    [
+        (NOW - 100, NOW, "metadata_expired"),
+        (NOW - 15 * 86400, NOW + 86400, "metadata_stale"),
+        (NOW + 601, None, "metadata_from_future"),
+    ],
+)
+def test_retained_policy_never_overrides_expiry_or_date_checks(issued, expires, reason):
+    with pytest.raises(packages.ProbeFailure, match=reason):
+        packages._metadata(
+            metadata("debian", "bullseye-security", issued=issued, expires=expires),
+            family="debian",
+            suite="bullseye-security",
+            now=NOW,
+            max_age=14 * 86400,
+            signed_sha256=packages.RETAINED_INRELEASE_SHA256["bullseye-security"],
+        )
+
+
+def test_retained_policy_cannot_apply_before_support_ended():
+    before = packages.DEBIAN11_RETAINED_FROM - 1
+    with pytest.raises(packages.ProbeFailure, match="metadata_stale"):
+        packages._metadata(
+            metadata("debian", "bullseye-updates", issued=before - 15 * 86400, expires=None),
+            family="debian",
+            suite="bullseye-updates",
+            now=before,
+            max_age=14 * 86400,
+            signed_sha256=packages.RETAINED_INRELEASE_SHA256["bullseye-updates"],
+        )
+
+
+@pytest.mark.parametrize(
+    "change,reason",
+    [
+        (
+            lambda value: value.replace(b"Origin: Debian", b"Origin: Other"),
+            "metadata_identity_mismatch",
+        ),
+        (
+            lambda value: value.replace(
+                b"Codename: bullseye-security", b"Codename: bookworm-security"
+            ),
+            "metadata_identity_mismatch",
+        ),
+        (lambda value: value.replace(b"amd64", b"riscv64"), "architecture_missing"),
+        (lambda value: value.replace(b"updates/contrib", b"updates/other"), "components_missing"),
+        (lambda value: value + b"Valid-Until: invalid\n", "metadata_fields_invalid"),
+    ],
+)
+def test_reviewed_digest_never_overrides_signed_scope_fields(change, reason):
+    with pytest.raises(packages.ProbeFailure, match=reason):
+        packages._metadata(
+            change(metadata("debian", "bullseye-security", issued=NOW - 30 * 86400, expires=None)),
+            family="debian",
+            suite="bullseye-security",
+            now=NOW,
+            max_age=14 * 86400,
+            signed_sha256=packages.RETAINED_INRELEASE_SHA256["bullseye-security"],
+        )
+
+
+def test_collector_hashes_the_verified_signed_archive_bytes(settings, healthy, monkeypatch):
+    original_fetch = packages._fetch
+    value = metadata("debian", "bullseye-security", issued=NOW - 30 * 86400, expires=None)
+    monkeypatch.setattr(
+        packages,
+        "RETAINED_INRELEASE_SHA256",
+        {"bullseye-security": packages.hashlib.sha256(value).hexdigest()},
+    )
+
+    def fetch(origin, route, suite, timeout):
+        return (
+            value if suite == "bullseye-security" else original_fetch(origin, route, suite, timeout)
+        )
+
+    monkeypatch.setattr(packages, "_fetch", fetch)
+
+    def result():
+        return next(
+            row
+            for row in packages.collect_packages(settings, now=NOW)
+            if row["id"] == "debian-11-amd64"
+        )
+
+    assert result()["health"] == "available"
+    assert "reviewed signed archive metadata" in result()["description"]
+    value += b"\n"
+    unreviewed = result()
+    assert unreviewed["health"] == "degraded"
+    assert unreviewed["checks"][-1]["reason"] == "retained_metadata_unreviewed"
+    assert "new upstream revision requires verification" in unreviewed["description"]
+
+    def invalid_signature(*args):
+        raise packages.ProbeFailure("signature_invalid")
+
+    monkeypatch.setattr(packages, "_verify", invalid_signature)
+    assert result()["checks"][-1]["reason"] == "signature_invalid"
 
 
 def test_gpgv_output_is_only_used_after_success(settings, monkeypatch):

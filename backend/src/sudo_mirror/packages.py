@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from urllib.request import build_opener, HTTPRedirectHandler, ProxyHandler, Request
 
 from .timestamps import timestamp
+from .package_policy import DEBIAN11_RETAINED_FROM, RETAINED_INRELEASE_SHA256
 
 
 RELEASES = (
@@ -173,7 +174,15 @@ def _verify(data: bytes, keyring: Path, settings: PackageSettings) -> tuple[byte
         return verified.read_bytes(), sorted(set(signers))
 
 
-def _metadata(verified: bytes, *, family: str, suite: str, now: float, max_age: int) -> None:
+def _metadata(
+    verified: bytes,
+    *,
+    family: str,
+    suite: str,
+    now: float,
+    max_age: int,
+    signed_sha256: str | None = None,
+) -> None:
     try:
         text = verified.decode("utf-8")
         fields = {}
@@ -216,6 +225,15 @@ def _metadata(verified: bytes, *, family: str, suite: str, now: float, max_age: 
             raise ProbeFailure("metadata_from_future")
         if "Valid-Until" in fields and date("Valid-Until") <= now:
             raise ProbeFailure("metadata_expired")
+        if (
+            family == "debian"
+            and suite in RETAINED_INRELEASE_SHA256
+            and now >= DEBIAN11_RETAINED_FROM
+            and "Valid-Until" not in fields
+        ):
+            if signed_sha256 != RETAINED_INRELEASE_SHA256[suite]:
+                raise ProbeFailure("retained_metadata_unreviewed")
+            return
         # Base release metadata can legitimately be years old. Moving suites cannot.
         if suite.endswith(("-updates", "-security")) and now - issued > max_age:
             raise ProbeFailure("metadata_stale")
@@ -257,6 +275,7 @@ def collect_packages(settings: PackageSettings, *, now: float | None = None) -> 
                     suite=suite,
                     now=stamp,
                     max_age=settings.max_volatile_age_seconds,
+                    signed_sha256=check["metadata_sha256"],
                 )
                 check["state"] = "available"
             except HTTPError as error:
@@ -288,12 +307,27 @@ def collect_packages(settings: PackageSettings, *, now: float | None = None) -> 
             "degraded": "One or more APT metadata routes failed signature, freshness, identity or reachability checks.",
             "unknown": "APT metadata verification is not available; package health is unknown.",
         }
+        description = descriptions[health]
+        if any(check["reason"] == "retained_metadata_unreviewed" for check in checks):
+            description = (
+                "Retained archive metadata differs from its reviewed signed version; "
+                "the new upstream revision requires verification before it is reported healthy."
+            )
+        elif health == "available" and any(
+            check["suite"] in RETAINED_INRELEASE_SHA256
+            and check["metadata_sha256"] == RETAINED_INRELEASE_SHA256[check["suite"]]
+            for check in checks
+        ):
+            description = (
+                "Base metadata and reviewed signed archive metadata are available. "
+                "Archive contents are cached on demand."
+            )
         observations.append(
             {
                 "id": f"{family}-{version}-amd64",
                 "health": health,
                 "last_check": stamp,
-                "description": descriptions[health],
+                "description": description,
                 "checks": checks,
                 "provenance": "runtime",
                 "base_url": f"{settings.public_base_url.rstrip('/')}/{family}/"

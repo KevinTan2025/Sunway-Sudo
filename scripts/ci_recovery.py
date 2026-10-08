@@ -59,6 +59,116 @@ class HarnessFailure(RuntimeError):
             self.details.update(diagnostic)
 
 
+def safe_transport_diagnostic(value):
+    if not isinstance(value, dict) or value.get("endpoint") not in {
+        "grafana",
+        "prometheus",
+        "node-exporter",
+        "platform-https",
+        "platform-http",
+    }:
+        return {}
+    result = {"endpoint": value["endpoint"]}
+    if value.get("error_type") in {
+        "TimeoutError",
+        "ConnectionRefusedError",
+        "ConnectionResetError",
+        "OSError",
+        "gaierror",
+        "str",
+    }:
+        result["error_type"] = value["error_type"]
+    if type(value.get("errno")) is int and 0 <= value["errno"] <= 65535:
+        result["errno"] = value["errno"]
+    return result
+
+
+def safe_readiness_diagnostic(value):
+    if not isinstance(value, dict):
+        return {}
+    labels = {"prometheus", "node-exporter", "grafana"}
+    result = {"attempts": {}, "last": {}, "units": {}}
+    if isinstance(value.get("attempts"), dict):
+        result["attempts"] = {
+            label: count
+            for label, count in value["attempts"].items()
+            if label in labels and type(count) is int and 0 <= count <= 1000
+        }
+    if isinstance(value.get("last"), dict):
+        for label, last in value["last"].items():
+            if label not in labels or not isinstance(last, dict):
+                continue
+            selected = safe_transport_diagnostic(last)
+            if type(last.get("http_status")) is int and 100 <= last["http_status"] <= 599:
+                selected["http_status"] = last["http_status"]
+            if last.get("reason") in {
+                "unhealthy_readiness_response",
+                "readiness_timeout_or_invalid_json",
+            }:
+                selected["reason"] = last["reason"]
+            if selected:
+                result["last"][label] = selected
+    enums = {
+        "ActiveState": {
+            "active",
+            "inactive",
+            "failed",
+            "activating",
+            "deactivating",
+            "reloading",
+            "maintenance",
+        },
+        "SubState": {
+            "running",
+            "dead",
+            "failed",
+            "start",
+            "start-pre",
+            "start-post",
+            "auto-restart",
+            "stop",
+            "stop-sigterm",
+            "stop-sigkill",
+        },
+        "Result": {
+            "success",
+            "exit-code",
+            "signal",
+            "timeout",
+            "core-dump",
+            "watchdog",
+            "start-limit-hit",
+            "resources",
+            "protocol",
+            "assert",
+            "condition",
+            "oom-kill",
+        },
+    }
+    if isinstance(value.get("units"), dict):
+        for name, fields in value["units"].items():
+            if name not in {
+                "prometheus.service",
+                "prometheus-node-exporter.service",
+                "grafana-server.service",
+            } or not isinstance(fields, dict):
+                continue
+            selected = {
+                field: val
+                for field, val in fields.items()
+                if field in enums and isinstance(val, str) and val in enums[field]
+            }
+            code = fields.get("ExecMainStatus")
+            if (
+                isinstance(code, str)
+                and re.fullmatch(r"[0-9]{1,3}", code)
+                and 0 <= int(code) <= 255
+            ):
+                selected["ExecMainStatus"] = code
+            result["units"][name] = selected
+    return result
+
+
 def safe_guest_diagnostic(stdout, stderr):
     diagnostic = {}
     markers = re.findall(
@@ -78,7 +188,12 @@ def safe_guest_diagnostic(stdout, stderr):
                 isinstance(value, dict)
                 and value.get("result") == "failed"
                 and isinstance(value.get("reason"), str)
-                and re.fullmatch("[a-z_]{1,96}", value["reason"])
+                and (
+                    re.fullmatch("[a-z_]{1,96}", value["reason"])
+                    or re.fullmatch(
+                        "tls_certificate_verification_failed_[0-9]{1,4}", value["reason"]
+                    )
+                )
             ):
                 diagnostic["guest_reason"] = value["reason"]
                 if isinstance(value.get("error_type"), str) and re.fullmatch(
@@ -87,6 +202,13 @@ def safe_guest_diagnostic(stdout, stderr):
                     diagnostic["guest_error_type"] = value["error_type"]
                 if type(value.get("script_line")) is int and 1 <= value["script_line"] <= 10000:
                     diagnostic["guest_script_line"] = value["script_line"]
+                transport = safe_transport_diagnostic(value.get("transport"))
+                if transport:
+                    diagnostic["guest_transport"] = transport
+                if "readiness" in value:
+                    readiness = safe_readiness_diagnostic(value["readiness"])
+                    if readiness:
+                        diagnostic["guest_readiness"] = readiness
                 storage = value.get("storage")
                 if isinstance(storage, dict) and storage.get("image") in ("iso", "apt", "metrics"):
                     fields = ("expected_bytes", "logical_bytes", "allocated_bytes")
@@ -415,6 +537,18 @@ class Guest:
             ],
             timeout=timeout,
             phase="platform_" + operation.replace("-", "_"),
+        )
+
+    def management(self, operation, commit):
+        return self.json(
+            [
+                "bash",
+                GUEST + "/source/scripts/ci_recovery_guest.sh",
+                "management-" + operation,
+                commit,
+            ],
+            timeout=120,
+            phase="management_" + operation,
         )
 
     def wait_api(self):
@@ -788,6 +922,7 @@ def run(args):
                 a_boot = stage["guest"]["boot_id"]
             with rehearsal.stage("guest_A_real_private_monitoring_before_export") as stage:
                 stage["platform"] = a.platform("activate-source", args.commit)
+                stage["management"] = a.management("fixture", args.commit)
             with rehearsal.stage("guest_A_fixture_and_encrypted_export") as stage:
                 stage["fixture"] = a.fixture("seed")
                 a.copy_from(GUEST + "/expected.json", work / "expected.json")
@@ -883,8 +1018,19 @@ def run(args):
                     ]
                 )
                 stage["fixture"] = b.fixture("check-restored")
+                stage["stopped_units"] = b.json(
+                    [
+                        "python3",
+                        "-c",
+                        "import json,sys; sys.path.insert(0,'/root/recovery-ci/source/scripts'); "
+                        "import recovery_bundle as r; states=r.unit_states(r.RESTORE_UNITS); "
+                        "assert not any(states.values()); print(json.dumps(states))",
+                    ],
+                    phase="restore_stopped_units",
+                )
                 b.execute(["rm", "-f", GUEST + "/age-identity"])
             with rehearsal.stage("guest_B_reconcile_and_serve") as stage:
+                stage["management"] = b.management("activate", args.commit)
                 b.execute(
                     [
                         "bash",
@@ -915,6 +1061,7 @@ def run(args):
                 )
                 b.wait_api()
                 stage["boot_changed"] = True
+                stage["management"] = b.management("check", args.commit)
                 stage["fixture"] = b.fixture("check-running")
                 stage["https"] = https_check(b, password, work, args.commit)
             with rehearsal.stage("guest_B_active_iso_transfer_power_interruption") as stage:
@@ -970,6 +1117,7 @@ def run(args):
                 )
                 b.wait_api()
                 stage["boot_changed"] = True
+                stage["management"] = b.management("check", args.commit)
                 stage["platform"] = b.platform("verify-reboot", args.commit)
                 stage["https"] = https_check(b, password, work, args.commit)
             rehearsal.report["result"] = "passed"

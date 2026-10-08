@@ -9,6 +9,7 @@ from .alerts import list_public
 from .monitor import storage_snapshot, storage_mount_state
 from .timestamps import utc
 from .observations import metrics_public, SUPPORT_NOTICE
+from .package_policy import package_support
 
 WARNINGS = {
     "not_configured": "Mirror synchronization is not configured.",
@@ -121,6 +122,7 @@ def build_status(settings: Settings, *, now: float | None = None) -> dict:
                     else row["health"],
                     "last_check": utc(row["last_check"]),
                     "description": description,
+                    **package_support(row["id"], now=stamp),
                     "provenance": "runtime" if row["last_check"] is not None else "unobserved",
                     "base_url": public_url(row["base_url"], settings)
                     if apt_storage == "available"

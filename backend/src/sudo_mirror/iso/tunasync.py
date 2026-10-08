@@ -1,55 +1,38 @@
 """A one-attempt control adapter for the actual tunasync worker protocol."""
 
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from pathlib import Path
 import re
 import shlex
 import signal
 import socket
 import subprocess
 import sys
-from threading import Event, Thread
 import time
+from dataclasses import asdict
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Event, Thread
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
 from .config import IsoSettings
-from .sources import approved_url
+from .transfer import NETWORK_FAILURES, build_plan
 
 
 class TransferError(RuntimeError):
     pass
 
 
-def transfer_command(settings: IsoSettings, candidate: dict) -> list[str]:
-    approved_url(candidate["source_url"], fixture=settings.fixture)
-    filename = candidate["filename"]
-    if not re.fullmatch(r"[A-Za-z0-9_.-]+\.iso", filename) or filename.startswith("."):
-        raise TransferError("Unsafe ISO filename")
+def transfer_command(settings: IsoSettings, candidate: dict, *, directory: Path) -> list[str]:
+    build_plan(settings, candidate)
     return [
-        settings.curl_binary,
-        "--fail",
-        "--silent",
-        "--show-error",
-        "--retry",
-        "0",
-        "--proto",
-        "=http" if settings.fixture else "=https",
-        "--max-redirs",
-        "0",
-        "--connect-timeout",
-        "30",
-        "--max-time",
-        str(settings.timeout_seconds),
-        "--max-filesize",
-        str(candidate["declared_bytes"]),
-        "--output",
-        filename,
-        "--url",
-        candidate["source_url"],
+        sys.executable,
+        "-m",
+        "sudo_mirror.iso.transfer",
+        "--plan",
+        str(directory / "transfer-plan.json"),
     ]
 
 
@@ -90,11 +73,47 @@ provider = "command"
 upstream = {quote(candidate["source_url"])}
 mirror_dir = {quote(str(directory / "content"))}
 log_dir = {quote(str(directory / "logs"))}
-command = {quote(shlex.join(transfer_command(settings, candidate)))}
+command = {quote(shlex.join(transfer_command(settings, candidate, directory=directory)))}
 retry = 1
 interval = 525600
 timeout = {settings.timeout_seconds}
 """
+
+
+def transfer_result(path: Path, plan) -> dict:
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 4096:
+            raise ValueError()
+        result = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(result, dict)
+            or set(result) != {"method", "fallback_reason", "rsync_exit_code", "bytes"}
+            or not isinstance(result["method"], str)
+            or result["method"] not in {"rsync", "https"}
+            or type(result["bytes"]) is not int
+            or result["bytes"] != plan.declared_bytes
+            or result["fallback_reason"] not in (None, "rsync_network_failure")
+            or result["rsync_exit_code"] is not None
+            and (
+                type(result["rsync_exit_code"]) is not int
+                or result["rsync_exit_code"] not in NETWORK_FAILURES
+            )
+            or result["fallback_reason"] is None
+            and result["rsync_exit_code"] is not None
+            or result["fallback_reason"] is not None
+            and (result["method"] != "https" or result["rsync_exit_code"] is None)
+            or result["method"] == "rsync"
+            and plan.rsync_url is None
+            or result["method"] == "https"
+            and plan.rsync_url is not None
+            and result["fallback_reason"] is None
+            or result["fallback_reason"] is not None
+            and plan.rsync_url is None
+        ):
+            raise ValueError()
+    except (OSError, ValueError, TypeError):
+        raise TransferError("The transfer result does not match its approved plan") from None
+    return result
 
 
 class TunasyncExecutor:
@@ -106,6 +125,11 @@ class TunasyncExecutor:
     ) -> dict:
         if os.name != "posix":
             raise TransferError("The pinned tunasync executor requires Linux")
+        plan = build_plan(self.settings, candidate)
+        plan_path = directory / "transfer-plan.json"
+        with plan_path.open("x", encoding="utf-8") as target:
+            json.dump(asdict(plan), target)
+        os.chmod(plan_path, 0o600)
         version = subprocess.run(
             [self.settings.tunasync_binary, "--version"],
             capture_output=True,
@@ -168,19 +192,25 @@ class TunasyncExecutor:
             reservation.bind(("127.0.0.1", 0))
             worker_port = reservation.getsockname()[1]
         config = directory / "worker.toml"
-        config.write_text(
-            worker_config(
-                self.settings,
-                candidate,
-                directory=directory,
-                manager_url=f"http://127.0.0.1:{server.server_port}{manager_prefix}",
-                worker_port=worker_port,
-                worker_name=worker_name,
-                mirror_name=mirror_name,
-            ),
-            encoding="utf-8",
-        )
-        os.chmod(config, 0o600)
+        try:
+            config.write_text(
+                worker_config(
+                    self.settings,
+                    candidate,
+                    directory=directory,
+                    manager_url=f"http://127.0.0.1:{server.server_port}{manager_prefix}",
+                    worker_port=worker_port,
+                    worker_name=worker_name,
+                    mirror_name=mirror_name,
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(config, 0o600)
+        except Exception:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            raise
         process = None
         read_pipe = write_pipe = None
         started = time.monotonic()
@@ -251,7 +281,20 @@ class TunasyncExecutor:
                         "Tunasync did not report exactly one successful transfer attempt"
                     )
                 command("disable")
-                return {"engine": "tunasync-v0.10.0/curl", "statuses": statuses, "attempts": 1}
+                result = transfer_result(directory / "transfer-result.json", plan)
+                engine = (
+                    "rsync"
+                    if result["method"] == "rsync"
+                    else "https-fallback"
+                    if result["fallback_reason"]
+                    else "curl"
+                )
+                return {
+                    "engine": "tunasync-v0.10.0/" + engine,
+                    "statuses": statuses,
+                    "attempts": 1,
+                    **result,
+                }
         finally:
             if process is not None:
                 try:

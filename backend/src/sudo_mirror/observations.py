@@ -5,10 +5,7 @@ from pathlib import Path
 
 from .database import transaction
 from .timestamps import utc
-
-SUPPORT_NOTICE = (
-    "Debian 11 standard LTS ended on 2026-08-31; retained downloads do not imply security support."
-)
+from .package_policy import SUPPORT_NOTICE
 
 
 def save_packages(db_path: Path, observations: list[dict], *, observed_at: float) -> None:
