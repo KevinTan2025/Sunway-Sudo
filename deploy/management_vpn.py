@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import secrets
+import signal
 import shlex
 import stat
 import subprocess
@@ -343,8 +344,10 @@ def effective_policy() -> None:
         raise ManagementError("private_admin_port_not_listening")
 
 
-def rollback_locked() -> None:
+def rollback_locked() -> bool:
     pending = STATE / "pending"
+    if not pending.exists() and not pending.is_symlink():
+        return False
     read_private(pending)
     previous = STATE / "previous-ssh-policy"
     if previous.exists():
@@ -354,11 +357,20 @@ def rollback_locked() -> None:
     run(["/usr/sbin/sshd", "-t"])
     run(["systemctl", "reload", "ssh.service"])
     pending.unlink()
+    return True
 
 
-def rollback() -> None:
+def rollback() -> bool:
     with transaction_lock():
-        rollback_locked()
+        return rollback_locked()
+
+
+def sync_state() -> None:
+    descriptor = os.open(STATE, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def activate(source: Path, commit: str) -> dict:
@@ -412,7 +424,7 @@ def activate_locked(source: Path, commit: str) -> dict:
         run(["/usr/sbin/sshd", "-t"])
         run(["systemctl", "reload", "ssh.service"])
         effective_policy()
-    except Exception:
+    except BaseException:
         rollback_locked()
         raise
     return {
@@ -436,6 +448,16 @@ def confirm(proof: dict) -> dict:
         firewall_boundary()
         effective_policy()
         try:
+            # Commit while the timer is still armed. A cancelled/killed process
+            # before this atomic move is rolled back; after it, rollback is a
+            # no-op and the already-proven private management access is final.
+            pending["external_boundary"] = proof
+            write(STATE / "pending", json.dumps(pending) + "\n", 0o600)
+            confirmed = STATE / "confirmed"
+            if confirmed.exists() or confirmed.is_symlink():
+                read_private(confirmed)
+            os.replace(STATE / "pending", confirmed)
+            sync_state()
             run(["systemctl", "stop", "sudo-management-rollback.timer"])
             # A timer-fired rollback may be waiting for this lock. Stop it before committing.
             load = run(
@@ -453,8 +475,7 @@ def confirm(proof: dict) -> dict:
                 raise ManagementError("unexpected_rollback_service_state")
             if read_private(SSH_POLICY) != ssh_policy():
                 raise ManagementError("management_policy_changed")
-            (STATE / "pending").unlink()
-        except Exception:
+        except BaseException:
             rollback_locked()
             raise
         return {"ssh_restricted": True, "confirmed": True}
@@ -480,8 +501,7 @@ def main() -> int:
                 raise ManagementError("external_boundary_proof_too_large")
             result = confirm(json.loads(encoded))
         else:
-            rollback()
-            result = {"rolled_back": True}
+            result = {"rolled_back": rollback()}
         print(json.dumps({"operation": args.operation, "result": "passed", **result}))
         return 0
     except Exception as error:
@@ -500,4 +520,5 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(SystemExit(143)))
     raise SystemExit(main())
