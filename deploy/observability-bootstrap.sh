@@ -4,6 +4,15 @@ set -Eeuo pipefail
 umask 027
 export LC_ALL=C
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+activation_phase=arguments activation_attempt=0
+activation_diagnostic() {
+    local result=$?
+    if [[ ${mode:-} == --activate ]] && (( result != 0 )); then
+        printf 'SUDO_OBSERVABILITY_DIAGNOSTIC phase=%s attempt=%s exit=%s\n' "$activation_phase" "$activation_attempt" "$result" >&2
+    fi
+    return "$result"
+}
+trap activation_diagnostic EXIT
 mode=${1:-}; shift || true
 [[ $mode == --apply || $mode == --configure || $mode == --activate ]] || die 'Usage: observability-bootstrap.sh --apply|--configure|--activate [--profile development|ci-reduced] [--commit SHA]'
 profile=development commit=''
@@ -19,10 +28,13 @@ done
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 guard=(--profile "$profile")
 [[ -z $commit ]] || guard+=(--commit "$commit")
+activation_phase=profile_guard
 python3 "$script_dir/runtime_profile.py" "${guard[@]}"
+activation_phase=prerequisites
 for command in apt-get apt-cache dpkg-query curl gpg openssl python3 flock fallocate mkfs.ext4 blkid findmnt losetup systemctl systemd-analyze; do
     command -v "$command" >/dev/null || die "Missing prerequisite: $command"
 done
+activation_phase=lock
 exec 9>/run/lock/sudo-observability-bootstrap.lock
 flock -n 9 || die 'Another observability bootstrap is running.'
 config=/etc/sudo-observability
@@ -33,6 +45,7 @@ marker='Managed by SUDO development observability'
 grafana_version=13.2.3
 units=(prometheus.service prometheus-node-exporter.service grafana-server.service)
 activate_observability() {
+    activation_phase=storage
     for path in "$config" "$config/secrets" "$image_dir" "$image" "$mount_dir"; do
         [[ ! -L $path ]] || die 'Monitoring activation refuses symbolic-link paths.'
     done
@@ -47,22 +60,29 @@ activate_observability() {
     for option in nodev nosuid noexec; do
         findmnt -n -o OPTIONS --mountpoint "$mount_dir" | tr ',' '\n' | grep -Fxq "$option" || die "Metrics mount lacks $option."
     done
+    activation_phase=credentials
     for name in grafana-admin-password grafana-secret-key; do
         path=$config/secrets/$name
         [[ -f $path && ! -L $path && $(stat -c '%U:%G:%a' "$path") == root:root:600 ]] || die 'Invalid restored Grafana credentials.'
         [[ $(wc -c <"$path") == 65 ]] && grep -Eq '^[0-9a-f]{64}$' "$path" || die 'Invalid Grafana credential format.'
     done
+    activation_phase=units
     cmp -s "$script_dir/observability-prometheus.service" /etc/systemd/system/prometheus.service || die 'Prometheus unit differs from reviewed source.'
     cmp -s "$script_dir/observability-node-exporter.service" /etc/systemd/system/prometheus-node-exporter.service || die 'Exporter unit differs from reviewed source.'
     cmp -s "$script_dir/observability-grafana.service" /etc/systemd/system/grafana-server.service || die 'Grafana unit differs from reviewed source.'
+    activation_phase=prometheus_config
     /usr/bin/promtool check config "$config/prometheus.yml"
+    activation_phase=service_start
     systemctl enable --now "${units[@]}"
+    activation_phase=http_readiness
     ready=0
     for attempt in {1..45}; do
+        activation_attempt=$attempt
         if curl -fsS --max-time 2 http://127.0.0.1:9090/-/ready >/dev/null && curl -fsS --max-time 2 http://127.0.0.1:9100/metrics >/dev/null && curl -fsS --max-time 2 -H 'Host: localhost:3000' http://127.0.0.1:3000/api/health >/dev/null; then ready=1; break; fi
         sleep 1
     done
     [[ $ready == 1 ]] || die 'Monitoring services did not become ready; inspect their journals.'
+    activation_phase=listeners
     python3 - <<'PY'
 import subprocess
 lines=subprocess.run(['ss','-lntH'],capture_output=True,text=True,check=True).stdout.splitlines()
@@ -72,6 +92,7 @@ for port in (9090,9100,3000):
         raise SystemExit(f'Unexpected listener scope for monitoring port {port}')
 print('All monitoring listeners are loopback-only.')
 PY
+    activation_phase=grafana_verification
     python3 - <<'PY'
 import base64, json, pathlib, urllib.error, urllib.request
 base='http://127.0.0.1:3000'
@@ -93,6 +114,7 @@ for endpoint in ('/api/datasources/uid/sudo-prometheus','/api/dashboards/uid/sud
             raise SystemExit('Grafana provisioning verification failed')
 print('Grafana requires login; the private datasource and node dashboard are provisioned.')
 PY
+    activation_phase=complete
 }
 if [[ $mode == --activate ]]; then
     activate_observability

@@ -104,6 +104,7 @@ def safe_readiness_diagnostic(value):
             if last.get("reason") in {
                 "unhealthy_readiness_response",
                 "readiness_timeout_or_invalid_json",
+                "diagnostic_unavailable",
             }:
                 selected["reason"] = last["reason"]
             if selected:
@@ -158,6 +159,13 @@ def safe_readiness_diagnostic(value):
                 for field, val in fields.items()
                 if field in enums and isinstance(val, str) and val in enums[field]
             }
+            if isinstance(fields.get("query_result"), str) and fields["query_result"] in {
+                "ok",
+                "nonzero_exit",
+                "timeout",
+                "unavailable",
+            }:
+                selected["query_result"] = fields["query_result"]
             code = fields.get("ExecMainStatus")
             if (
                 isinstance(code, str)
@@ -166,6 +174,48 @@ def safe_readiness_diagnostic(value):
             ):
                 selected["ExecMainStatus"] = code
             result["units"][name] = selected
+    return result
+
+
+def safe_bootstrap_diagnostic(value):
+    if (
+        not isinstance(value, dict)
+        or not isinstance(value.get("outcome"), str)
+        or value.get("outcome") not in {"nonzero_exit", "timeout"}
+        or value.get("snapshot_after_failure") is not True
+        or value.get("http_status_only") is not True
+    ):
+        return {}
+    result = {
+        "outcome": value["outcome"],
+        "snapshot_after_failure": True,
+        "http_status_only": True,
+    }
+    if type(value.get("exit_code")) is int and 1 <= value["exit_code"] <= 255:
+        result["exit_code"] = value["exit_code"]
+    if (
+        value["outcome"] == "nonzero_exit"
+        and "exit_code" in result
+        and isinstance(value.get("phase"), str)
+        and value.get("phase")
+        in {
+            "arguments",
+            "profile_guard",
+            "prerequisites",
+            "lock",
+            "storage",
+            "credentials",
+            "units",
+            "prometheus_config",
+            "service_start",
+            "http_readiness",
+            "listeners",
+            "grafana_verification",
+        }
+        and type(value.get("attempt")) is int
+        and 0 <= value["attempt"] <= 45
+    ):
+        result.update(phase=value["phase"], attempt=value["attempt"])
     return result
 
 
@@ -209,6 +259,9 @@ def safe_guest_diagnostic(stdout, stderr):
                     readiness = safe_readiness_diagnostic(value["readiness"])
                     if readiness:
                         diagnostic["guest_readiness"] = readiness
+                bootstrap = safe_bootstrap_diagnostic(value.get("bootstrap"))
+                if bootstrap:
+                    diagnostic["guest_bootstrap"] = bootstrap
                 storage = value.get("storage")
                 if isinstance(storage, dict) and storage.get("image") in ("iso", "apt", "metrics"):
                     fields = ("expected_bytes", "logical_bytes", "allocated_bytes")

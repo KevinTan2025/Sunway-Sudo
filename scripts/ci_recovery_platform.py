@@ -40,6 +40,20 @@ MONITORING_READY = (
     ("node-exporter", "http://127.0.0.1:9100/metrics", False),
     ("grafana", "http://127.0.0.1:3000/api/health", True),
 )
+ACTIVATION_PHASES = {
+    "arguments",
+    "profile_guard",
+    "prerequisites",
+    "lock",
+    "storage",
+    "credentials",
+    "units",
+    "prometheus_config",
+    "service_start",
+    "http_readiness",
+    "listeners",
+    "grafana_verification",
+}
 IMAGES = {
     "iso": (Path("/var/lib/sudo-storage/iso.ext4"), Path("/srv/mirror"), 4 * GIB),
     "apt": (Path("/var/lib/sudo-storage/apt-cache.ext4"), Path("/var/cache/sudoapt"), GIB),
@@ -79,6 +93,46 @@ class MonitoringReadinessFailure(recovery.RecoveryError):
         self.readiness = {"attempts": attempts, "last": last, "units": units}
 
 
+class MonitoringActivationFailure(recovery.RecoveryError):
+    def __init__(self, stderr, *, exit_code=None, timed_out=False):
+        super().__init__("platform_observability_activate_failed")
+        self.bootstrap = {
+            "outcome": "timeout" if timed_out else "nonzero_exit",
+            "snapshot_after_failure": True,
+            "http_status_only": True,
+        }
+        if type(exit_code) is int and 1 <= exit_code <= 255:
+            self.bootstrap["exit_code"] = exit_code
+        # Child output may contain credentials. Only the bounded EXIT marker
+        # crosses the boundary; an absent marker remains an unknown phase.
+        if isinstance(stderr, bytes):
+            markers = re.findall(
+                rb"^SUDO_OBSERVABILITY_DIAGNOSTIC phase=([a-z_]{1,32}) attempt=([0-9]{1,2}) exit=([0-9]{1,3})$",
+                stderr[-4096:],
+                re.MULTILINE,
+            )
+            if markers:
+                phase, attempt, code = markers[-1]
+                if (
+                    phase.decode() in ACTIVATION_PHASES
+                    and 0 <= int(attempt) <= 45
+                    and 1 <= int(code) <= 255
+                    and int(code) == exit_code
+                    and not timed_out
+                ):
+                    self.bootstrap.update(phase=phase.decode(), attempt=int(attempt))
+        try:
+            self.readiness = monitoring_failure_snapshot()
+        except Exception:
+            self.readiness = {
+                "attempts": {},
+                "last": {
+                    label: {"reason": "diagnostic_unavailable"} for label, _, _ in MONITORING_READY
+                },
+                "units": {},
+            }
+
+
 def require(condition, reason):
     if not condition:
         raise recovery.RecoveryError(reason)
@@ -91,19 +145,28 @@ def run(arguments, *, timeout=120, reason="platform_command_failed", input=None)
 
 
 def profile_script(name, mode, commit, timeout=1800):
-    run(
-        [
-            "bash",
-            str(SOURCE / "deploy" / name),
-            mode,
-            "--profile",
-            "ci-reduced",
-            "--commit",
-            commit,
-        ],
-        timeout=timeout,
-        reason="platform_" + name.split("-")[0] + "_" + mode.removeprefix("--") + "_failed",
-    )
+    arguments = [
+        "bash",
+        str(SOURCE / "deploy" / name),
+        mode,
+        "--profile",
+        "ci-reduced",
+        "--commit",
+        commit,
+    ]
+    if name == "observability-bootstrap.sh" and mode == "--activate":
+        try:
+            result = subprocess.run(arguments, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as error:
+            raise MonitoringActivationFailure(error.stderr, timed_out=True) from None
+        if result.returncode:
+            raise MonitoringActivationFailure(result.stderr, exit_code=result.returncode)
+    else:
+        run(
+            arguments,
+            timeout=timeout,
+            reason="platform_" + name.split("-")[0] + "_" + mode.removeprefix("--") + "_failed",
+        )
 
 
 def storage():
@@ -233,6 +296,108 @@ def request(url, *, authenticated=False, monitoring=False, headers=None, timeout
         if isinstance(error.reason, ssl.SSLCertVerificationError):
             raise
         raise TransportFailure(url, error) from None
+
+
+def monitoring_failure_snapshot():
+    """Observe fixed local services once after failure; never repair or read bodies."""
+    evidence = {"attempts": {}, "last": {}, "units": {}}
+    enums = {
+        "ActiveState": {
+            "active",
+            "inactive",
+            "failed",
+            "activating",
+            "deactivating",
+            "reloading",
+            "maintenance",
+        },
+        "SubState": {
+            "running",
+            "dead",
+            "failed",
+            "start",
+            "start-pre",
+            "start-post",
+            "auto-restart",
+            "stop",
+            "stop-sigterm",
+            "stop-sigkill",
+        },
+        "Result": {
+            "success",
+            "exit-code",
+            "signal",
+            "timeout",
+            "core-dump",
+            "watchdog",
+            "start-limit-hit",
+            "resources",
+            "protocol",
+            "assert",
+            "condition",
+            "oom-kill",
+        },
+    }
+    for name in MONITORING:
+        fields = {}
+        evidence["units"][name] = fields
+        try:
+            result = subprocess.run(
+                [
+                    "systemctl",
+                    "show",
+                    name,
+                    "--property=ActiveState,SubState,Result,ExecMainStatus",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            fields["query_result"] = "ok" if result.returncode == 0 else "nonzero_exit"
+            if result.returncode == 0:
+                for row in result.stdout[:4096].splitlines():
+                    field, separator, value = row.partition("=")
+                    if separator and field in enums and value in enums[field]:
+                        fields[field] = value
+                    elif (
+                        field == "ExecMainStatus"
+                        and re.fullmatch(r"[0-9]{1,3}", value)
+                        and int(value) <= 255
+                    ):
+                        fields[field] = value
+        except subprocess.TimeoutExpired:
+            fields["query_result"] = "timeout"
+        except Exception:
+            # Diagnostics must neither replace the activation failure nor export
+            # exception text, argv, unit properties or the service journal.
+            fields["query_result"] = "unavailable"
+    for label, url, grafana in MONITORING_READY:
+        evidence["attempts"][label] = 1
+        try:
+            with request(url, monitoring=grafana, timeout=2) as response:
+                evidence["last"][label] = {"http_status": response.status}
+        except urllib.error.HTTPError as error:
+            evidence["last"][label] = {"http_status": error.code}
+            error.close()
+        except TransportFailure as error:
+            transport = {"endpoint": label}
+            if error.transport.get("error_type") in {
+                "TimeoutError",
+                "ConnectionRefusedError",
+                "ConnectionResetError",
+                "OSError",
+                "gaierror",
+                "str",
+            }:
+                transport["error_type"] = error.transport["error_type"]
+            if "errno" in error.transport:
+                transport["errno"] = error.transport["errno"]
+            evidence["last"][label] = transport
+        except TimeoutError:
+            evidence["last"][label] = {"endpoint": label, "error_type": "TimeoutError"}
+        except Exception:
+            evidence["last"][label] = {"reason": "diagnostic_unavailable"}
+    return evidence
 
 
 def wait_monitoring_ready(*, timeout=180, interval=2):
@@ -811,7 +976,14 @@ def main():
                     ),
                     **(
                         {"readiness": error.readiness}
-                        if isinstance(error, MonitoringReadinessFailure)
+                        if isinstance(
+                            error, (MonitoringReadinessFailure, MonitoringActivationFailure)
+                        )
+                        else {}
+                    ),
+                    **(
+                        {"bootstrap": error.bootstrap}
+                        if isinstance(error, MonitoringActivationFailure)
                         else {}
                     ),
                 }

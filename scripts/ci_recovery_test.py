@@ -16,6 +16,68 @@ import ci_recovery as ci
 
 
 class RecoveryRunnerBoundaryTests(unittest.TestCase):
+    def test_activation_failure_exports_only_fixed_phase_and_post_failure_status(self):
+        bootstrap = {
+            "outcome": "nonzero_exit",
+            "phase": "grafana_verification",
+            "attempt": 3,
+            "exit_code": 1,
+            "snapshot_after_failure": True,
+            "http_status_only": True,
+        }
+        payload = {
+            "result": "failed",
+            "reason": "platform_observability_activate_failed",
+            "bootstrap": {**bootstrap, "stderr": "private-secret", "command": ["private-secret"]},
+            "readiness": {
+                "last": {"grafana": {"http_status": 200, "body": "private-secret"}},
+                "units": {
+                    "grafana-server.service": {
+                        "query_result": "timeout",
+                        "Environment": "private-secret",
+                    },
+                    "private-secret": {"query_result": "ok"},
+                },
+            },
+        }
+        diagnostic = ci.safe_guest_diagnostic(json.dumps(payload).encode(), b"")
+        self.assertEqual(diagnostic["guest_bootstrap"], bootstrap)
+        self.assertEqual(diagnostic["guest_readiness"]["last"], {"grafana": {"http_status": 200}})
+        self.assertEqual(
+            diagnostic["guest_readiness"]["units"],
+            {"grafana-server.service": {"query_result": "timeout"}},
+        )
+        self.assertNotIn("private-secret", json.dumps(diagnostic))
+
+    def test_activation_marker_rejects_unknown_unbounded_and_boolean_fields(self):
+        bootstrap = {
+            "outcome": "nonzero_exit",
+            "phase": "http_readiness",
+            "attempt": 45,
+            "exit_code": 1,
+            "snapshot_after_failure": True,
+            "http_status_only": True,
+        }
+        for field, values in {
+            "phase": ("private-secret", ["private-secret"], None),
+            "attempt": (-1, 46, True, "private-secret"),
+            "exit_code": (0, -1, 256, True, "private-secret"),
+        }.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    result = ci.safe_bootstrap_diagnostic({**bootstrap, field: value})
+                    self.assertNotIn("phase", result)
+                    self.assertNotIn("attempt", result)
+                    self.assertNotIn("private-secret", json.dumps(result))
+        for changes in (
+            {"outcome": "private-secret"},
+            {"outcome": []},
+            {"snapshot_after_failure": 1},
+            {"http_status_only": False},
+        ):
+            self.assertEqual(ci.safe_bootstrap_diagnostic({**bootstrap, **changes}), {})
+        self.assertNotIn("phase", ci.safe_bootstrap_diagnostic({**bootstrap, "outcome": "timeout"}))
+
     def test_management_failure_preserves_only_fixed_reason_type_and_bounded_line(self):
         payload = {
             "result": "failed",
