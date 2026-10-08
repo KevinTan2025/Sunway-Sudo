@@ -1,14 +1,14 @@
 """Real HTTP startup delays remain distinct from a failed recovered service."""
 
-from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-from pathlib import Path
 import socket
 import sys
 import threading
-from types import SimpleNamespace
 import urllib.error
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -66,6 +66,20 @@ def local_readiness(monkeypatch):
     monkeypatch.setattr(platform, "request", dynamic_port)
 
 
+@pytest.fixture
+def readiness_clock(monkeypatch):
+    clock = SimpleNamespace(now=0.0)
+
+    def sleep(seconds):
+        assert seconds >= 0
+        clock.now += seconds
+
+    # Keep the HTTP server's real clock untouched. Logical retries leave each
+    # real request its full three-second budget, regardless of runner load.
+    monkeypatch.setattr(platform, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep))
+    return clock
+
+
 def test_reboot_waits_for_actual_delayed_grafana_http_without_restarting_services(
     monkeypatch, local_readiness
 ):
@@ -83,7 +97,7 @@ def test_reboot_waits_for_actual_delayed_grafana_http_without_restarting_service
 
 
 def test_a_permanently_failed_monitoring_endpoint_remains_fatal_and_diagnostic(
-    monkeypatch, local_readiness
+    monkeypatch, local_readiness, readiness_clock
 ):
     calls = []
 
@@ -94,15 +108,68 @@ def test_a_permanently_failed_monitoring_endpoint_remains_fatal_and_diagnostic(
         )
 
     monkeypatch.setattr(platform.subprocess, "run", status)
-    with startup_server(permanent=True) as (port, _):
+    with startup_server(permanent=True) as (port, requests):
         monkeypatch.setattr(platform, "MONITORING_READY", endpoints(port))
         with pytest.raises(platform.MonitoringReadinessFailure) as caught:
-            platform.wait_monitoring_ready(timeout=0.15, interval=0.01)
+            platform.wait_monitoring_ready(timeout=9, interval=3)
     evidence = caught.value.readiness
+    assert evidence["attempts"] == {"prometheus": 1, "node-exporter": 1, "grafana": 3}
+    assert requests.count("/grafana") == 3
+    assert readiness_clock.now == 9
     assert evidence["last"] == {"grafana": {"http_status": 503}}
+    assert len(calls) == len(platform.MONITORING)
     assert all(args[:2] == ["systemctl", "show"] for args in calls)
     assert "password" not in json.dumps(evidence)
     assert all(state["ActiveState"] == "failed" for state in evidence["units"].values())
+
+
+def test_a_final_readiness_timeout_replaces_an_earlier_actual_http_failure(
+    monkeypatch, local_readiness, readiness_clock
+):
+    calls = []
+    budgets = []
+    http_failures = []
+    grafana_attempts = 0
+    real_request = platform.request
+
+    def final_timeout(url, **kwargs):
+        nonlocal grafana_attempts
+        budgets.append(kwargs["timeout"])
+        if url.endswith("/grafana"):
+            grafana_attempts += 1
+            if grafana_attempts == 2:
+                readiness_clock.now += kwargs["timeout"]
+                raise TimeoutError("private endpoint?token=hidden")
+        try:
+            return real_request(url, **kwargs)
+        except urllib.error.HTTPError as error:
+            http_failures.append(error.code)
+            raise
+
+    def status(args, **kwargs):
+        calls.append(args)
+        return SimpleNamespace(
+            stdout="ActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainStatus=1\nSecret=password\n"
+        )
+
+    monkeypatch.setattr(platform, "request", final_timeout)
+    monkeypatch.setattr(platform.subprocess, "run", status)
+    with startup_server(permanent=True) as (port, requests):
+        monkeypatch.setattr(platform, "MONITORING_READY", endpoints(port))
+        with pytest.raises(platform.MonitoringReadinessFailure) as caught:
+            platform.wait_monitoring_ready(timeout=6, interval=3)
+    evidence = caught.value.readiness
+    assert evidence["attempts"] == {"prometheus": 1, "node-exporter": 1, "grafana": 2}
+    assert requests == ["/prometheus", "/node-exporter", "/grafana"]
+    assert budgets == [3, 3, 3, 3]
+    assert http_failures == [503]
+    assert readiness_clock.now == 6
+    assert evidence["last"] == {"grafana": {"reason": "readiness_timeout_or_invalid_json"}}
+    assert len(calls) == len(platform.MONITORING)
+    assert all(args[:2] == ["systemctl", "show"] for args in calls)
+    assert all(state["ActiveState"] == "failed" for state in evidence["units"].values())
+    assert "hidden" not in json.dumps(evidence)
+    assert "password" not in json.dumps(evidence)
 
 
 def test_actual_failed_connection_reports_only_safe_diagnostics():
