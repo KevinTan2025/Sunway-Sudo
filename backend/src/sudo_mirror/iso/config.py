@@ -1,7 +1,7 @@
-from dataclasses import dataclass, field
-from pathlib import Path
 import re
 import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlsplit
 
 UBUNTU_SIGNERS = ("843938DF228D22F7B3742BC0D94AA3F0EFE21092",)
@@ -25,6 +25,7 @@ class IsoSettings:
     gpgv_binary: str = "/usr/bin/gpgv"
     tunasync_binary: str = "/usr/local/bin/tunasync"
     curl_binary: str = "/usr/bin/curl"
+    rsync_binary: str = "/usr/bin/rsync"
     min_free_bytes: int = 2 * 1024**3
     max_iso_bytes: int = 8 * 1024**3
     max_staging_bytes: int = 10 * 1024**3
@@ -35,6 +36,7 @@ class IsoSettings:
     heartbeat_seconds: int = 20
     fixture: bool = False
     fixture_sources: dict[str, str] = field(default_factory=dict)
+    fixture_rsync_sources: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self):
         if (
@@ -50,8 +52,25 @@ class IsoSettings:
         for values in self.fingerprints.values():
             if not values or any(not re.fullmatch(r"[A-F0-9]{40}", value) for value in values):
                 raise ValueError("Signing fingerprints must be full uppercase 40-digit values")
-        if not self.fixture and self.fixture_sources:
+        if not self.fixture and (self.fixture_sources or self.fixture_rsync_sources):
             raise ValueError("Fixture sources cannot be enabled in upstream mode")
+        for source in self.fixture_rsync_sources.values():
+            parts = urlsplit(source)
+            if (
+                parts.scheme != "rsync"
+                or parts.hostname != "127.0.0.1"
+                or parts.username
+                or parts.password
+                or parts.query
+                or parts.fragment
+                or "\\" in source
+                or "%" in source
+                or parts.port is not None
+                and not 1 <= parts.port <= 65535
+                or any(part in (".", "..") for part in parts.path.split("/"))
+                or not re.fullmatch(r"/[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+\.iso", parts.path)
+            ):
+                raise ValueError("Fixture rsync sources must be exact loopback ISO objects")
         origin = urlsplit(self.public_base_url)
         if (
             origin.scheme != "https"
