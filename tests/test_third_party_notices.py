@@ -96,6 +96,7 @@ def test_runtime_register_distinguishes_pins_from_installed_inventory():
     entries = {entry["name"]: entry for entry in notices.runtime_components()}
     required = {
         "Nginx",
+        "POSIX ACL utilities",
         "Apt-Cacher NG",
         "tunasync",
         "Prometheus",
@@ -126,6 +127,12 @@ def test_runtime_register_distinguishes_pins_from_installed_inventory():
         in entries["tunasync"]["version"]
     )
     assert "Source package pin 13.2.3" in entries["Grafana OSS"]["version"]
+    acl = entries["POSIX ACL utilities"]
+    assert acl["inventory_key"] == "acl"
+    assert acl["installed_license"] == "/usr/share/doc/acl/copyright"
+    assert "GPL-2.0-or-later" in acl["license"]
+    assert "libacl" in acl["license"] and "LGPL-2.1-or-later" in acl["license"]
+    assert "tools/setfacl.c" in acl["license"]
     for name in required - {"tunasync", "Grafana OSS", "Linux WireGuard module"}:
         assert entries[name]["version"].startswith(
             "OS-managed; exact installed identity: dpkg-query"
@@ -178,13 +185,19 @@ def test_observed_inventory_is_displayed_separately_from_source_pins():
     assert "Source pin v0.10.0" in text
     assert "observed values from that host" in text
     assert "Installed version:" not in notices.runtime_notice()
-    del observed["versions"]["rsync"]
+
+
+@pytest.mark.parametrize("package", ["rsync", "acl"])
+def test_missing_required_runtime_role_cannot_be_accepted_as_a_complete_inventory(package):
+    observed = observed_inventory()
+    del observed["versions"][package]
     with pytest.raises(ValueError, match="incomplete"):
         notices.runtime_notice(observed=observed)
 
 
 def test_installed_inventory_reads_only_target_identities(monkeypatch):
     observed = observed_inventory()
+    observed["versions"]["acl"] = "2.3.2-2+b1"
     calls = []
 
     def run(arguments, **options):
@@ -196,6 +209,7 @@ def test_installed_inventory_reads_only_target_identities(monkeypatch):
                 "-W",
                 "-f=${Package}\t${Version}\t${db:Status-Status}\n",
             ]
+            assert "acl" in arguments[3:]
             return subprocess.CompletedProcess(
                 arguments,
                 0,
@@ -215,6 +229,7 @@ def test_installed_inventory_reads_only_target_identities(monkeypatch):
     assert len(calls) == 2
     assert inventory["versions"]["tunasync"] == "0.10.0"
     assert inventory["versions"]["grafana"] == "13.2.3"
+    assert inventory["versions"]["acl"] == observed["versions"]["acl"]
     assert "Python " in inventory["versions"]["python-sqlite"]
     assert inventory["versions"]["linux-kernel"] == notices.platform.release()
 

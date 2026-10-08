@@ -27,6 +27,9 @@ import tempfile
 import time
 import urllib.request
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy"))
+from observability_readiness import safe_summary as safe_activation_readiness
+
 IMAGE_BUILD = "20261001-2618"
 IMAGE_URL = (
     "https://cloud.debian.org/images/cloud/trixie/"
@@ -104,6 +107,7 @@ def safe_readiness_diagnostic(value):
             if last.get("reason") in {
                 "unhealthy_readiness_response",
                 "readiness_timeout_or_invalid_json",
+                "diagnostic_unavailable",
             }:
                 selected["reason"] = last["reason"]
             if selected:
@@ -158,6 +162,13 @@ def safe_readiness_diagnostic(value):
                 for field, val in fields.items()
                 if field in enums and isinstance(val, str) and val in enums[field]
             }
+            if isinstance(fields.get("query_result"), str) and fields["query_result"] in {
+                "ok",
+                "nonzero_exit",
+                "timeout",
+                "unavailable",
+            }:
+                selected["query_result"] = fields["query_result"]
             code = fields.get("ExecMainStatus")
             if (
                 isinstance(code, str)
@@ -165,7 +176,71 @@ def safe_readiness_diagnostic(value):
                 and 0 <= int(code) <= 255
             ):
                 selected["ExecMainStatus"] = code
+            restarts = fields.get("NRestarts")
+            if (
+                isinstance(restarts, str)
+                and re.fullmatch(r"[0-9]{1,7}", restarts)
+                and int(restarts) <= 1000000
+            ):
+                selected["NRestarts"] = restarts
+            for field, limit in (
+                ("MemoryCurrent", 64 * 1024**3),
+                ("MemoryPeak", 64 * 1024**3),
+                ("ExecMainStartAgeSeconds", 365 * 86400),
+            ):
+                if type(fields.get(field)) is int and 0 <= fields[field] <= limit:
+                    selected[field] = fields[field]
+            events = fields.get("memory_events")
+            if isinstance(events, dict) and all(
+                type(events.get(field)) is int and 0 <= events[field] <= 1000000
+                for field in ("oom", "oom_kill")
+            ):
+                selected["memory_events"] = {field: events[field] for field in ("oom", "oom_kill")}
             result["units"][name] = selected
+    return result
+
+
+def safe_bootstrap_diagnostic(value):
+    if (
+        not isinstance(value, dict)
+        or not isinstance(value.get("outcome"), str)
+        or value.get("outcome") not in {"nonzero_exit", "timeout"}
+        or value.get("snapshot_after_failure") is not True
+        or value.get("http_status_only") is not True
+    ):
+        return {}
+    result = {
+        "outcome": value["outcome"],
+        "snapshot_after_failure": True,
+        "http_status_only": True,
+    }
+    if value.get("readiness_method") == "resident_deadline":
+        result["readiness_method"] = "resident_deadline"
+    if type(value.get("exit_code")) is int and 1 <= value["exit_code"] <= 255:
+        result["exit_code"] = value["exit_code"]
+    if (
+        value["outcome"] == "nonzero_exit"
+        and "exit_code" in result
+        and isinstance(value.get("phase"), str)
+        and value.get("phase")
+        in {
+            "arguments",
+            "profile_guard",
+            "prerequisites",
+            "lock",
+            "storage",
+            "credentials",
+            "units",
+            "prometheus_config",
+            "service_start",
+            "http_readiness",
+            "listeners",
+            "grafana_verification",
+        }
+        and type(value.get("attempt")) is int
+        and 0 <= value["attempt"] <= 45
+    ):
+        result.update(phase=value["phase"], attempt=value["attempt"])
     return result
 
 
@@ -209,6 +284,12 @@ def safe_guest_diagnostic(stdout, stderr):
                     readiness = safe_readiness_diagnostic(value["readiness"])
                     if readiness:
                         diagnostic["guest_readiness"] = readiness
+                bootstrap = safe_bootstrap_diagnostic(value.get("bootstrap"))
+                if bootstrap:
+                    diagnostic["guest_bootstrap"] = bootstrap
+                activation = safe_activation_readiness(value.get("activation_readiness"))
+                if activation:
+                    diagnostic["guest_activation_readiness"] = activation
                 storage = value.get("storage")
                 if isinstance(storage, dict) and storage.get("image") in ("iso", "apt", "metrics"):
                     fields = ("expected_bytes", "logical_bytes", "allocated_bytes")
@@ -270,7 +351,29 @@ def safe_qemu_diagnostic(stderr):
     lowered = stderr[:65536].lower()
     for pattern, reason in patterns:
         if pattern in lowered:
-            return {"qemu_reason": reason}
+            diagnostic = {"qemu_reason": reason}
+            if reason == "kvm_initialization_failed":
+                categories = {
+                    b"permission denied": "permission_denied",
+                    b"operation not permitted": "operation_not_permitted",
+                    b"device or resource busy": "device_busy",
+                    b"invalid argument": "invalid_argument",
+                    b"operation not supported": "not_supported",
+                    b"not supported": "not_supported",
+                }
+                lines = lowered.split(b"\n")
+                # A capped read may end mid-message; never classify its tail.
+                if len(lowered) == 65536:
+                    lines.pop()
+                for line in lines:
+                    line = line.removesuffix(b"\r").removeprefix(b"qemu-system-x86_64: ")
+                    prefix = b"failed to initialize kvm: "
+                    if line.startswith(prefix):
+                        category = categories.get(line[len(prefix) :])
+                        if category:
+                            diagnostic["qemu_kvm_category"] = category
+                            break
+            return diagnostic
     return {"qemu_reason": "unclassified_startup_error"}
 
 

@@ -16,6 +16,68 @@ import ci_recovery as ci
 
 
 class RecoveryRunnerBoundaryTests(unittest.TestCase):
+    def test_activation_failure_exports_only_fixed_phase_and_post_failure_status(self):
+        bootstrap = {
+            "outcome": "nonzero_exit",
+            "phase": "grafana_verification",
+            "attempt": 3,
+            "exit_code": 1,
+            "snapshot_after_failure": True,
+            "http_status_only": True,
+        }
+        payload = {
+            "result": "failed",
+            "reason": "platform_observability_activate_failed",
+            "bootstrap": {**bootstrap, "stderr": "private-secret", "command": ["private-secret"]},
+            "readiness": {
+                "last": {"grafana": {"http_status": 200, "body": "private-secret"}},
+                "units": {
+                    "grafana-server.service": {
+                        "query_result": "timeout",
+                        "Environment": "private-secret",
+                    },
+                    "private-secret": {"query_result": "ok"},
+                },
+            },
+        }
+        diagnostic = ci.safe_guest_diagnostic(json.dumps(payload).encode(), b"")
+        self.assertEqual(diagnostic["guest_bootstrap"], bootstrap)
+        self.assertEqual(diagnostic["guest_readiness"]["last"], {"grafana": {"http_status": 200}})
+        self.assertEqual(
+            diagnostic["guest_readiness"]["units"],
+            {"grafana-server.service": {"query_result": "timeout"}},
+        )
+        self.assertNotIn("private-secret", json.dumps(diagnostic))
+
+    def test_activation_marker_rejects_unknown_unbounded_and_boolean_fields(self):
+        bootstrap = {
+            "outcome": "nonzero_exit",
+            "phase": "http_readiness",
+            "attempt": 45,
+            "exit_code": 1,
+            "snapshot_after_failure": True,
+            "http_status_only": True,
+        }
+        for field, values in {
+            "phase": ("private-secret", ["private-secret"], None),
+            "attempt": (-1, 46, True, "private-secret"),
+            "exit_code": (0, -1, 256, True, "private-secret"),
+        }.items():
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    result = ci.safe_bootstrap_diagnostic({**bootstrap, field: value})
+                    self.assertNotIn("phase", result)
+                    self.assertNotIn("attempt", result)
+                    self.assertNotIn("private-secret", json.dumps(result))
+        for changes in (
+            {"outcome": "private-secret"},
+            {"outcome": []},
+            {"snapshot_after_failure": 1},
+            {"http_status_only": False},
+        ):
+            self.assertEqual(ci.safe_bootstrap_diagnostic({**bootstrap, **changes}), {})
+        self.assertNotIn("phase", ci.safe_bootstrap_diagnostic({**bootstrap, "outcome": "timeout"}))
+
     def test_management_failure_preserves_only_fixed_reason_type_and_bounded_line(self):
         payload = {
             "result": "failed",
@@ -101,7 +163,9 @@ class RecoveryRunnerBoundaryTests(unittest.TestCase):
             "guest_exited_before_ssh",
             1,
             phase="qemu_boot",
-            diagnostic={"qemu_reason": "kvm_initialization_failed"},
+            diagnostic=ci.safe_qemu_diagnostic(
+                b"qemu-system-x86_64: failed to initialize kvm: Invalid argument\n"
+            ),
         )
         events = []
         failed.destroy.side_effect = lambda: events.append("destroy_failed")
@@ -132,6 +196,16 @@ class RecoveryRunnerBoundaryTests(unittest.TestCase):
         self.assertEqual(events, ["create_kvm", "destroy_failed", "create_tcg"])
         self.assertEqual(stage["accelerator"], "tcg")
         self.assertEqual([v["result"] for v in stage["boot_attempts"]], ["failed", "passed"])
+        self.assertEqual(
+            stage["boot_attempts"][0]["diagnostic"],
+            {
+                "reason": "guest_exited_before_ssh",
+                "exit_code": 1,
+                "phase": "qemu_boot",
+                "qemu_reason": "kvm_initialization_failed",
+                "qemu_kvm_category": "invalid_argument",
+            },
+        )
         self.assertNotIn("private-password", json.dumps(stage))
 
     def test_explicit_kvm_and_application_errors_never_fall_back(self):
@@ -141,7 +215,9 @@ class RecoveryRunnerBoundaryTests(unittest.TestCase):
                 ci.HarnessFailure(
                     "guest_exited_before_ssh",
                     1,
-                    diagnostic={"qemu_reason": "kvm_initialization_failed"},
+                    diagnostic=ci.safe_qemu_diagnostic(
+                        b"qemu-system-x86_64: failed to initialize kvm: Invalid argument\n"
+                    ),
                 ),
             ),
             (True, ci.HarnessFailure("guest_command_failed", 1, phase="guest_setup")),
@@ -185,6 +261,79 @@ class RecoveryRunnerBoundaryTests(unittest.TestCase):
         for raw, reason in examples:
             self.assertEqual(ci.safe_qemu_diagnostic(raw), {"qemu_reason": reason})
             self.assertNotIn("private", json.dumps(ci.safe_qemu_diagnostic(raw)))
+
+    def test_kvm_initialization_category_requires_an_exact_known_suffix(self):
+        messages = (
+            (b"Permission denied", "permission_denied"),
+            (b"Operation not permitted", "operation_not_permitted"),
+            (b"Device or resource busy", "device_busy"),
+            (b"Invalid argument", "invalid_argument"),
+            (b"Operation not supported", "not_supported"),
+            (b"Not supported", "not_supported"),
+        )
+        for suffix, category in messages:
+            for prefix in (b"", b"qemu-system-x86_64: "):
+                for ending in (b"", b"\n", b"\r\n"):
+                    with self.subTest(suffix=suffix, prefix=prefix, ending=ending):
+                        raw = (
+                            b"private-path /runner/secret-key private-command --password=secret\n"
+                            + prefix
+                            + b"failed to initialize kvm: "
+                            + suffix
+                            + ending
+                        )
+                        self.assertEqual(
+                            ci.safe_qemu_diagnostic(raw),
+                            {
+                                "qemu_reason": "kvm_initialization_failed",
+                                "qemu_kvm_category": category,
+                            },
+                        )
+
+    def test_kvm_initialization_category_rejects_unrelated_or_private_text(self):
+        messages = (
+            b"qemu-system-x86_64: failed to initialize kvm",
+            b"failed to initialize kvm: private-secret",
+            b"failed to initialize kvm: Permission denied private-secret",
+            b"failed to initialize kvm: Permission denied: /private-secret/key",
+            b"failed to initialize kvm: Permission denied (13)",
+            b"failed to initialize kvm: 13",
+            b"failed to initialize kvm: Invalid argument (-22)",
+            b"failed to initialize kvm: Permission denied\x00private-secret",
+            b"failed to initialize kvm: Permission denied\rprivate-secret",
+            b"failed to initialize kvm: private-secret\nPermission denied",
+            b"failed to initialize kvm:\nPermission denied",
+            b"private-secret: failed to initialize kvm: Permission denied",
+            b"qemu-system-x86_64: -drive private-secret: failed to initialize kvm: Permission denied",
+            b"qemu-system-x86_64: failed to initialize kvm: Permission denied ",
+            b"qemu-system-x86_64: failed to initialize kvm: Not supported yet",
+        )
+        for raw in messages:
+            with self.subTest(raw=raw):
+                self.assertEqual(
+                    ci.safe_qemu_diagnostic(raw), {"qemu_reason": "kvm_initialization_failed"}
+                )
+
+    def test_kvm_initialization_category_preserves_input_bound_and_reason_priority(self):
+        message = b"qemu-system-x86_64: failed to initialize kvm: Permission denied"
+        # The private suffix is beyond the capped read; the apparent match is incomplete.
+        padding = b"x" * (65536 - len(message) - 1) + b"\n"
+        self.assertEqual(
+            ci.safe_qemu_diagnostic(padding + message + b" private-secret"),
+            {"qemu_reason": "kvm_initialization_failed"},
+        )
+        self.assertEqual(
+            ci.safe_qemu_diagnostic(b"x" * 65536 + b"\n" + message),
+            {"qemu_reason": "unclassified_startup_error"},
+        )
+        self.assertEqual(
+            ci.safe_qemu_diagnostic(message + b"\n" + b"x" * 65536),
+            {"qemu_reason": "kvm_initialization_failed", "qemu_kvm_category": "permission_denied"},
+        )
+        self.assertEqual(
+            ci.safe_qemu_diagnostic(b"Cannot allocate memory\n" + message + b"\n"),
+            {"qemu_reason": "memory_allocation_failed"},
+        )
 
     @unittest.skipUnless(os.name == "posix", "SQLite creation modes require POSIX")
     def test_initial_sqlite_mode_matches_api_unit_umask(self):

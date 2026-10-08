@@ -19,7 +19,7 @@ script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 guard=(--profile "$profile")
 [[ -z $commit ]] || guard+=(--commit "$commit")
 python3 "$script_dir/runtime_profile.py" "${guard[@]}"
-for command in flock stat findmnt mountpoint fallocate mkfs.ext4 blkid losetup systemctl systemd-analyze nginx install python3; do
+for command in flock stat findmnt mountpoint fallocate mkfs.ext4 blkid losetup systemctl systemd-analyze nginx install python3 setfacl; do
     command -v "$command" >/dev/null || die "Missing prerequisite: $command"
 done
 [[ -x /usr/sbin/apt-cacher-ng && -x /usr/lib/apt-cacher-ng/acngtool ]] || die 'Install apt-cacher-ng while its vendor service is masked before running this script.'
@@ -90,6 +90,8 @@ install -d -m 0700 -o root -g root "$image_dir"
 install -d -m 0750 -o root -g apt-cacher-ng "$config_dir"
 install -d -m 2750 -o apt-cacher-ng -g sudo-app /var/log/sudo-apt
 install -d -m 2750 -o root -g sudo-app /var/log/sudo-downloads
+# Grant log reopening without adding workers to the log-reader group.
+setfacl --no-mask -m u:www-data:--x /var/log/sudo-downloads
 if [[ ! -e /var/log/sudo-downloads/apt.log ]]; then
     install -m 0640 -o www-data -g sudo-app /dev/null /var/log/sudo-downloads/apt.log
 fi

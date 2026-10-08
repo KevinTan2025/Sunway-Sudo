@@ -42,6 +42,14 @@ def runtime_components(deploy: Path = DEPLOY) -> list[dict]:
             "https://nginx.org/LICENSE",
         ),
         (
+            "POSIX ACL utilities",
+            "Named-user directory traversal ACLs for Nginx log reopening",
+            "acl",
+            "https://savannah.nongnu.org/projects/acl/",
+            "GPL-2.0-or-later; libacl and specified helper sources (including tools/setfacl.c): LGPL-2.1-or-later",
+            "https://sources.debian.org/src/acl/2.3.2-2/debian/copyright/; installed /usr/share/doc/acl/copyright",
+        ),
+        (
             "Apt-Cacher NG",
             "Approved-origin, on-demand binary package cache",
             "apt-cacher-ng",
