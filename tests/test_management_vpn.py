@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import textwrap
+import types
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -61,6 +62,133 @@ def test_public_deployment_and_private_administration_have_distinct_rules():
     assert management.ssh_policy("ci-reduced").endswith(
         "AllowUsers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy\n"
     )
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_effective_policy_accepts_exact_sshd_principals_in_both_output_formats(monkeypatch, split):
+    allowed = (f"root@{management.CLIENT}/32", f"sudo-dev@{management.CLIENT}/32", "sudo-deploy")
+    denied = ("root", "sudo-dev")
+    output = "port 22\nport 2222\n"
+    for keyword, principals in (("allowusers", allowed), ("denyusers", denied)):
+        output += (
+            "".join(f"{keyword} {principal}\n" for principal in principals)
+            if split
+            else keyword + " " + " ".join(principals) + "\n"
+        )
+    calls = []
+
+    def run(args):
+        calls.append(args)
+        return output if args[0] == "/usr/sbin/sshd" else "LISTEN 0 128 0.0.0.0:2222"
+
+    monkeypatch.setattr(management, "run", run)
+    management.effective_policy()
+    assert len([args for args in calls if args[0] == "/usr/sbin/sshd"]) == 2
+    assert calls[-1] == ["ss", "-H", "-ltn", "sport = :2222"]
+
+
+@pytest.mark.parametrize("split", [True, False])
+def test_recovery_policy_accepts_exact_nat_principals_without_denials(split):
+    allowed = ("root@10.0.2.2/32", "sudo-dev@10.0.2.2/32", "sudo-deploy")
+    output = (
+        "\n".join("allowusers " + principal for principal in reversed(allowed))
+        if split
+        else "allowusers " + " ".join(allowed)
+    )
+    management.validate_ssh_users(output, allowed=allowed)
+
+
+@pytest.mark.parametrize(
+    "changed",
+    [
+        "allowusers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy intruder",
+        "allowusers root sudo-dev@10.0.2.2/32 sudo-deploy",
+        "allowusers root@10.0.2.0/24 sudo-dev@10.0.2.2/32 sudo-deploy",
+        "allowusers root@10.0.2.2/32 sudo-dev@* sudo-deploy",
+        "allowusers root@10.0.2.2/32 sudo-dev@10.0.2.2/32",
+        "allowusers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy sudo-deploy",
+        "allowusers root@10.0.2.2/32\nallowusers sudo-dev@10.0.2.2/32\nallowusers sudo-deploy\nallowusers sudo-deploy",
+        "allowusers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy\nallowusers",
+        "allowusers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy\ndenyusers root",
+        "allowusers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy\ndenyusers",
+        "allowusers=root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy",
+        "allowusers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy\nAllowUsers intruder",
+        "allowusers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy\ndenyusers=intruder",
+        "allowusers root@10.0.2.2/32,sudo-dev@10.0.2.2/32,sudo-deploy",
+        "allowusers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy\x00",
+    ],
+)
+def test_effective_principal_validation_rejects_expansion_duplicates_and_malformed_output(changed):
+    with pytest.raises(management.ManagementError, match="unexpected_effective_ssh_users"):
+        management.validate_ssh_users(
+            changed, allowed=("root@10.0.2.2/32", "sudo-dev@10.0.2.2/32", "sudo-deploy")
+        )
+
+
+@pytest.mark.parametrize(
+    "denied",
+    ["", "denyusers root", "denyusers root sudo-dev intruder", "denyusers root sudo-dev root"],
+)
+def test_development_policy_rejects_missing_expanded_or_duplicate_denials(monkeypatch, denied):
+    output = f"allowusers root@{management.CLIENT}/32 sudo-dev@{management.CLIENT}/32 sudo-deploy\n{denied}"
+    monkeypatch.setattr(management, "run", lambda args: output)
+    with pytest.raises(management.ManagementError, match="public_admin_policy_not_enforcing"):
+        management.effective_policy()
+
+
+@pytest.mark.parametrize(
+    "error,reason,error_type",
+    [
+        (
+            AssertionError("management_peer_scope_changed"),
+            "management_peer_scope_changed",
+            "AssertionError",
+        ),
+        (AssertionError("private-key-material"), "management_validation_failed", "AssertionError"),
+        (
+            management.ManagementError("unexpected_effective_ssh_users"),
+            "unexpected_effective_ssh_users",
+            "ManagementError",
+        ),
+        (
+            subprocess.TimeoutExpired(["wg", "private-key-material"], 1),
+            "management_validation_failed",
+            "TimeoutExpired",
+        ),
+        (
+            type("private_key_material", (Exception,), {})("private-key-material"),
+            "management_validation_failed",
+            "Exception",
+        ),
+    ],
+)
+def test_actual_management_heredoc_emits_only_bounded_failure_json(
+    monkeypatch, capsys, error, reason, error_type
+):
+    script = (ROOT / "scripts/ci_recovery_guest.sh").read_text()
+    heredoc = script.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+    profile = types.ModuleType("runtime_profile")
+
+    def reject(*args):
+        raise error
+
+    profile.validate_profile = reject
+    monkeypatch.setitem(sys.modules, "runtime_profile", profile)
+    monkeypatch.setitem(sys.modules, "management_vpn", management)
+    monkeypatch.setattr(sys, "argv", ["-", "management-fixture", "a" * 40, str(ROOT)])
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    with pytest.raises(SystemExit) as exit_error:
+        exec(compile(heredoc, "<stdin>", "exec"), {})
+    assert exit_error.value.code == 1
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert captured.err == ""
+    assert set(payload) == {"result", "reason", "error_type", "script_line"}
+    assert payload["result"] == "failed"
+    assert payload["reason"] == reason and payload["error_type"] == error_type
+    assert 1 <= payload["script_line"] <= len(heredoc.splitlines())
+    assert "private-key-material" not in captured.out
+    assert "private_key_material" not in captured.out
 
 
 def test_activation_rejects_a_recent_handshake_without_vpn_ssh(monkeypatch):

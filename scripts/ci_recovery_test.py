@@ -16,6 +16,34 @@ import ci_recovery as ci
 
 
 class RecoveryRunnerBoundaryTests(unittest.TestCase):
+    def test_management_failure_preserves_only_fixed_reason_type_and_bounded_line(self):
+        payload = {
+            "result": "failed",
+            "reason": "unexpected_effective_ssh_users",
+            "error_type": "ManagementError",
+            "script_line": 117,
+            "command": ["wg", "private-key-material"],
+            "stderr": "private-key-material",
+        }
+        marker = b"SUDO_CI_DIAGNOSTIC phase=management_fixture line=26 exit=1\n"
+        diagnostic = ci.safe_guest_diagnostic(json.dumps(payload).encode(), marker)
+        self.assertEqual(
+            diagnostic,
+            {
+                "guest_phase": "management_fixture",
+                "guest_script_line": 117,
+                "guest_exit_code": 1,
+                "guest_reason": "unexpected_effective_ssh_users",
+                "guest_error_type": "ManagementError",
+            },
+        )
+        self.assertNotIn("private-key-material", json.dumps(diagnostic))
+        for line in (-1, 0, 10001, True, "private-key-material"):
+            payload["script_line"] = line
+            self.assertNotIn(
+                "guest_script_line", ci.safe_guest_diagnostic(json.dumps(payload).encode(), b"")
+            )
+
     def test_http_failure_keeps_endpoint_errno_and_service_state_without_private_fields(self):
         payload = {
             "result": "failed",
