@@ -250,11 +250,14 @@ def loopback_rsync(tmp_path, source):
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
     config = tmp_path / "rsyncd.conf"
+    # Explicit gid invokes setgroups even when it names the current group.
+    # Unprivileged runners must retain the daemon's existing credentials.
+    credentials = f"uid = {os.getuid()}\ngid = {os.getgid()}\n" if os.geteuid() == 0 else ""
     config.write_text(
         f"pid file = {tmp_path / 'rsyncd.pid'}\n"
         f"log file = {tmp_path / 'rsyncd.log'}\n"
         "use chroot = no\n"
-        f"uid = {os.getuid()}\ngid = {os.getgid()}\n"
+        f"{credentials}"
         "[iso]\n"
         f"path = {source}\n"
         "read only = yes\nlist = no\n"
@@ -288,6 +291,18 @@ def loopback_rsync(tmp_path, source):
         process.communicate(timeout=5)
 
 
+def fixture_transfer_diagnostics(tmp_path):
+    # Only this disposable fixture's bounded logs enter failed test assertions.
+    # Production attempts keep their private staging diagnostics unchanged.
+    paths = [tmp_path / "rsyncd.log", *tmp_path.glob("staging/*/*.log")]
+    paths.extend(tmp_path.glob("staging/*/logs/*.log"))
+    return {
+        str(path.relative_to(tmp_path)): path.read_text(errors="replace")[-4096:]
+        for path in paths
+        if path.is_file() and not path.is_symlink()
+    }
+
+
 @pytest.mark.skipif(
     os.name != "posix" or not os.environ.get("SUDO_TEST_TUNASYNC"),
     reason="Requires the pinned Linux tunasync binary and real loopback rsync daemon",
@@ -319,7 +334,11 @@ def test_real_rsync_and_https_fallback_preserve_signature_hash_publication_guard
             root = Publisher(db_path, config).release_root(RELEASE)
             previous = None
             if mode == "corrupt":
-                assert IsoWorker(db_path, config).once()["status"] == "published"
+                initial = IsoWorker(db_path, config).once()
+                assert initial["status"] == "published", {
+                    "result": initial,
+                    "diagnostics": fixture_transfer_diagnostics(tmp_path),
+                }
                 previous = os.readlink(root / "current")
                 fixture["sign"](b"Y" + fixture["payload"][1:])
                 discovery.check(RELEASE)
@@ -340,7 +359,10 @@ def test_real_rsync_and_https_fallback_preserve_signature_hash_publication_guard
                 else:
                     assert not (root / "current").exists()
             else:
-                assert result["status"] == "published", result
+                assert result["status"] == "published", {
+                    "result": result,
+                    "diagnostics": fixture_transfer_diagnostics(tmp_path),
+                }
                 assert result["executor"]["attempts"] == 1
                 assert result["executor"]["engine"] == "tunasync-v0.10.0/" + (
                     "rsync" if mode == "rsync" else "https-fallback"
