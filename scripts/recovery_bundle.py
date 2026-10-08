@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import configparser
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -37,7 +39,7 @@ WRITERS = (
 UNITS = tuple(name + suffix for suffix in (".timer", ".service") for name in WRITERS) + (
     "sudo-api.service",
 )
-RESTORE_UNITS = UNITS + ("nginx.service", "grafana-server.service")
+RESTORE_UNITS = UNITS + ("nginx.service", "grafana-server.service", "wg-quick@wg-sudo-dev.service")
 GUARD = (
     "# Managed by SUDO recovery.\n[Unit]\nConditionPathExists=!/var/lib/sudo-recovery/incomplete\n"
 )
@@ -66,6 +68,10 @@ ENTRIES = {
     ),
     "grafana-secret-key": Entry(
         "/etc/sudo-observability/secrets/grafana-secret-key", "root", "root", 0o600, False
+    ),
+    "management-wireguard": Entry("/etc/wireguard/wg-sudo-dev.conf", "root", "root", 0o600, False),
+    "management-ssh": Entry(
+        "/etc/ssh/sshd_config.d/00-sudo-management.conf", "root", "root", 0o600, False
     ),
 }
 
@@ -353,6 +359,8 @@ def validate_inventory(files: set[str]) -> None:
         raise RecoveryError("bundle_inventory_invalid")
     if ("grafana-admin-password" in files) != ("grafana-secret-key" in files):
         raise RecoveryError("grafana_credentials_incomplete")
+    if "management-ssh" in files and "management-wireguard" not in files:
+        raise RecoveryError("management_configuration_incomplete")
 
 
 def validate_configuration(contents: dict[str, bytes], profile: str) -> None:
@@ -403,9 +411,12 @@ def validate_configuration(contents: dict[str, bytes], profile: str) -> None:
     }
     if any(iso.get(key) != value for key, value in paths.items()):
         raise RecoveryError("iso_configuration_paths_invalid")
+    if iso.get("rsync_binary", "/usr/bin/rsync") != "/usr/bin/rsync":
+        raise RecoveryError("iso_configuration_paths_invalid")
     if type(iso.get("fixture")) is not bool or profile == "development" and iso["fixture"]:
         raise RecoveryError("iso_fixture_profile_invalid")
     allowed = set(paths) | {
+        "rsync_binary",
         "enabled_transfers",
         "fixture",
         "keyrings",
@@ -489,6 +500,42 @@ def validate_configuration(contents: dict[str, bytes], profile: str) -> None:
             not 16 <= len(contents[name].strip()) <= 1024 or b"\x00" in contents[name]
         ):
             raise RecoveryError("grafana_credential_invalid")
+    if "management-wireguard" in contents:
+        try:
+            parser = configparser.ConfigParser(interpolation=None)
+            parser.read_file(io.StringIO(contents["management-wireguard"].decode()))
+            if parser.defaults() or parser.sections() != ["Interface", "Peer"]:
+                raise ValueError
+            interface, peer = parser["Interface"], parser["Peer"]
+            if set(interface) != {"address", "listenport", "privatekey", "mtu"} or set(peer) != {
+                "publickey",
+                "allowedips",
+            }:
+                raise ValueError
+            if (
+                interface["address"] != "10.204.43.1/30"
+                or interface["listenport"] != "51843"
+                or interface["mtu"] != "1420"
+                or peer["allowedips"] != "10.204.43.2/32"
+            ):
+                raise ValueError
+            for value in (interface["privatekey"], peer["publickey"]):
+                raw = base64.b64decode(value, validate=True)
+                if len(raw) != 32 or raw == bytes(32) or base64.b64encode(raw).decode() != value:
+                    raise ValueError
+        except (configparser.Error, KeyError, ValueError, UnicodeError):
+            raise RecoveryError("management_configuration_invalid") from None
+    if "management-ssh" in contents:
+        marker = "# Managed SUDO management access\n"
+        expected_policy = (
+            marker + "Port 22\nPort 2222\n"
+            "AllowUsers root@10.204.43.2/32 sudo-dev@10.204.43.2/32 sudo-deploy\n"
+            "Match LocalPort 22\n    DenyUsers root sudo-dev\nMatch all\n"
+            if profile == "development"
+            else marker + "AllowUsers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy\n"
+        )
+        if contents["management-ssh"] != expected_policy.encode():
+            raise RecoveryError("management_ssh_policy_invalid")
 
 
 def create_archive(

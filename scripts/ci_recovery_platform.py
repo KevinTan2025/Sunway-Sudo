@@ -35,6 +35,11 @@ ISO = "ubuntu-22.04-server-amd64"
 ISO_CONFIG = Path("/etc/sudo-mirror/iso.toml")
 GIB = 1024**3
 MONITORING = ("prometheus.service", "prometheus-node-exporter.service", "grafana-server.service")
+MONITORING_READY = (
+    ("prometheus", "http://127.0.0.1:9090/-/ready", False),
+    ("node-exporter", "http://127.0.0.1:9100/metrics", False),
+    ("grafana", "http://127.0.0.1:3000/api/health", True),
+)
 IMAGES = {
     "iso": (Path("/var/lib/sudo-storage/iso.ext4"), Path("/srv/mirror"), 4 * GIB),
     "apt": (Path("/var/lib/sudo-storage/apt-cache.ext4"), Path("/var/cache/sudoapt"), GIB),
@@ -51,6 +56,27 @@ class StorageFailure(recovery.RecoveryError):
             "logical_bytes": identity.st_size,
             "allocated_bytes": identity.st_blocks * 512,
         }
+
+
+class TransportFailure(recovery.RecoveryError):
+    def __init__(self, url, error):
+        super().__init__("platform_http_transport_failed")
+        parsed = urllib.parse.urlsplit(url)
+        self.transport = {
+            "endpoint": {3000: "grafana", 9090: "prometheus", 9100: "node-exporter"}.get(
+                parsed.port, "platform-https" if parsed.scheme == "https" else "platform-http"
+            ),
+            "error_type": type(error.reason).__name__,
+        }
+        code = getattr(error.reason, "errno", None)
+        if type(code) is int and 0 <= code <= 65535:
+            self.transport["errno"] = code
+
+
+class MonitoringReadinessFailure(recovery.RecoveryError):
+    def __init__(self, attempts, last, units):
+        super().__init__("monitoring_http_not_ready_after_reboot")
+        self.readiness = {"attempts": attempts, "last": last, "units": units}
 
 
 def require(condition, reason):
@@ -183,7 +209,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def request(url, *, authenticated=False, monitoring=False, headers=None):
+def request(url, *, authenticated=False, monitoring=False, headers=None, timeout=180):
     selected = dict(headers or {})
     if monitoring:
         require(url.startswith("http://127.0.0.1:3000/"), "grafana_endpoint_invalid")
@@ -199,7 +225,75 @@ def request(url, *, authenticated=False, monitoring=False, headers=None):
         credentials = json.loads((BASE / "auth.json").read_text())
         selected["Authorization"] = basic(credentials["username"], credentials["password"])
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    return opener.open(urllib.request.Request(url, headers=selected), timeout=180)
+    try:
+        return opener.open(urllib.request.Request(url, headers=selected), timeout=timeout)
+    except urllib.error.HTTPError:
+        raise
+    except urllib.error.URLError as error:
+        if isinstance(error.reason, ssl.SSLCertVerificationError):
+            raise
+        raise TransportFailure(url, error) from None
+
+
+def wait_monitoring_ready(*, timeout=180, interval=2):
+    deadline = time.monotonic() + timeout
+    attempts = {label: 0 for label, _, _ in MONITORING_READY}
+    pending = {label: (url, database) for label, url, database in MONITORING_READY}
+    last = {}
+    while pending and time.monotonic() < deadline:
+        for label, (url, database) in list(pending.items()):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            attempts[label] += 1
+            try:
+                with request(url, monitoring=database, timeout=min(3, remaining)) as response:
+                    content = response.read(1024 * 1024 + 1)
+                    healthy = response.status == 200 and 0 < len(content) <= 1024 * 1024
+                    if healthy and database:
+                        body = json.loads(content)
+                        healthy = isinstance(body, dict) and body.get("database") == "ok"
+                    if healthy:
+                        del pending[label]
+                        last.pop(label, None)
+                    else:
+                        last[label] = {"reason": "unhealthy_readiness_response"}
+            except TransportFailure as error:
+                last[label] = error.transport
+            except urllib.error.HTTPError as error:
+                last[label] = {"http_status": error.code}
+                error.close()
+            except (TimeoutError, json.JSONDecodeError):
+                last[label] = {"reason": "readiness_timeout_or_invalid_json"}
+        if pending:
+            time.sleep(max(0, min(interval, deadline - time.monotonic())))
+    if pending:
+        units = {}
+        for name in MONITORING:
+            result = subprocess.run(
+                [
+                    "systemctl",
+                    "show",
+                    name,
+                    "--property=ActiveState,SubState,Result,ExecMainStatus",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            # Only bounded enums and an exit code; raw service output never enters evidence.
+            allowed = {"ActiveState", "SubState", "Result", "ExecMainStatus"}
+            units[name] = {}
+            for row in result.stdout.splitlines():
+                field, separator, value = row.partition("=")
+                if separator and field in allowed and re.fullmatch(r"[a-z0-9-]{1,32}", value):
+                    units[name][field] = value
+        raise MonitoringReadinessFailure(attempts, last, units)
+    return {
+        "http_ready": list(attempts),
+        "attempts": attempts,
+        "services_restarted_by_check": False,
+    }
 
 
 def json_request(url, **kwargs):
@@ -637,6 +731,7 @@ def verify_reboot():
     from ci_recovery_apt import verify_cached
 
     return {
+        "monitoring_readiness": wait_monitoring_ready(),
         "monitoring": monitoring_status(restored=True),
         "native_apt": verify_cached(),
         "iso": verify_iso_http(full=False),
@@ -709,6 +804,16 @@ def main():
                     "error_type": type(error).__name__,
                     "script_line": local[-1].lineno if local else None,
                     **({"storage": error.storage} if isinstance(error, StorageFailure) else {}),
+                    **(
+                        {"transport": error.transport}
+                        if isinstance(error, TransportFailure)
+                        else {}
+                    ),
+                    **(
+                        {"readiness": error.readiness}
+                        if isinstance(error, MonitoringReadinessFailure)
+                        else {}
+                    ),
                 }
             )
         )

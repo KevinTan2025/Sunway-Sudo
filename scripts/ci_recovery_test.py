@@ -16,6 +16,42 @@ import ci_recovery as ci
 
 
 class RecoveryRunnerBoundaryTests(unittest.TestCase):
+    def test_http_failure_keeps_endpoint_errno_and_service_state_without_private_fields(self):
+        payload = {
+            "result": "failed",
+            "reason": "monitoring_http_not_ready_after_reboot",
+            "transport": {
+                "endpoint": "grafana",
+                "error_type": "ConnectionRefusedError",
+                "errno": 111,
+                "url": "private-secret",
+            },
+            "readiness": {
+                "attempts": {"grafana": 34, "private-secret": 1},
+                "last": {"grafana": {"http_status": 503, "body": "private-secret"}},
+                "units": {
+                    "grafana-server.service": {
+                        "ActiveState": "failed",
+                        "SubState": "private-secret",
+                        "Result": "exit-code",
+                        "ExecMainStatus": "1",
+                        "Password": "private-secret",
+                    }
+                },
+            },
+        }
+        diagnostic = ci.safe_guest_diagnostic(json.dumps(payload).encode(), b"")
+        self.assertEqual(
+            diagnostic["guest_transport"],
+            {"endpoint": "grafana", "error_type": "ConnectionRefusedError", "errno": 111},
+        )
+        self.assertEqual(diagnostic["guest_readiness"]["last"], {"grafana": {"http_status": 503}})
+        self.assertEqual(
+            diagnostic["guest_readiness"]["units"]["grafana-server.service"],
+            {"ActiveState": "failed", "Result": "exit-code", "ExecMainStatus": "1"},
+        )
+        self.assertNotIn("private-secret", json.dumps(diagnostic))
+
     def test_power_cycle_kills_vm_then_reuses_identical_overlay_arguments(self):
         guest = object.__new__(ci.Guest)
         guest.process = Mock()

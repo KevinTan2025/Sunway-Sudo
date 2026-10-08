@@ -1,15 +1,16 @@
-from dataclasses import replace
+import base64
 import hashlib
 import importlib.util
 import io
 import json
 import os
-from pathlib import Path
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tarfile
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -123,6 +124,119 @@ def test_archive_requires_both_grafana_recovery_credentials(contents, tmp_path):
     contents["grafana-admin-password"] = b"confidential-fixture-secret"
     with pytest.raises(recovery.RecoveryError, match="grafana_credentials_incomplete"):
         recovery.create_archive(tmp_path / "bad.tar", contents, "ci-reduced", COMMIT, {})
+
+
+def management_contents(profile="ci-reduced"):
+    private = base64.b64encode(b"p" * 32).decode()
+    public = base64.b64encode(b"q" * 32).decode()
+    wireguard = (
+        "[Interface]\nAddress = 10.204.43.1/30\nListenPort = 51843\n"
+        f"PrivateKey = {private}\nMTU = 1420\n\n[Peer]\nPublicKey = {public}\n"
+        "AllowedIPs = 10.204.43.2/32\n"
+    ).encode()
+    policy = (
+        "# Managed SUDO management access\n"
+        + (
+            "Port 22\nPort 2222\n"
+            "AllowUsers root@10.204.43.2/32 sudo-dev@10.204.43.2/32 sudo-deploy\n"
+            "Match LocalPort 22\n    DenyUsers root sudo-dev\nMatch all\n"
+            if profile == "development"
+            else "AllowUsers root@10.0.2.2/32 sudo-dev@10.0.2.2/32 sudo-deploy\n"
+        )
+    ).encode()
+    return {"management-wireguard": wireguard, "management-ssh": policy}
+
+
+@pytest.mark.parametrize("profile", ["development", "ci-reduced"])
+@pytest.mark.parametrize("restricted", [False, True])
+def test_archive_preserves_optional_prepared_or_restricted_management(
+    contents, tmp_path, profile, restricted
+):
+    management = management_contents(profile)
+    if not restricted:
+        management.pop("management-ssh")
+    contents.update(management)
+    path = tmp_path / "management.tar"
+    recovery.create_archive(path, contents, profile, COMMIT, {})
+    manifest, restored = recovery.validate_archive(path, profile, COMMIT)
+    assert restored == contents
+    for name, value in management.items():
+        assert manifest["files"][name]["sha256"] == hashlib.sha256(value).hexdigest()
+        assert recovery.ENTRIES[name].mode == 0o600
+        assert recovery.ENTRIES[name].user == recovery.ENTRIES[name].group == "root"
+
+
+def test_ssh_management_policy_without_wireguard_is_not_recoverable(contents, tmp_path):
+    contents["management-ssh"] = management_contents()["management-ssh"]
+    with pytest.raises(recovery.RecoveryError, match="management_configuration_incomplete"):
+        recovery.create_archive(tmp_path / "incomplete.tar", contents, "ci-reduced", COMMIT, {})
+
+
+@pytest.mark.parametrize(
+    "old,new",
+    [
+        (b"MTU = 1420", b"MTU = 1420\nPostUp = arbitrary-command"),
+        (b"AllowedIPs = 10.204.43.2/32", b"AllowedIPs = 0.0.0.0/0"),
+        (b"Address = 10.204.43.1/30", b"Address = 10.204.43.1/24"),
+        (b"ListenPort = 51843", b"ListenPort = 22"),
+        (b"[Peer]", b"[DEFAULT]\nDNS = arbitrary\n[Peer]"),
+        (b"MTU = 1420", b"MTU = 1420\nMTU = 1280"),
+        (base64.b64encode(b"p" * 32), base64.b64encode(bytes(32))),
+        (base64.b64encode(b"q" * 32), b"noncanonical-key"),
+    ],
+)
+def test_management_recovery_rejects_hooks_scope_changes_and_invalid_keys(contents, old, new):
+    contents.update(management_contents())
+    contents["management-wireguard"] = contents["management-wireguard"].replace(old, new)
+    with pytest.raises(recovery.RecoveryError, match="management_configuration_invalid"):
+        recovery.validate_configuration(contents, "ci-reduced")
+
+
+@pytest.mark.parametrize("profile", ["development", "ci-reduced"])
+@pytest.mark.parametrize("change", ["wildcard_user", "command_hook", "other_profile"])
+def test_management_recovery_rejects_unsafe_or_cross_profile_ssh_policy(contents, profile, change):
+    contents.update(management_contents(profile))
+    if change == "wildcard_user":
+        contents["management-ssh"] = contents["management-ssh"].replace(b"root@", b"root *@", 1)
+    elif change == "command_hook":
+        contents["management-ssh"] += b"AuthorizedKeysCommand /tmp/program\n"
+    else:
+        other = "ci-reduced" if profile == "development" else "development"
+        contents["management-ssh"] = management_contents(other)["management-ssh"]
+    with pytest.raises(recovery.RecoveryError, match="management_ssh_policy_invalid"):
+        recovery.validate_configuration(contents, profile)
+
+
+def test_archive_management_file_tampering_is_rejected_before_restore(contents, tmp_path):
+    contents.update(management_contents())
+    path = tmp_path / "management.tar"
+    recovery.create_archive(path, contents, "ci-reduced", COMMIT, {})
+
+    def mutate(member, data):
+        if member.name == "management-wireguard":
+            data = data.replace(base64.b64encode(b"p" * 32), base64.b64encode(b"r" * 32))
+        return member, data
+
+    rewrite_archive(path, member_change=mutate)
+    with pytest.raises(recovery.RecoveryError, match="bundle_content_hash_mismatch"):
+        recovery.validate_archive(path, "ci-reduced", COMMIT)
+
+
+@pytest.mark.parametrize(
+    "binary", ["/tmp/program", "/usr/local/bin/rsync", "/usr/bin/../bin/rsync", "rsync"]
+)
+def test_recovery_rejects_changed_rsync_executable(contents, binary):
+    contents["iso.toml"] = f'rsync_binary = "{binary}"\n'.encode() + contents["iso.toml"]
+    with pytest.raises(recovery.RecoveryError, match="iso_configuration_paths_invalid"):
+        recovery.validate_configuration(contents, "ci-reduced")
+
+
+def test_recovery_accepts_only_exact_optional_rsync_path(contents, tmp_path):
+    contents["iso.toml"] = b'rsync_binary = "/usr/bin/rsync"\n' + contents["iso.toml"]
+    path = tmp_path / "rsync.tar"
+    recovery.create_archive(path, contents, "ci-reduced", COMMIT, {})
+    _, restored = recovery.validate_archive(path, "ci-reduced", COMMIT)
+    assert restored["iso.toml"] == contents["iso.toml"]
 
 
 @pytest.mark.parametrize(
@@ -713,9 +827,31 @@ def test_guest_evidence_detects_wrong_restored_credentials(installation, content
         fixture.check_configuration_identity(expected)
 
 
+@pytest.mark.parametrize("name", ["management-wireguard", "management-ssh"])
+def test_guest_evidence_cannot_accept_new_management_keys_or_policy(installation, contents, name):
+    _, destination = installation
+    contents.update(management_contents())
+    for filename, content in contents.items():
+        (destination / filename).write_bytes(content)
+    fixture = fixture_module()
+    expected = {"configuration": fixture.configuration_identity()}
+    fixture.check_configuration_identity(expected)
+    path = destination / name
+    if name == "management-wireguard":
+        path.write_bytes(
+            path.read_bytes().replace(base64.b64encode(b"p" * 32), base64.b64encode(b"r" * 32))
+        )
+    else:
+        path.write_bytes(management_contents("development")[name])
+    with pytest.raises(
+        recovery.RecoveryError, match="restored_configuration_or_credentials_differ"
+    ):
+        fixture.check_configuration_identity(expected)
+
+
 def test_recovery_allows_real_mount_observation_to_become_visible_again(database):
-    from sudo_mirror.monitor import Monitor, storage_mount_state
     from sudo_mirror.database import connect
+    from sudo_mirror.monitor import Monitor, storage_mount_state
 
     monitor = Monitor(database)
     monitor.storage_mount("mirror-storage", True, observed_at=10)
