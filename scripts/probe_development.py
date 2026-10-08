@@ -264,6 +264,7 @@ def catalog_status(payload, *, now):
         if {row.get("id") for row in rows} != set(catalog):
             raise ValueError("catalog_shape")
         for row in rows:
+            lifecycle = {}
             expected = catalog[row["id"]]
             fields = (
                 ("name", "version") if key == "packages" else ("distribution", "version", "variant")
@@ -285,6 +286,26 @@ def catalog_status(payload, *, now):
                 public_url(row["base_url"])
                 stamp, max_age = row["last_check"], PACKAGE_MAX_AGE
                 healthy = row["health"] == "available" and row.get("provenance") == "runtime"
+                policy_fields = {"metadata_policy", "security_support_ended_on", "support_notice"}
+                if policy_fields.intersection(row):
+                    if not policy_fields.issubset(row):
+                        raise ValueError("catalog_shape")
+                    policy, ended, notice = (
+                        row["metadata_policy"],
+                        row["security_support_ended_on"],
+                        row["support_notice"],
+                    )
+                    if policy == "retained_archive":
+                        if (
+                            row["id"] != "debian-11-amd64"
+                            or ended != "2026-08-31"
+                            or not isinstance(notice, str)
+                            or not 1 <= len(notice) <= 400
+                        ):
+                            raise ValueError("catalog_shape")
+                    elif policy != "standard" or ended is not None or notice is not None:
+                        raise ValueError("catalog_shape")
+                    lifecycle = {field: row[field] for field in sorted(policy_fields)}
             else:
                 required = {
                     "last_check",
@@ -348,6 +369,7 @@ def catalog_status(payload, *, now):
                     if healthy and fresh
                     else "metadata_unhealthy_or_stale",
                     age_seconds=round(age) if age is not None else None,
+                    **lifecycle,
                 )
             )
     return version, checks
@@ -501,6 +523,14 @@ def write_report(report, directory, *, secrets=(), summary_path=None):
 
     safe = redact(report)
     serialized = json.dumps(safe, indent=2, allow_nan=False)
+    retained = [
+        item for item in safe["checks"] if item.get("metadata_policy") == "retained_archive"
+    ]
+    support_html = "".join(
+        f"<p><strong>Retained archive: {escape(item['name'])}.</strong> "
+        f"{escape(item['support_notice'])}</p>"
+        for item in retained
+    )
     rows = "".join(
         f"<tr><th>{escape(item['name'])}</th><td>{escape(item['state'])}</td><td>{escape(item['reason'])}</td>"
         f"<td>{item.get('http_status') if item.get('http_status') is not None else '—'}</td></tr>"
@@ -520,6 +550,7 @@ def write_report(report, directory, *, secrets=(), summary_path=None):
         f"<h1>Development probe: {escape(safe['state'])}</h1><p>Observed {escape(safe['observed_at'])}</p>"
         f"<p>Origin: {escape(safe['origin_availability'])} · API HTTP responses: {escape(safe['api_availability'])} · Metadata: {escape(safe['metadata_state'])}</p>"
         f"<p>{escape(version_text)}</p>"
+        f"{support_html}"
         f"<p>{escape(safe['scope'])}</p><p>{escape(safe['publication'])}</p>"
         "<p>Metadata health combines the collector result with observation recency. "
         "Report age_seconds measures the age of that observation, not the upstream metadata issue date.</p>"
@@ -549,6 +580,10 @@ def write_report(report, directory, *, secrets=(), summary_path=None):
             summary += "\nThe workflow fails for a degraded or failed observation.\n\n"
         else:
             summary += "All observed checks passed.\n\n"
+        for item in retained:
+            summary += (
+                f"**Retained archive: {cell(item['name'])}.** {cell(item['support_notice'])}\n\n"
+            )
         summary += (
             f"{cell(safe['scope'])}\n\n"
             "Metadata health combines the collector result with observation recency. "

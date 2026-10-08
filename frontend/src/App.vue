@@ -320,7 +320,15 @@ const metrics = computed(() => [
               <td>
                 <span class="architecture">{{ pkg.architecture }}</span>
               </td>
-              <td><StateBadge :value="pkg.health" /></td>
+              <td>
+                <StateBadge :value="pkg.health" />
+                <span v-if="pkg.metadata_policy === 'retained_archive'" class="cell-description">
+                  Retained archive
+                </span>
+                <span v-if="pkg.security_support_ended_on" class="cell-description">
+                  Official security updates ended {{ pkg.security_support_ended_on }}.
+                </span>
+              </td>
               <td class="time-cell">{{ formatTime(pkg.last_check) }}</td>
               <td>
                 <a

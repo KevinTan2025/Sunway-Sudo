@@ -100,6 +100,31 @@ afterEach(() => {
 })
 
 describe('development dashboard API behavior', () => {
+  it('shows ended security maintenance alongside available retained package delivery', async () => {
+    const data = snapshot()
+    const retained = {
+      ...data.packages[0],
+      id: 'debian-11-amd64',
+      name: 'Debian',
+      version: '11',
+      health: 'available',
+      metadata_policy: 'retained_archive',
+      security_support_ended_on: '2026-08-31',
+      support_notice: 'Official security updates have stopped.',
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) =>
+        response(path.endsWith('/version') ? data.version : { ...data, packages: [retained] }),
+      ),
+    )
+    wrapper = mount(App)
+    await flushPromises()
+    const row = wrapper.get('#packages tbody tr')
+    expect(row.text()).toContain('Available')
+    expect(row.text()).toContain('Retained archive')
+    expect(row.text()).toContain('Official security updates ended 2026-08-31.')
+  })
   it('opens the root file index without starting dashboard polling', async () => {
     window.history.replaceState({}, '', '/files/')
     const fetch = vi.fn((_path: string, _options?: RequestInit) =>
