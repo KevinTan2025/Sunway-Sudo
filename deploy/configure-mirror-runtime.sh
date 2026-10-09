@@ -34,6 +34,23 @@ fi
 exec 9>/run/lock/sudo-mirror-runtime.lock
 flock -n 9 || die 'Another runtime configuration is running.'
 names=(sudo-packages sudo-metrics sudo-iso-discovery sudo-iso-worker sudo-iso-reconcile)
+mount_unit=/etc/systemd/system/srv-mirror.mount
+(( ! physical )) || mount_unit=/run/systemd/generator/srv-mirror.mount
+verify_runtime_units() {
+    local release resolved_commit name suffix
+    local units=()
+    [[ -L /opt/sudo/current && -d /opt/sudo/current && -f /opt/sudo/current/.venv/bin/python && -x /opt/sudo/current/.venv/bin/python ]] \
+        || die 'A managed current release with an executable Python environment is required.'
+    release=$(readlink -e /opt/sudo/current)
+    [[ $release =~ ^/opt/sudo/releases/[0-9a-f]{40}$ ]] || die 'Unexpected current release target.'
+    resolved_commit=${release##*/}
+    [[ -z $commit || $commit == "$resolved_commit" ]] || die 'Current release differs from the requested commit.'
+    python3 "$source_dir/runtime_profile.py" --profile "$profile" --commit "$resolved_commit" >/dev/null
+    for name in "${names[@]}"; do
+        for suffix in service timer; do units+=("/etc/systemd/system/$name.$suffix"); done
+    done
+    systemd-analyze verify "${units[@]}" "$mount_unit"
+}
 if [[ $mode == --activate ]]; then
     if ((physical)); then
         python3 "$source_dir/physical_storage.py" "${physical_args[@]}"
@@ -49,6 +66,7 @@ if [[ $mode == --activate ]]; then
         findmnt -n -o OPTIONS --mountpoint /srv/mirror | tr ',' '\n' | grep -Fxq "$option" || die "ISO mount lacks $option."
     done
     fi
+    verify_runtime_units
     /opt/sudo/current/.venv/bin/python -c 'from sudo_mirror.database import SCHEMA_VERSION; assert SCHEMA_VERSION >= 3'
     curl --fail --silent --max-time 5 http://127.0.0.1:8000/readyz
     install -m 0640 -o root -g sudo-app /dev/null /etc/sudo-mirror/runtime-enabled
@@ -175,7 +193,12 @@ done
 install -m 0644 "$source_dir/iso-nginx.conf" /etc/nginx/sudo-routes/iso.conf
 nginx -t
 systemctl daemon-reload
-systemd-analyze verify /etc/systemd/system/sudo-packages.service /etc/systemd/system/sudo-metrics.service /etc/systemd/system/sudo-iso-*.service "$mount_unit"
+systemd-analyze verify "$mount_unit"
+if [[ -e /opt/sudo/current || -L /opt/sudo/current ]]; then
+    verify_runtime_units
+else
+    printf 'No current application release exists; full runtime unit verification is deferred until activation.\n'
+fi
 if systemctl is-active --quiet nginx.service; then systemctl reload nginx.service; fi
 exec 8>/run/lock/sudo-app-environment.lock
 flock -x 8
