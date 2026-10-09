@@ -100,6 +100,62 @@ afterEach(() => {
 })
 
 describe('development dashboard API behavior', () => {
+  it('links to a separate alert center without mounting alerts on the overview', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) =>
+        response(path.endsWith('/version') ? snapshot().version : snapshot()),
+      ),
+    )
+    wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.get('a[href="/alerts/"]').text()).toBe('Alerts')
+    expect(wrapper.find('[aria-label="Alert center stub"]').exists()).toBe(false)
+  })
+  it('does not retain a syncing summary when the real job lease is no longer valid', async () => {
+    const data = {
+      ...snapshot(),
+      summary: { package_state: 'available', iso_state: 'SYNCING' },
+      releases: [
+        {
+          ...snapshot().releases[0],
+          state: 'SYNCING',
+          sync: {
+            mode: 'scheduled',
+            state: 'unknown',
+            last_sync_at: null,
+            started_at: null,
+            next_sync_at: null,
+            next_check_at: null,
+            schedule_state: 'unavailable',
+          },
+        },
+      ],
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)),
+    )
+    wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.findAll('.service-row')[1].text()).toContain('Unknown')
+    expect(wrapper.find('#releases tbody tr').text()).not.toContain('Syncing')
+  })
+  it.each(['/alerts/', '/alerts'])(
+    'opens %s without fetching or polling the dashboard',
+    async (path) => {
+      window.history.replaceState({}, '', path)
+      const fetch = vi.fn()
+      vi.stubGlobal('fetch', fetch)
+      wrapper = mount(App)
+      await flushPromises()
+      expect(wrapper.find('[aria-label="Alert center stub"]').exists()).toBe(true)
+      expect(wrapper.get('a[aria-current="page"]').attributes('href')).toBe('/alerts/')
+      expect(wrapper.find('#packages').exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(30_000)
+      expect(fetch).not.toHaveBeenCalled()
+    },
+  )
   it('shows ended security maintenance alongside available retained package delivery', async () => {
     const data = snapshot()
     const retained = {

@@ -14,6 +14,16 @@ export interface PackageEntry {
   metadata_policy?: 'standard' | 'retained_archive'
   security_support_ended_on?: string | null
   support_notice?: string | null
+  sync?: SyncTiming | null
+}
+export interface SyncTiming {
+  mode: 'on_demand' | 'scheduled'
+  state: string
+  last_sync_at: string | null
+  started_at: string | null
+  next_sync_at: string | null
+  next_check_at: string | null
+  schedule_state: 'observed' | 'stale' | 'unavailable' | 'not_configured'
 }
 export interface Release {
   id: string
@@ -32,6 +42,7 @@ export interface Release {
   warning: string | null
   provenance: string | null
   support_notice?: string | null
+  sync?: SyncTiming | null
 }
 export interface MeasurementSource {
   state: string
@@ -95,6 +106,42 @@ export function parseVersion(value: unknown): Version {
   const data = object(value)
   return { version: text(data.version), commit: text(data.commit) }
 }
+function parseSync(value: unknown, expectedMode: SyncTiming['mode']): SyncTiming | null {
+  if (value == null) return null
+  const sync = object(value),
+    mode = text(sync.mode),
+    state = text(sync.state),
+    scheduleState = text(sync.schedule_state)
+  if (
+    mode !== expectedMode ||
+    ![
+      'checking',
+      'idle',
+      'syncing',
+      'verifying',
+      'publishing',
+      'queued',
+      'retry_scheduled',
+      'failed',
+      'unknown',
+      'not_configured',
+    ].includes(state) ||
+    !['observed', 'stale', 'unavailable', 'not_configured'].includes(scheduleState)
+  )
+    throw new Error('Unexpected synchronization schedule.')
+  const result = {
+    mode: mode as SyncTiming['mode'],
+    state,
+    last_sync_at: timestamp(sync.last_sync_at),
+    started_at: timestamp(sync.started_at),
+    next_sync_at: timestamp(sync.next_sync_at),
+    next_check_at: timestamp(sync.next_check_at),
+    schedule_state: scheduleState as SyncTiming['schedule_state'],
+  }
+  if (result.mode === 'on_demand' && (result.last_sync_at || result.next_sync_at))
+    throw new Error('Unexpected on-demand synchronization timestamp.')
+  return result
+}
 function parseMeasurements(value: unknown): Measurements | null {
   if (value == null) return null
   const m = object(value),
@@ -155,6 +202,7 @@ export function parseStatus(value: unknown): StatusDocument {
         metadata_policy: p.metadata_policy === 'retained_archive' ? 'retained_archive' : 'standard',
         security_support_ended_on: optionalText(p.security_support_ended_on),
         support_notice: optionalText(p.support_notice),
+        sync: parseSync(p.sync, 'on_demand'),
       }
     }),
     releases: array(data.releases).map((entry) => {
@@ -176,6 +224,7 @@ export function parseStatus(value: unknown): StatusDocument {
         warning: optionalText(r.warning),
         provenance: optionalText(r.provenance),
         support_notice: optionalText(r.support_notice),
+        sync: parseSync(r.sync, 'scheduled'),
       }
     }),
     stats: {
@@ -204,10 +253,12 @@ const states: Record<string, { label: string; tone: string }> = {
   degraded: { label: 'Degraded', tone: 'warning' },
   unavailable: { label: 'Unavailable', tone: 'danger' },
   checking: { label: 'Checking', tone: 'active' },
+  idle: { label: 'Idle', tone: 'neutral' },
+  queued: { label: 'Queued', tone: 'active' },
   update_pending: { label: 'Update pending', tone: 'active' },
   pending: { label: 'Pending', tone: 'active' },
-  syncing: { label: 'Updating', tone: 'active' },
-  synchronizing: { label: 'Updating', tone: 'active' },
+  syncing: { label: 'Syncing', tone: 'active' },
+  synchronizing: { label: 'Syncing', tone: 'active' },
   updating: { label: 'Updating', tone: 'active' },
   verifying: { label: 'Verifying', tone: 'active' },
   publishing: { label: 'Publishing', tone: 'active' },

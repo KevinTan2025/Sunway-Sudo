@@ -5,6 +5,7 @@ import AlertCenter from './AlertCenter.vue'
 import PackageGuide from './PackageGuide.vue'
 import TrafficHistory from './TrafficHistory.vue'
 import FileBrowser from './FileBrowser.vue'
+import SyncTimeline from './SyncTimeline.vue'
 import { directoryPath } from './browse'
 import {
   formatBytes,
@@ -13,11 +14,13 @@ import {
   publishedLinks,
   safeUrl,
   type MeasurementSource,
+  type Release,
 } from './status'
 import { useStatus } from './useStatus'
 
 const browsePath = directoryPath(window.location.pathname)
-const status = browsePath === null ? useStatus() : null
+const alertsPage = ['/alerts', '/alerts/'].includes(window.location.pathname)
+const status = browsePath === null && !alertsPage ? useStatus() : null
 const data = computed(() => status?.data.value ?? null)
 const version = computed(() => status?.version.value ?? null)
 const loading = computed(() => status?.loading.value ?? false)
@@ -26,6 +29,22 @@ const versionError = computed(() => status?.versionError.value ?? false)
 const paused = computed(() => status?.paused.value ?? false)
 const observedAt = computed(() => status?.observedAt.value ?? null)
 const stale = computed(() => status?.stale.value ?? false)
+const packageSummaryState = computed(() =>
+  stale.value || error.value ? 'unknown' : data.value?.summary.package_state,
+)
+const isoSummaryState = computed(() => {
+  if (stale.value || error.value) return 'unknown'
+  const state = data.value?.summary.iso_state
+  if (state && ['syncing', 'verifying', 'publishing', 'checking'].includes(state.toLowerCase())) {
+    const releases = data.value?.releases || []
+    if (
+      releases.some((release) => !!release.sync) &&
+      !releases.some((release) => release.sync?.state === state.toLowerCase())
+    )
+      return 'unknown'
+  }
+  return state
+})
 const refresh = () => status?.refresh()
 const currentVersion = computed(() => version.value || data.value?.version)
 const observation = computed(() => data.value?.metrics)
@@ -94,6 +113,15 @@ const metrics = computed(() => [
     description: 'Reported storage allocation',
   },
 ])
+function releaseState(release: Release): string {
+  if (stale.value || error.value) return 'unknown'
+  if (
+    release.sync &&
+    ['SYNCING', 'VERIFYING', 'PUBLISHING', 'CHECKING'].includes(release.state.toUpperCase())
+  )
+    return release.sync.state
+  return release.state
+}
 </script>
 
 <template>
@@ -106,7 +134,8 @@ const metrics = computed(() => [
       >
       <nav aria-label="Main navigation">
         <a href="/#packages">Packages</a><a href="/#releases">ISO images</a
-        ><a href="/files/">Browse files</a><a href="/#alerts">Alerts</a
+        ><a href="/files/">Browse files</a
+        ><a href="/alerts/" :aria-current="alertsPage ? 'page' : undefined">Alerts</a
         ><a href="/#history">History</a><a href="/#guidance">Get started</a>
       </nav>
       <span class="environment-badge"><span aria-hidden="true"></span>Development</span>
@@ -115,6 +144,10 @@ const metrics = computed(() => [
 
   <main v-if="browsePath !== null" id="main" tabindex="-1">
     <FileBrowser :path="browsePath" />
+  </main>
+  <main v-else-if="alertsPage" id="main" class="alerts-page" tabindex="-1">
+    <a class="back-link" href="/">← Service overview</a>
+    <AlertCenter />
   </main>
   <main v-else id="main" tabindex="-1">
     <section class="hero" aria-labelledby="page-title">
@@ -138,14 +171,14 @@ const metrics = computed(() => [
         </div>
         <div class="service-row">
           <div><strong>Package cache</strong><span>Requested packages, cached on demand</span></div>
-          <StateBadge :value="data?.summary.package_state" />
+          <StateBadge :value="packageSummaryState" />
         </div>
         <div class="service-row">
           <div>
             <strong>ISO publications</strong
             ><span>Selected images, verified before publication</span>
           </div>
-          <StateBadge :value="data?.summary.iso_state" />
+          <StateBadge :value="isoSummaryState" />
         </div>
         <div class="build-detail">
           <span>Deployed version</span
@@ -275,7 +308,6 @@ const metrics = computed(() => [
     </section>
 
     <TrafficHistory />
-    <AlertCenter />
 
     <section id="packages" class="data-section" aria-labelledby="packages-title">
       <div class="section-heading">
@@ -307,7 +339,7 @@ const metrics = computed(() => [
               <th scope="col">Distribution</th>
               <th scope="col">Architecture</th>
               <th scope="col">Service state</th>
-              <th scope="col">Last check</th>
+              <th scope="col">Cache activity &amp; schedule</th>
               <th scope="col">Repository</th>
             </tr>
           </thead>
@@ -329,7 +361,15 @@ const metrics = computed(() => [
                   Official security updates ended {{ pkg.security_support_ended_on }}.
                 </span>
               </td>
-              <td class="time-cell">{{ formatTime(pkg.last_check) }}</td>
+              <td>
+                <SyncTimeline
+                  kind="apt"
+                  :sync="pkg.sync"
+                  :last-check="pkg.last_check"
+                  :stale="stale || !!error"
+                  :report-at="data?.generated_at"
+                />
+              </td>
               <td>
                 <a
                   v-if="safeUrl(pkg.base_url)"
@@ -382,7 +422,7 @@ const metrics = computed(() => [
             <tr>
               <th scope="col">Image</th>
               <th scope="col">Update state</th>
-              <th scope="col">Last check / published</th>
+              <th scope="col">Sync activity &amp; schedule</th>
               <th scope="col">Verified publication</th>
             </tr>
           </thead>
@@ -401,16 +441,23 @@ const metrics = computed(() => [
                 }}</span>
               </th>
               <td>
-                <StateBadge :value="release.state" /><span
+                <StateBadge :value="releaseState(release)" /><span
                   v-if="release.queued_at"
                   class="cell-description"
                   >Queued {{ formatTime(release.queued_at) }}</span
                 >
               </td>
-              <td class="time-cell">
-                <span class="time-label">Checked</span>{{ formatTime(release.last_check)
-                }}<span class="time-label published-label">Published</span
-                >{{ formatTime(release.published_at) }}
+              <td>
+                <SyncTimeline
+                  kind="iso"
+                  :sync="release.sync"
+                  :last-published="release.published_at"
+                  :stale="stale || !!error"
+                  :report-at="data?.generated_at"
+                />
+                <p class="sync-last-check">
+                  Last update check: {{ formatTime(release.last_check) }}
+                </p>
               </td>
               <td>
                 <div v-if="publishedLinks(release)" class="download-links">
@@ -538,6 +585,7 @@ const metrics = computed(() => [
       This is not an official university mirror.<br /><span v-if="browsePath !== null"
         >Directory information is supplied by the browsing API.</span
       ><span v-else-if="data">API snapshot: {{ formatTime(data.generated_at) }}</span
+      ><span v-else-if="alertsPage">Internal alert records update every 30 seconds.</span
       ><span v-else>No API snapshot received.</span>
     </p>
   </footer>

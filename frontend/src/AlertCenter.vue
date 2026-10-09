@@ -31,7 +31,7 @@ const count = (value: AlertFilter) =>
     <div class="section-heading">
       <div>
         <p class="eyebrow">Internal operations</p>
-        <h2 id="alerts-title">Alert center</h2>
+        <h1 id="alerts-title">Alert center</h1>
         <p>
           Review recorded conditions and acknowledge attention. Acknowledgement does not resolve a
           fault; recovery is recorded by the service checks.
@@ -118,7 +118,7 @@ const count = (value: AlertFilter) =>
               >Source not observed</span
             ><span v-else class="alert-origin">Runtime observation</span>
           </div>
-          <h3 :id="`alert-${alert.id}-title`">{{ alertCodeLabel(alert.code) }}</h3>
+          <h2 :id="`alert-${alert.id}-title`">{{ alertCodeLabel(alert.code) }}</h2>
           <p class="alert-message">{{ alert.message }}</p>
           <p v-if="alert.release_id" class="alert-release">
             Release: <code>{{ alert.release_id }}</code>

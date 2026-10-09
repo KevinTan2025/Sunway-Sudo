@@ -470,6 +470,70 @@ h1 em {
   margin-top: 53px;
   scroll-margin-top: 20px;
 }
+.alerts-page {
+  padding-top: 35px;
+  min-height: 65vh;
+}
+.alerts-page .data-section {
+  margin-top: 24px;
+}
+.alerts-page h1 {
+  font-size: clamp(2rem, 4vw, 3rem);
+  line-height: 1.15;
+}
+.back-link {
+  display: inline-block;
+  font-size: 0.8rem;
+}
+.site-header a[aria-current='page'] {
+  color: #17685f;
+  text-decoration: underline;
+}
+.sync-timeline {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(130px, 1fr));
+  gap: 14px;
+  margin: 0;
+  min-width: 435px;
+}
+.sync-timeline > div {
+  border-left: 2px solid #d6e3d9;
+  padding-left: 11px;
+}
+.sync-timeline > .sync-activity {
+  border-color: #73a692;
+}
+.sync-timeline dt {
+  color: #6a7b6e;
+  font-size: 0.65rem;
+  margin-bottom: 8px;
+}
+.sync-timeline dd {
+  margin: 0;
+  font-size: 0.73rem;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.5;
+}
+.sync-detail {
+  display: block;
+  color: #718171;
+  font-size: 0.65rem;
+  margin-top: 5px;
+  line-height: 1.5;
+}
+.on-demand-state {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: #376955;
+  font-weight: 600;
+  min-height: 27px;
+}
+.sync-last-check {
+  margin-top: 11px;
+  font-size: 0.66rem;
+  color: #718171;
+}
 .section-heading {
   display: flex;
   align-items: flex-end;

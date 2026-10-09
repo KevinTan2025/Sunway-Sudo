@@ -10,6 +10,7 @@ from .monitor import storage_snapshot, storage_mount_state
 from .timestamps import utc
 from .observations import metrics_public, SUPPORT_NOTICE
 from .package_policy import package_support
+from .sync_timing import package_timing, release_timing, schedule_snapshot
 
 WARNINGS = {
     "not_configured": "Mirror synchronization is not configured.",
@@ -91,6 +92,8 @@ def build_status(settings: Settings, *, now: float | None = None) -> dict:
             else "available"
         )
         packages = []
+        package_schedule = schedule_snapshot(connection, "packages", now=stamp)
+        iso_schedule = schedule_snapshot(connection, "iso", now=stamp)
         for row in connection.execute("SELECT * FROM packages ORDER BY name, version"):
             stale = (
                 row["last_check"] is not None
@@ -121,6 +124,9 @@ def build_status(settings: Settings, *, now: float | None = None) -> dict:
                     if stale
                     else row["health"],
                     "last_check": utc(row["last_check"]),
+                    "sync": package_timing(
+                        row, package_schedule, storage_available=apt_storage == "available"
+                    ),
                     "description": description,
                     **package_support(row["id"], now=stamp),
                     "provenance": "runtime" if row["last_check"] is not None else "unobserved",
@@ -130,6 +136,12 @@ def build_status(settings: Settings, *, now: float | None = None) -> dict:
                 }
             )
         releases = []
+        active_jobs = {
+            job["release_id"]: job
+            for job in connection.execute(
+                "SELECT * FROM jobs WHERE state IN ('queued','running','retry_wait')"
+            )
+        }
         for row in connection.execute(
             "SELECT * FROM releases ORDER BY distribution, version, variant"
         ):
@@ -141,6 +153,13 @@ def build_status(settings: Settings, *, now: float | None = None) -> dict:
                     "variant": row["variant"],
                     "architecture": row["architecture"],
                     "state": row["state"] if iso_storage == "available" else "unknown",
+                    "sync": release_timing(
+                        row,
+                        active_jobs.get(row["id"]),
+                        iso_schedule,
+                        now=stamp,
+                        storage_available=iso_storage == "available",
+                    ),
                     "last_check": utc(row["last_check"]),
                     "published_at": utc(row["published_at"]),
                     "checksum_url": public_url(row["checksum_url"], settings)

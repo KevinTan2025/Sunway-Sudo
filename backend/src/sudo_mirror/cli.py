@@ -197,6 +197,7 @@ def main() -> int:
                 else arguments.apt_disk_require_mount,
                 tls_hostname=tls_hostname,
                 tls_warning_days=arguments.tls_warning_days,
+                observe_schedules=True,
             )
         elif arguments.command == "iso":
             from .iso.config import IsoSettings
