@@ -288,7 +288,7 @@ def test_storage_source_selects_physical_adoption_without_iso_image_or_mount_rep
             'install -m 0644 "$source_dir/iso-storage.mount"',
         )
     )
-    assert "profile=mirror-development" in source and "if [[ $profile != ci-reduced ]]" in source
+    assert "profile=development" in source and "if [[ $profile != ci-reduced ]]" in source
     for name in ("apt", "observability"):
         template = (
             DEPLOY

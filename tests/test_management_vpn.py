@@ -84,7 +84,7 @@ def test_effective_policy_accepts_exact_sshd_principals_in_both_output_formats(m
     monkeypatch.setattr(management, "run", run)
     management.effective_policy()
     assert len([args for args in calls if args[0] == "/usr/sbin/sshd"]) == 2
-    assert all("laddr=89.23.82.43,lport=22" in args[-1] for args in calls[:-1])
+    assert all("laddr=45.77.174.139,lport=22" in args[-1] for args in calls[:-1])
     assert calls[-1] == ["ss", "-H", "-ltn", "sport = :2222"]
 
 
@@ -198,7 +198,7 @@ def test_activation_rejects_a_recent_handshake_without_vpn_ssh(monkeypatch):
     )
     monkeypatch.setattr(management.time, "time", lambda: 1000)
     monkeypatch.setattr(management, "run", lambda args: PUBLIC + "\t999")
-    monkeypatch.setenv("SSH_CONNECTION", "203.0.113.1 54321 89.23.82.43 22")
+    monkeypatch.setenv("SSH_CONNECTION", "203.0.113.1 54321 45.77.174.139 22")
     with pytest.raises(management.ManagementError, match="activation_requires_vpn_ssh"):
         management.recent_peer()
 
@@ -238,7 +238,7 @@ def test_confirmation_rejects_a_previous_vpn_connection_on_port_22(monkeypatch):
         {"public_root_key_auth_denied": False},
         {"public_admin_port_closed": False},
         {"origin": "151.158.198.58"},
-        {"origin": "45.77.174.139"},
+        {"origin": "89.23.82.43"},
     ],
 )
 def test_confirmation_requires_current_external_negative_probes(monkeypatch, change):
@@ -247,7 +247,7 @@ def test_confirmation_requires_current_external_negative_probes(monkeypatch, cha
     proof = {
         "nonce": "current",
         "observed_at": 999,
-        "origin": "89.23.82.43",
+        "origin": "45.77.174.139",
         "public_root_key_auth_denied": True,
         "public_admin_port_closed": True,
     }
@@ -294,7 +294,7 @@ def confirmation(monkeypatch, tmp_path):
     monkeypatch.setattr(management, "STATE", tmp_path)
     monkeypatch.setattr(management, "SSH_POLICY", tmp_path / "policy")
     (tmp_path / "pending").write_text(
-        json.dumps({"profile": "mirror-development", "nonce": "current", "started": 900})
+        json.dumps({"profile": "development", "nonce": "current", "started": 900})
     )
     (tmp_path / "policy").write_text(management.ssh_policy())
     monkeypatch.setattr(management, "read_private", lambda path: path.read_text())
@@ -392,7 +392,7 @@ def test_a_preexisting_private_session_cannot_cancel_rollback(confirmation, monk
     assert not any(isinstance(event, tuple) and "stop" in event for event in events)
 
 
-@pytest.mark.parametrize("profile", [None, "development", "ci-reduced"])
+@pytest.mark.parametrize("profile", [None, "mirror-development", "ci-reduced"])
 def test_management_transaction_cannot_restore_or_confirm_another_target(confirmation, profile):
     events, directory = confirmation
     pending = directory / "pending"
@@ -411,7 +411,7 @@ def test_rollback_cli_uses_independent_management_identity_guard(monkeypatch, ca
     events = []
     monkeypatch.setattr(sys, "argv", ["management_vpn.py", "rollback", "--commit", "a" * 40])
     monkeypatch.setattr(
-        management, "validate_management_rollback_target", lambda: events.append("host")
+        management, "validate_development_management_rollback_target", lambda: events.append("host")
     )
     monkeypatch.setattr(
         management, "validate_profile", lambda *args: pytest.fail("data guard used")
@@ -428,10 +428,64 @@ def test_rollback_cli_refuses_wrong_management_host_before_mutation(monkeypatch,
     def reject():
         raise ValueError("wrong_vm")
 
-    monkeypatch.setattr(management, "validate_management_rollback_target", reject)
+    monkeypatch.setattr(management, "validate_development_management_rollback_target", reject)
     monkeypatch.setattr(management, "rollback", lambda: pytest.fail("wrong host mutated"))
     assert management.main() == 1
     assert json.loads(capsys.readouterr().out)["reason"] == "management_setup_failed"
+
+
+@pytest.mark.parametrize("operation", ["prepare", "activate", "confirm"])
+def test_management_cli_requires_development_target_before_any_operation(
+    monkeypatch, capsys, operation
+):
+    checked = []
+    commit = "a" * 40
+    monkeypatch.setattr(sys, "argv", ["management_vpn.py", operation, "--commit", commit])
+
+    def reject(profile, supplied_commit):
+        checked.append((profile, supplied_commit))
+        raise ValueError("wrong_host")
+
+    monkeypatch.setattr(management, "validate_profile", reject)
+    monkeypatch.setattr(management, operation, lambda *args: pytest.fail("unguarded mutation"))
+    assert management.main() == 1
+    assert checked == [("development", commit)]
+    assert json.loads(capsys.readouterr().out)["reason"] == "management_setup_failed"
+
+
+def test_activation_journal_and_watchdog_bind_the_development_transaction(tmp_path, monkeypatch):
+    state = tmp_path / "state"
+    source = state / "source/management_vpn.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("fixture source")
+    monkeypatch.setattr(management, "STATE", state)
+    monkeypatch.setattr(management, "SSH_POLICY", tmp_path / "policy")
+    for name in ("recent_peer", "firewall_boundary", "effective_policy"):
+        monkeypatch.setattr(management, name, lambda: None)
+    monkeypatch.setattr(management, "directory", lambda path: None)
+    monkeypatch.setattr(management, "read_private", lambda path, **kwargs: path.read_text())
+    monkeypatch.setattr(management, "write", lambda path, content, mode: path.write_text(content))
+    calls = []
+
+    def run(args):
+        calls.append(args)
+        return "inactive" if "--property=ActiveState" in args else ""
+
+    monkeypatch.setattr(management, "run", run)
+    result = management.activate_locked(source, "a" * 40)
+    pending = json.loads((state / "pending").read_text())
+    assert pending["profile"] == "development"
+    assert pending["commit"] == "a" * 40 and pending["nonce"] == result["nonce"]
+    watchdog = next(args for args in calls if args[0] == "systemd-run")
+    assert watchdog[-5:] == [
+        "/usr/bin/python3",
+        str(source.resolve()),
+        "rollback",
+        "--commit",
+        "a" * 40,
+    ]
+    assert "--on-active=300s" in watchdog
+    assert (tmp_path / "policy").read_text() == management.ssh_policy("development")
 
 
 def test_rollback_refuses_changed_current_policy_without_discarding_journal(confirmation):

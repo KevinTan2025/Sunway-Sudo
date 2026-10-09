@@ -62,6 +62,22 @@ def test_development_requires_real_expected_address_and_fixed_budget(host):
         profile.validate_profile("development", None)
 
 
+@pytest.mark.parametrize("address,expected_status", [("45.77.174.139", 0), ("89.23.82.43", 1)])
+def test_default_provisioning_cli_only_accepts_development_host(
+    host, monkeypatch, capsys, address, expected_status
+):
+    _, answers = host
+    answers["ip"] = json.dumps([{"addr_info": [{"local": address}]}])
+    monkeypatch.setattr(sys, "argv", ["runtime_profile.py", "--pre-install"])
+    assert profile.main() == expected_status
+    result = json.loads(capsys.readouterr().out)
+    if expected_status == 0:
+        assert result["profile"] == "development"
+        assert result["iso_size_bytes"] == 10 * 1024**3
+    else:
+        assert result == {"result": "refused", "reason": "development_host_identity_invalid"}
+
+
 def test_ci_capacity_cannot_change_development_capacity(host):
     with pytest.raises(profile.ProfileError, match="development_capacity_is_fixed"):
         profile.validate_profile("development", None, 4 * 1024**3)
@@ -414,6 +430,82 @@ def test_management_rollback_still_refuses_wrong_host_identity(mirror, kind):
         mounts["/"]["uuid" if kind == "root-uuid" else "source"] = "wrong"
     with pytest.raises(profile.ProfileError):
         profile.validate_management_rollback_target()
+
+
+@pytest.fixture
+def development_management(mirror):
+    addresses, mounts, _, identity, *_ = mirror
+    addresses[0]["ifname"] = profile.DEVELOPMENT_INTERFACE
+    addresses[0]["addr_info"][0]["local"] = profile.DEVELOPMENT_IPV4
+    mounts["/"]["source"] = "/dev/vda2"
+    mounts["/"]["uuid"] = profile.DEVELOPMENT_ROOT_UUID
+    mounts["/"]["maj:min"] = "254:2"
+    identity["vm"] = profile.DEVELOPMENT_VM_UUID
+    del mounts["/srv/mirror"]
+    return mirror
+
+
+def test_development_rollback_ignores_missing_data_release_and_free_space(
+    development_management, monkeypatch
+):
+    monkeypatch.setattr(
+        profile, "managed_release", lambda _: pytest.fail("rollback needs no release")
+    )
+    monkeypatch.setattr(
+        profile.os,
+        "statvfs",
+        lambda _: pytest.fail("rollback needs no free-space budget"),
+        raising=False,
+    )
+    profile.validate_development_management_rollback_target()
+    assert development_management[-1] == []
+    assert development_management[-2] == [
+        ["dpkg", "--print-architecture"],
+        ["ip", "-j", "-4", "address", "show", "scope", "global"],
+        [
+            "findmnt",
+            "--json",
+            "--bytes",
+            "--mountpoint",
+            "/",
+            "--output",
+            "TARGET,SOURCE,FSTYPE,UUID,MAJ:MIN,OPTIONS",
+        ],
+    ]
+
+
+@pytest.mark.parametrize(
+    "kind", ["vm", "ip", "interface", "family", "scope", "root-uuid", "root-device", "root-ro"]
+)
+def test_development_rollback_refuses_identity_substitution(development_management, kind):
+    addresses, mounts, _, identity, *_ = development_management
+    if kind == "vm":
+        identity["vm"] = profile.MIRROR_VM_UUID
+    elif kind == "ip":
+        addresses[0]["addr_info"][0]["local"] = profile.MIRROR_IPV4
+    elif kind == "interface":
+        addresses[0]["ifname"] = profile.MIRROR_INTERFACE
+    elif kind in ("family", "scope"):
+        addresses[0]["addr_info"][0][kind] = "wrong"
+    else:
+        field = {"root-uuid": "uuid", "root-device": "source", "root-ro": "options"}[kind]
+        mounts["/"][field] = "wrong"
+    with pytest.raises(profile.ProfileError, match="development_.*_invalid"):
+        profile.validate_development_management_rollback_target()
+
+
+@pytest.mark.parametrize("addresses", [{}, [None], [{"addr_info": None}], ["wrong"]])
+def test_development_rollback_rejects_malformed_network_identity(
+    development_management, monkeypatch, addresses
+):
+    original = profile.command
+    monkeypatch.setattr(
+        profile,
+        "command",
+        lambda args: json.dumps(addresses) if args[0] == "ip" else original(args),
+    )
+    with pytest.raises(profile.ProfileError, match="development_host_address_invalid"):
+        profile.validate_development_management_rollback_target()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="actual Unix directory mode and symbolic link guard")

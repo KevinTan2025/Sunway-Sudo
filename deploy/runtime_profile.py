@@ -15,9 +15,12 @@ ROOT = Path("/")
 ROOT_UID = 0
 ROOT_GID = 0
 DEVELOPMENT_IPV4 = "45.77.174.139"
+DEVELOPMENT_INTERFACE = "enp1s0"
+DEVELOPMENT_VM_UUID = "412c3562-01b6-4e56-a234-4067b4167636"
+DEVELOPMENT_ROOT_UUID = "31e8acb0-61fe-4b3a-bce7-7b9d9dd61057"
 DEVELOPMENT_ISO_BYTES = 10 * 1024**3
 CI_ISO_BYTES = 4 * 1024**3
-DEFAULT_PROFILE = "mirror-development"
+DEFAULT_PROFILE = "development"
 MIRROR_IPV4 = "89.23.82.43"
 MIRROR_INTERFACE = "eth0"
 MIRROR_VM_UUID = "d42228d9-9d34-4d33-acbc-a05a4af26eef"
@@ -257,6 +260,35 @@ def validate_management_rollback_target() -> None:
     """Data-mount failure must not prevent restoring this VM's administrative SSH."""
     validate_platform()
     mirror_system_identity()
+
+
+def validate_development_management_rollback_target() -> None:
+    """Bind DEV rollback to its VM and root without depending on application storage."""
+    validate_platform()
+    addresses = unique_json(command(["ip", "-j", "-4", "address", "show", "scope", "global"]))
+    if not isinstance(addresses, list) or not any(
+        isinstance(interface, dict)
+        and interface.get("ifname") == DEVELOPMENT_INTERFACE
+        and isinstance(interface.get("addr_info"), list)
+        and any(
+            isinstance(address, dict)
+            and address.get("local") == DEVELOPMENT_IPV4
+            and address.get("family") == "inet"
+            and address.get("scope") == "global"
+            for address in interface["addr_info"]
+        )
+        for interface in addresses
+    ):
+        raise ProfileError("development_host_address_invalid")
+    if (
+        root_file(ROOT / "sys/class/dmi/id/product_uuid", limit=4096).decode().strip().lower()
+        != DEVELOPMENT_VM_UUID
+    ):
+        raise ProfileError("development_vm_identity_invalid")
+    try:
+        mirror_mount("/", "/dev/vda2", DEVELOPMENT_ROOT_UUID)
+    except ProfileError:
+        raise ProfileError("development_root_identity_invalid") from None
 
 
 def _validate_profile(

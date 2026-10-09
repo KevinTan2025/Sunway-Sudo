@@ -21,10 +21,10 @@ def deployment_shell():
     return textwrap.dedent(WORKFLOW.read_text().rsplit("        run: |\n", 1)[1])
 
 
-def test_workflow_pins_new_target_and_strict_key_identity():
+def test_workflow_pins_development_target_and_strict_key_identity():
     body = deployment_shell()
-    assert "sudo-deploy@89.23.82.43" in body
-    assert "45.77.174.139" not in body
+    assert "sudo-deploy@45.77.174.139" in body
+    assert "89.23.82.43" not in body
     assert "StrictHostKeyChecking=yes" in body
     assert "IdentitiesOnly=yes" in body and "BatchMode=yes" in body
     assert 'UserKnownHostsFile="$RUNNER_TEMP/sudo-ssh/known_hosts"' in body
@@ -54,14 +54,14 @@ def test_actual_workflow_script_checks_artifact_then_uses_pinned_ssh_and_cleans_
         + textwrap.dedent("""\
         import hashlib, json, os, pathlib, stat, sys
         args = sys.argv[1:]
-        assert args[-2:] == ['sudo-deploy@89.23.82.43', 'deploy ' + os.environ['DEPLOY_COMMIT']]
+        assert args[-2:] == ['sudo-deploy@45.77.174.139', 'deploy ' + os.environ['DEPLOY_COMMIT']]
         for option in ['BatchMode=yes', 'StrictHostKeyChecking=yes', 'IdentitiesOnly=yes']:
             assert option in args
         key = pathlib.Path(args[args.index('-i') + 1])
         known = pathlib.Path(next(arg.split('=', 1)[1] for arg in args if arg.startswith('UserKnownHostsFile=')))
         assert stat.S_IMODE(key.stat().st_mode) == stat.S_IMODE(known.stat().st_mode) == 0o600
         assert key.read_text().strip() == 'test-only-private-key-placeholder'
-        assert known.read_text().strip() == '89.23.82.43 test-only-pinned-host-placeholder'
+        assert known.read_text().strip() == '45.77.174.139 test-only-pinned-host-placeholder'
         result = {'destination': args[-2], 'command': args[-1], 'stdin_sha256': hashlib.sha256(sys.stdin.buffer.read()).hexdigest()}
         pathlib.Path(os.environ['CAPTURE']).write_text(json.dumps(result))
     """)
@@ -76,7 +76,7 @@ def test_actual_workflow_script_checks_artifact_then_uses_pinned_ssh_and_cleans_
             "RUNNER_TEMP": str(tmp_path),
             "DEPLOY_COMMIT": COMMIT,
             "DEPLOY_PRIVATE_KEY": "test-only-private-key-placeholder",
-            "DEPLOY_KNOWN_HOSTS": "89.23.82.43 test-only-pinned-host-placeholder",
+            "DEPLOY_KNOWN_HOSTS": "45.77.174.139 test-only-pinned-host-placeholder",
             "CAPTURE": str(capture),
         },
         text=True,
@@ -91,7 +91,7 @@ def test_actual_workflow_script_checks_artifact_then_uses_pinned_ssh_and_cleans_
     else:
         assert result.returncode == 0, result.stderr
         assert json.loads(capture.read_text()) == {
-            "destination": "sudo-deploy@89.23.82.43",
+            "destination": "sudo-deploy@45.77.174.139",
             "command": "deploy " + COMMIT,
             "stdin_sha256": hashlib.sha256(content).hexdigest(),
         }

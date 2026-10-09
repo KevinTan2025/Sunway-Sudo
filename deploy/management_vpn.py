@@ -18,7 +18,11 @@ import subprocess
 import tempfile
 import time
 
-from runtime_profile import MIRROR_IPV4, validate_management_rollback_target, validate_profile
+from runtime_profile import (
+    DEVELOPMENT_IPV4,
+    validate_development_management_rollback_target,
+    validate_profile,
+)
 
 
 INTERFACE = "wg-sudo-dev"
@@ -78,7 +82,7 @@ def validate_config(content: str) -> tuple[str, str]:
         raise ManagementError("unexpected_management_config") from None
 
 
-def ssh_policy(profile: str = "mirror-development") -> str:
+def ssh_policy(profile: str = "development") -> str:
     if profile not in ("mirror-development", "development", "ci-reduced"):
         raise ManagementError("invalid_management_profile")
     if profile == "ci-reduced":
@@ -340,7 +344,7 @@ def public_boundary_proof(proof: dict, pending: dict) -> None:
         not isinstance(proof, dict)
         or set(proof) != expected
         or proof["nonce"] != pending["nonce"]
-        or proof["origin"] != MIRROR_IPV4
+        or proof["origin"] != DEVELOPMENT_IPV4
         or proof["public_root_key_auth_denied"] is not True
         or proof["public_admin_port_closed"] is not True
         or type(proof["observed_at"]) not in (int, float)
@@ -357,7 +361,7 @@ def effective_policy() -> None:
                 "/usr/sbin/sshd",
                 "-T",
                 "-C",
-                f"user={user},addr=203.0.113.1,host=public-check,laddr={MIRROR_IPV4},lport=22",
+                f"user={user},addr=203.0.113.1,host=public-check,laddr={DEVELOPMENT_IPV4},lport=22",
             ]
         )
         try:
@@ -378,7 +382,7 @@ def rollback_locked() -> bool:
     if not pending.exists() and not pending.is_symlink():
         return False
     journal = json.loads(read_private(pending))
-    if not isinstance(journal, dict) or journal.get("profile") != "mirror-development":
+    if not isinstance(journal, dict) or journal.get("profile") != "development":
         raise ManagementError("management_transaction_profile_mismatch")
     if SSH_POLICY.exists() or SSH_POLICY.is_symlink():
         if read_private(SSH_POLICY) != ssh_policy():
@@ -438,7 +442,7 @@ def activate_locked(source: Path, commit: str) -> dict:
         if any(line.startswith(("allowusers ", "denyusers ")) for line in effective):
             raise ManagementError("existing_ssh_user_policy")
     pending = {
-        "profile": "mirror-development",
+        "profile": "development",
         "commit": commit,
         "started": time.time(),
         "nonce": secrets.token_hex(16),
@@ -479,7 +483,7 @@ def confirm(proof: dict) -> dict:
     with transaction_lock():
         recent_peer(confirm_port=True)
         pending = json.loads(read_private(STATE / "pending"))
-        if not isinstance(pending, dict) or pending.get("profile") != "mirror-development":
+        if not isinstance(pending, dict) or pending.get("profile") != "development":
             raise ManagementError("management_transaction_profile_mismatch")
         if ssh_session_started() <= pending["started"]:
             raise ManagementError("fresh_private_admin_session_required")
@@ -530,9 +534,9 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.operation == "rollback":
-            validate_management_rollback_target()
+            validate_development_management_rollback_target()
         else:
-            validate_profile("mirror-development", args.commit)
+            validate_profile("development", args.commit)
         if args.operation == "prepare":
             result = prepare(args.client_public_key or "")
         elif args.operation == "activate":

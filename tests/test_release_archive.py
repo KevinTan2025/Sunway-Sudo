@@ -62,11 +62,11 @@ def test_verified_release_extracts_only_manifest_files(tmp_path):
     assert (target / "frontend/index.html").read_bytes() == b"<h1>SUDO</h1>"
 
 
-def test_installed_entry_cannot_select_legacy_or_guest_profile(monkeypatch):
+def test_installed_development_entry_cannot_select_native_or_guest_profile(monkeypatch):
     monkeypatch.setattr(
         installer, "__file__", str(Path("/usr/local/sbin/sudo-deploy-release").absolute())
     )
-    for profile in ("development", "ci-reduced", "unknown"):
+    for profile in ("mirror-development", "ci-reduced", "unknown"):
         with pytest.raises(ValueError, match="installed_target_profile_is_fixed"):
             installer.validate_install_host(profile)
 
@@ -344,15 +344,15 @@ def test_wrong_install_host_is_rejected_before_files_services_or_upload_are_touc
 
     def reject(profile):
         seen.append(profile)
-        raise ValueError("mirror_vm_identity_invalid")
+        raise ValueError("development_host_identity_invalid")
 
     monkeypatch.setattr(installer, "validate_install_host", reject)
     monkeypatch.setattr(
         installer, "secure_directory", lambda *args: pytest.fail("mutation before host guard")
     )
-    with pytest.raises(ValueError, match="mirror_vm_identity_invalid"):
+    with pytest.raises(ValueError, match="development_host_identity_invalid"):
         installer.install(COMMIT)
-    assert seen == ["mirror-development"]
+    assert seen == ["development"]
     assert installer.sys.stdin.buffer.tell() == 0
     assert deployment.commands == []
     assert db_value(deployment.database) == "before"

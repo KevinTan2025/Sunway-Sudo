@@ -4,7 +4,7 @@ umask 077
 [[ $EUID -eq 0 ]] || { echo 'Run as root.' >&2; exit 1; }
 [[ ${1:-} == '' || ${1:-} == --activate-web ]] || exit 2
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-python3 "$source_dir/runtime_profile.py" --profile mirror-development
+python3 "$source_dir/runtime_profile.py" --profile development
 exec 9>/run/lock/sudo-development-bootstrap.lock
 flock -n 9 || { echo 'Another infrastructure operation is running.' >&2; exit 1; }
 for account in sudo-app sudo-deploy; do id "$account" >/dev/null; done
