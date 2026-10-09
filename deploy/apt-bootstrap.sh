@@ -210,7 +210,20 @@ install -m 0644 -o root -g root "$script_dir/apt-nginx-http.conf" /etc/nginx/con
 install -m 0644 -o root -g root "$script_dir/apt-nginx-proxy.conf" /etc/nginx/snippets/sudo-apt-proxy.conf
 install -m 0644 -o root -g root "$script_dir/apt-nginx-server.conf" /etc/nginx/sudo-routes/apt.conf
 nginx -t
-systemd-analyze verify "$service" /etc/systemd/system/var-cache-sudoapt.mount /etc/systemd/system/sudo-apt-maintenance.service /etc/systemd/system/sudo-apt-maintenance.timer
+verify_mount_units=()
+if [[ $profile == mirror-development ]]; then
+    generated_mount=/run/systemd/generator/srv-mirror.mount
+    for directory in /run /run/systemd /run/systemd/generator; do
+        [[ -d $directory && ! -L $directory && $(stat -c '%u:%g' "$directory") == 0:0 ]] \
+            || die 'Unexpected generated mount directory identity.'
+        (( (8#$(stat -c %a "$directory") & 0022) == 0 )) \
+            || die 'Generated mount directory is writable by a non-root account.'
+    done
+    [[ -f $generated_mount && ! -L $generated_mount && $(stat -c '%u:%g:%a:%h' "$generated_mount") == 0:0:644:1 ]] \
+        || die 'Expected a root-owned regular generated mirror mount unit.'
+    verify_mount_units+=("$generated_mount")
+fi
+systemd-analyze verify "$service" /etc/systemd/system/var-cache-sudoapt.mount /etc/systemd/system/sudo-apt-maintenance.service /etc/systemd/system/sudo-apt-maintenance.timer "${verify_mount_units[@]}"
 systemctl daemon-reload
 exec 8>/run/lock/sudo-app-environment.lock
 flock -x 8
