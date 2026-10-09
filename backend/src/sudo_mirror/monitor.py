@@ -368,6 +368,7 @@ class Monitor:
         apt_disk_require_mount: bool = False,
         tls_hostname: str | None = None,
         tls_warning_days: int = 14,
+        observe_schedules: bool = False,
     ) -> dict:
         if type(disk_require_mount) is not bool or type(apt_disk_require_mount) is not bool:
             raise ValueError("Mount requirements must be explicit booleans")
@@ -377,6 +378,12 @@ class Monitor:
             raise ValueError("A required mount needs an explicit path")
         stamp = timestamp()
         collected = {}
+        if type(observe_schedules) is not bool:
+            raise ValueError("Scheduler observation must be explicit")
+        if observe_schedules:
+            from .sync_timing import collect_schedules
+
+            collected["sync-schedules"] = collect_schedules(self.db_path)
         if tls_hostname is not None:
             collected["tls-certificate"] = self.certificate(
                 tls_hostname, warning_days=tls_warning_days, observed_at=stamp

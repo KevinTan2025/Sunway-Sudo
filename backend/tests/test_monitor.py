@@ -380,6 +380,15 @@ def test_monitor_cli_honors_environment_or_explicit_mount_requirement(
 ):
     import sys
     from sudo_mirror.cli import main
+    from sudo_mirror import sync_timing
+
+    observations = []
+
+    def collect_schedules(path):
+        observations.append(path)
+        return {"packages": "observed", "iso": "unavailable"}
+
+    monkeypatch.setattr(sync_timing, "collect_schedules", collect_schedules)
 
     monkeypatch.setenv("SUDO_DB_PATH", str(db_path))
     monkeypatch.setenv(
@@ -393,5 +402,9 @@ def test_monitor_cli_honors_environment_or_explicit_mount_requirement(
     monkeypatch.setattr(sys, "argv", argv)
     assert main() == 0
     value = json.loads(capsys.readouterr().out)
-    assert value["collected"] == {"storage" if target == "iso" else "apt-cache": "unavailable"}
+    assert observations == [db_path]
+    assert value["collected"] == {
+        "storage" if target == "iso" else "apt-cache": "unavailable",
+        "sync-schedules": {"packages": "observed", "iso": "unavailable"},
+    }
     assert AlertStore(db_path).public_list()["alerts"][0]["code"] == "storage_unavailable"
