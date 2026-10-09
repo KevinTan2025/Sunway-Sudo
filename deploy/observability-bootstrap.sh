@@ -289,7 +289,20 @@ systemctl unmask "${units[@]}"
 install -m 0644 "$script_dir/observability-prometheus.service" /etc/systemd/system/prometheus.service
 install -m 0644 "$script_dir/observability-node-exporter.service" /etc/systemd/system/prometheus-node-exporter.service
 install -m 0644 "$script_dir/observability-grafana.service" /etc/systemd/system/grafana-server.service
-systemd-analyze verify /etc/systemd/system/prometheus.service /etc/systemd/system/prometheus-node-exporter.service /etc/systemd/system/grafana-server.service /etc/systemd/system/var-lib-sudometrics.mount
+verify_mount_units=()
+if [[ $profile == mirror-development ]]; then
+    generated_mount=/run/systemd/generator/srv-mirror.mount
+    for directory in /run /run/systemd /run/systemd/generator; do
+        [[ -d $directory && ! -L $directory && $(stat -c '%u:%g' "$directory") == 0:0 ]] \
+            || die 'Unexpected generated mount directory identity.'
+        (( (8#$(stat -c %a "$directory") & 0022) == 0 )) \
+            || die 'Generated mount directory is writable by a non-root account.'
+    done
+    [[ -f $generated_mount && ! -L $generated_mount && $(stat -c '%u:%g:%a:%h' "$generated_mount") == 0:0:644:1 ]] \
+        || die 'Expected a root-owned regular generated mirror mount unit.'
+    verify_mount_units+=("$generated_mount")
+fi
+systemd-analyze verify /etc/systemd/system/prometheus.service /etc/systemd/system/prometheus-node-exporter.service /etc/systemd/system/grafana-server.service /etc/systemd/system/var-lib-sudometrics.mount "${verify_mount_units[@]}"
 systemctl daemon-reload
 if [[ $mode == --configure ]]; then
     systemctl disable "${units[@]}"

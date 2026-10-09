@@ -100,7 +100,7 @@ if [[ -e "$default_link" || -L "$default_link" ]]; then
 fi
 for managed_directory in /opt/sudo /opt/sudo/releases /etc/sudo-mirror \
     /var/lib/sudo-mirror /srv/mirror /srv/mirror/staging /srv/mirror/published \
-    /var/www/sudo-development /var/log/sudo-development; do
+    /var/www/sudo-development /var/log/sudo-development /home/sudo-dev /home/sudo-deploy; do
     [[ ! -L "$managed_directory" ]] || die "Refusing a symbolic link at $managed_directory"
     [[ ! -e "$managed_directory" || -d "$managed_directory" ]] \
         || die "Expected a directory at $managed_directory"
@@ -144,6 +144,7 @@ done
 
 ensure_login_account() {
     local account=$1
+    local home_owner=${2:-$account}
     if id "$account" >/dev/null 2>&1; then
         [[ "$(getent passwd "$account" | cut -d: -f6)" == "/home/$account" ]] \
             || die "Unexpected home directory for $account"
@@ -153,11 +154,11 @@ ensure_login_account() {
     fi
     getent group "$account" >/dev/null || die "The primary group is missing for $account"
     usermod --lock --shell /bin/bash "$account"
-    install -d -m 0750 -o "$account" -g "$account" "/home/$account"
+    install -d -m 0750 -o "$home_owner" -g "$account" "/home/$account"
 }
 
 ensure_login_account sudo-dev
-ensure_login_account sudo-deploy
+ensure_login_account sudo-deploy root
 if id sudo-app >/dev/null 2>&1; then
     (( $(id -u sudo-app) > 0 && $(id -u sudo-app) < 1000 )) \
         || die 'sudo-app exists but is not a system account.'
