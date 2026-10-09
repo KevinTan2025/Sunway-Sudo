@@ -12,14 +12,14 @@ while (($#)); do
             (($# >= 2)) || die 'Expected a value after the option.'
             if [[ "$1" == --domain ]]; then domain=$2; else ipv4=$2; fi
             shift 2 ;;
-        *) die 'Usage: enable-development-https.sh --domain dev.sudo.kevin.moe --ipv4 89.23.82.43' ;;
+        *) die 'Usage: enable-development-https.sh --domain dev.sudo.kevin.moe --ipv4 45.77.174.139' ;;
     esac
 done
 ((EUID == 0)) || die 'Run as root.'
 # Deliberately limited to the approved development host; no production target.
-[[ "$domain" == dev.sudo.kevin.moe && "$ipv4" == 89.23.82.43 ]] || die 'Unexpected development domain or IPv4.'
+[[ "$domain" == dev.sudo.kevin.moe && "$ipv4" == 45.77.174.139 ]] || die 'Unexpected development domain or IPv4.'
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-python3 "$source_dir/runtime_profile.py" --profile mirror-development
+python3 "$source_dir/runtime_profile.py" --profile development
 for cmd in nginx certbot ufw getent ip python3 openssl systemctl flock install cp mktemp stat readlink grep runuser sha256sum; do
     command -v "$cmd" >/dev/null || die "Missing command: $cmd"
 done

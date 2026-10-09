@@ -3,7 +3,7 @@ set -Eeuo pipefail
 umask 077
 [[ $EUID == 0 && ${1:-} == --apply && $# == 1 ]] || exit 2
 source_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-python3 "$source_dir/runtime_profile.py" --profile mirror-development
+python3 "$source_dir/runtime_profile.py" --profile development
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install --no-install-recommends -y debian-keyring ubuntu-keyring gpgv curl rsync acl

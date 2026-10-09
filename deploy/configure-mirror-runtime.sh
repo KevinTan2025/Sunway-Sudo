@@ -5,7 +5,7 @@ umask 027
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 mode=${1:-}; shift || true
 [[ $mode == --apply || $mode == --activate ]] || die 'Usage: configure-mirror-runtime.sh --apply|--activate [--profile mirror-development|development|ci-reduced] [--commit SHA]'
-profile=mirror-development commit=''
+profile=development commit=''
 while (($#)); do
     case "$1" in
         --profile|--commit)

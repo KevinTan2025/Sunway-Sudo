@@ -5,7 +5,7 @@ umask 027
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 mode=${1:-}; shift || true
 [[ $mode == --apply || $mode == --configure || $mode == --activate ]] || die 'Usage: apt-bootstrap.sh --apply|--configure|--activate [--profile mirror-development|development|ci-reduced] [--commit SHA]'
-profile=mirror-development commit=''
+profile=development commit=''
 while (($#)); do
     case "$1" in
         --profile|--commit)

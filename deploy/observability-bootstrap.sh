@@ -15,7 +15,7 @@ activation_diagnostic() {
 trap activation_diagnostic EXIT
 mode=${1:-}; shift || true
 [[ $mode == --apply || $mode == --configure || $mode == --activate ]] || die 'Usage: observability-bootstrap.sh --apply|--configure|--activate [--profile mirror-development|development|ci-reduced] [--commit SHA]'
-profile=mirror-development commit=''
+profile=development commit=''
 while (($#)); do
     case "$1" in
         --profile|--commit)

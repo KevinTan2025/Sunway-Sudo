@@ -15,7 +15,7 @@ die() {
     exit 1
 }
 
-admin_key_file='' profile=mirror-development
+admin_key_file='' profile=development
 while (($#)); do
     case "$1" in
         --admin-public-key)

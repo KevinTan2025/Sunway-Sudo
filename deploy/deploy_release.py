@@ -34,7 +34,7 @@ def validate_install_host(profile: str) -> None:
     source = Path(__file__).absolute()
     installed = Path("/usr/local/sbin/sudo-deploy-release").absolute()
     if source == installed:
-        if profile != "mirror-development":
+        if profile != "development":
             raise ValueError("installed_target_profile_is_fixed")
     elif source.name != "deploy_release.py" or source.parent.name != "deploy":
         raise ValueError("unexpected_installer_location")
@@ -381,7 +381,7 @@ def restore_writers(states: dict[str, tuple[bool, bool]]):
         execute(["systemctl", "start", "--no-block", *manual])
 
 
-def install(commit: str, profile: str = "mirror-development"):
+def install(commit: str, profile: str = "development"):
     import fcntl
     import grp
     import pwd
@@ -655,7 +655,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--profile",
         choices=("mirror-development", "development", "ci-reduced"),
-        default="mirror-development",
+        default="development",
     )
     arguments = parser.parse_args()
     install(arguments.commit, arguments.profile)
