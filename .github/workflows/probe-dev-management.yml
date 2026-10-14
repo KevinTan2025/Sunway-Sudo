@@ -1,0 +1,36 @@
+name: Probe DEV management boundary
+run-name: DEV management boundary ${{ inputs.nonce }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      nonce:
+        description: Current DEV management transaction nonce (32 lowercase hexadecimal characters)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    if: github.repository == 'KevinTan2025/Sunway-Sudo' && github.event.repository.private == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Observe the fixed DEV public management boundary
+        id: probe
+        env:
+          SUDO_MANAGEMENT_NONCE: ${{ inputs.nonce }}
+        run: python3 deploy/probe_management_boundary.py
+      - name: Retain the bounded independent observation
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: dev-management-boundary-${{ steps.probe.outputs.nonce }}
+          path: boundary-artifact/boundary.json
+          if-no-files-found: error
+          retention-days: 1
