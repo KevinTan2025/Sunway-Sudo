@@ -203,7 +203,22 @@ def test_activation_rejects_a_recent_handshake_without_vpn_ssh(monkeypatch):
         management.recent_peer()
 
 
-@pytest.mark.parametrize("stamp", [0, 879, 1001])
+@pytest.mark.parametrize("age", [0, 119.999, 120, 121, 150, 179.999])
+@pytest.mark.parametrize("port,confirm", [(22, False), (2222, True)])
+def test_authenticated_private_ssh_remains_valid_during_wireguard_rekey(
+    monkeypatch, age, port, confirm
+):
+    monkeypatch.setattr(
+        management, "read_private", lambda path: management.server_config(PRIVATE, PUBLIC)
+    )
+    monkeypatch.setattr(management.time, "time", lambda: 1000 + age)
+    monkeypatch.setattr(management, "run", lambda args: PUBLIC + "\t1000")
+    monkeypatch.setenv("SSH_CONNECTION", f"10.204.43.2 54321 10.204.43.1 {port}")
+
+    management.recent_peer(confirm_port=confirm)
+
+
+@pytest.mark.parametrize("stamp", [0, 819, 820, 1001])
 def test_missing_stale_or_future_handshakes_cannot_close_public_admin_access(monkeypatch, stamp):
     monkeypatch.setattr(
         management, "read_private", lambda path: management.server_config(PRIVATE, PUBLIC)
@@ -213,6 +228,42 @@ def test_missing_stale_or_future_handshakes_cannot_close_public_admin_access(mon
     monkeypatch.setenv("SSH_CONNECTION", "10.204.43.2 54321 10.204.43.1 22")
     with pytest.raises(management.ManagementError, match="management_handshake_stale"):
         management.recent_peer()
+
+
+@pytest.mark.parametrize(
+    "rows",
+    ["", PRIVATE + "\t850", PUBLIC + "\t850\n" + PRIVATE + "\t850", PUBLIC + "\tunknown"],
+)
+def test_rekey_grace_still_requires_one_known_peer_with_a_handshake(monkeypatch, rows):
+    monkeypatch.setattr(
+        management, "read_private", lambda path: management.server_config(PRIVATE, PUBLIC)
+    )
+    monkeypatch.setattr(management.time, "time", lambda: 1000)
+    monkeypatch.setattr(management, "run", lambda args: rows)
+    monkeypatch.setenv("SSH_CONNECTION", "10.204.43.2 54321 10.204.43.1 2222")
+
+    with pytest.raises(management.ManagementError, match="management_handshake_missing"):
+        management.recent_peer(confirm_port=True)
+
+
+@pytest.mark.parametrize(
+    "session",
+    [
+        "203.0.113.1 54321 45.77.174.139 2222",
+        "10.204.43.3 54321 10.204.43.1 2222",
+        "10.204.43.2 54321 45.77.174.139 2222",
+    ],
+)
+def test_rekey_grace_still_requires_the_exact_private_ssh_connection(monkeypatch, session):
+    monkeypatch.setattr(
+        management, "read_private", lambda path: management.server_config(PRIVATE, PUBLIC)
+    )
+    monkeypatch.setattr(management.time, "time", lambda: 1000)
+    monkeypatch.setattr(management, "run", lambda args: PUBLIC + "\t850")
+    monkeypatch.setenv("SSH_CONNECTION", session)
+
+    with pytest.raises(management.ManagementError, match="activation_requires_vpn_ssh"):
+        management.recent_peer(confirm_port=True)
 
 
 def test_confirmation_rejects_a_previous_vpn_connection_on_port_22(monkeypatch):

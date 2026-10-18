@@ -30,6 +30,8 @@ SERVER = "10.204.43.1"
 CLIENT = "10.204.43.2"
 PORT = 51843
 SSH_PORT = 2222
+# WireGuard starts rekeying at 120 seconds; existing keys expire at 180 seconds.
+MAX_HANDSHAKE_AGE_SECONDS = 180
 CONFIG = Path("/etc/wireguard/wg-sudo-dev.conf")
 SSH_POLICY = Path("/etc/ssh/sshd_config.d/00-sudo-management.conf")
 STATE = Path("/var/lib/sudo-management")
@@ -226,7 +228,8 @@ def recent_peer(*, confirm_port: bool = False) -> None:
     found = [row.split() for row in rows if row.split() and row.split()[0] == peer]
     if len(rows) != 1 or len(found) != 1 or len(found[0]) != 2 or not found[0][1].isdigit():
         raise ManagementError("management_handshake_missing")
-    if not 0 <= time.time() - int(found[0][1]) <= 120:
+    handshake_at = int(found[0][1])
+    if handshake_at == 0 or not 0 <= time.time() - handshake_at < MAX_HANDSHAKE_AGE_SECONDS:
         raise ManagementError("management_handshake_stale")
     connection = os.environ.get("SSH_CONNECTION", "").split()
     if (
