@@ -43,6 +43,8 @@ SOURCE_FILES = (
     "deploy/deploy_release.py",
     "deploy/physical_storage.py",
     "deploy/production_storage.py",
+    "deploy/production-apt-maintenance.conf",
+    "deploy/production-prometheus-storage.conf",
     "deploy/management_vpn.py",
     "deploy/production_management_vpn.py",
     "deploy/production_platform.py",
