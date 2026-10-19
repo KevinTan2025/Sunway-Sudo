@@ -26,7 +26,10 @@ def tree_bytes(directory: Path) -> int:
             if (
                 path.name == "latest"
                 and path.parent.name == "logs"
-                and re.fullmatch(r"iso_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}_[0-9]{2}\.log", target)
+                and re.fullmatch(
+                    r"iso_[0-9]{4}-[0-9]{2}-[0-9]{2}_[0-9]{2}_[0-9]{2}\.log(?:\.fail)?",
+                    target,
+                )
                 and (path.parent / target).is_file()
                 and not (path.parent / target).is_symlink()
             ):
