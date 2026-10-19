@@ -3,8 +3,11 @@
 import importlib.util
 import json
 import os
+import shutil
+import stat
+import subprocess
 import sys
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -94,7 +97,7 @@ def test_existing_file_never_reaches_mkfs(tmp_path, monkeypatch):
 def machine(tmp_path, monkeypatch):
     """Model units/mounts and real journal files, injecting failures at boundaries."""
     monkeypatch.setattr(storage, "ROOT", tmp_path)
-    monkeypatch.setattr(storage.physical_storage, "storage_lock", nullcontext)
+    monkeypatch.setattr(storage, "migration_lock", nullcontext)
     monkeypatch.setattr(storage.physical_storage, "sync_parent", lambda path: None)
     state = {
         "commands": [],
@@ -166,6 +169,8 @@ def machine(tmp_path, monkeypatch):
                     raise storage.StorageError("injected_old_mount_recovery_failure")
                 state["mounts"][volume["target"]] = dict(old[name])
         elif args[:2] == ["systemctl", "show"]:
+            if "--property=DropInPaths" in args:
+                return str(storage.writer_gate_path(args[2]))
             if "--property=What" in args:
                 return next(
                     line[5:]
@@ -181,6 +186,7 @@ def machine(tmp_path, monkeypatch):
             args[:2] == ["systemctl", "daemon-reload"]
             and state["fault"] == "reload"
             and not state["fired"]
+            and state["new_images"]
         ):
             state["fired"] = True
             raise storage.StorageError("injected_daemon_reload_failure")
@@ -354,6 +360,161 @@ def test_source_commit_does_not_require_installed_new_release(monkeypatch):
     )
     assert storage.target() == {}
     assert calls == ["production"]
+
+
+def test_migration_locks_follow_installer_runtime_data_order(monkeypatch):
+    events = []
+
+    @contextmanager
+    def lock(name):
+        events.append(("acquire", name))
+        try:
+            yield
+        finally:
+            events.append(("release", name))
+
+    monkeypatch.setattr(storage, "shared_lock", lambda path: lock(str(path)))
+    monkeypatch.setattr(storage.physical_storage, "storage_lock", lambda: lock("data"))
+    with storage.migration_lock():
+        events.append(("work", "copy"))
+    names = [
+        str(storage.local("/var/lib/sudo-deploy/deploy.lock")),
+        str(storage.local("/run/lock/sudo-mirror-runtime.lock")),
+        "data",
+    ]
+    assert events == [
+        *(("acquire", name) for name in names),
+        ("work", "copy"),
+        *(("release", name) for name in reversed(names)),
+    ]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX flock and metadata")
+@pytest.mark.parametrize(
+    "location", ["var/lib/sudo-deploy/deploy.lock", "run/lock/sudo-mirror-runtime.lock"]
+)
+def test_real_shared_lock_excludes_installer_and_runtime(tmp_path, monkeypatch, location):
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "ROOT_UID", os.getuid())
+    monkeypatch.setattr(storage, "directory", lambda *args, **kwargs: None)
+    path = tmp_path / location
+    path.parent.mkdir(parents=True)
+    if location.startswith("run/"):
+        path.parent.chmod(0o1777)
+    with storage.shared_lock(path):
+        with pytest.raises(BlockingIOError):
+            with storage.shared_lock(path):
+                pytest.fail("A competing installer/runtime acquired the migration lock")
+    with storage.shared_lock(path):
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX nofollow and link metadata")
+@pytest.mark.parametrize("hostile", ["symlink", "hardlink", "fifo", "mode", "parent"])
+def test_shared_lock_rejects_hostile_lock_paths(tmp_path, monkeypatch, hostile):
+    monkeypatch.setattr(storage, "ROOT", tmp_path)
+    monkeypatch.setattr(storage, "ROOT_UID", os.getuid())
+    monkeypatch.setattr(storage, "directory", lambda *args, **kwargs: None)
+    path = storage.local("/run/lock/sudo-mirror-runtime.lock")
+    path.parent.mkdir(parents=True)
+    path.parent.chmod(0o1777 if hostile != "parent" else 0o777)
+    original = tmp_path / "original"
+    original.write_bytes(b"preserved")
+    original.chmod(0o600)
+    if hostile == "symlink":
+        path.symlink_to(original)
+    elif hostile == "hardlink":
+        os.link(original, path)
+    elif hostile == "fifo":
+        os.mkfifo(path, 0o600)
+    else:
+        path.write_bytes(b"")
+        path.chmod(0o640 if hostile == "mode" else 0o600)
+    with pytest.raises((OSError, storage.StorageError)):
+        with storage.shared_lock(path):
+            pytest.fail("Unsafe migration lock accepted")
+    assert original.read_bytes() == b"preserved"
+
+
+def test_unknown_writer_gate_refuses_without_pending_or_image_creation(machine):
+    gate = storage.writer_gate_path(storage.WRITERS[-1])
+    gate.parent.mkdir(parents=True)
+    gate.write_bytes(b"operator configuration")
+    with pytest.raises(storage.StorageError, match="unmanaged_production_writer_gate"):
+        storage.apply("a" * 40)
+    assert gate.read_bytes() == b"operator configuration"
+    assert not storage.writer_gate_path(storage.WRITERS[0]).exists()
+    assert not (storage.local(storage.STATE) / "pending.json").exists()
+    assert machine["new_images"] == []
+
+
+def test_pending_marker_is_created_only_after_all_persistent_gates_are_loaded(machine, monkeypatch):
+    write_json = storage.write_json
+    seen = []
+
+    def guarded_write(path, value):
+        if path.name == "pending.json":
+            storage.verify_writer_gates()
+            assert ["systemctl", "daemon-reload"] in machine["commands"]
+            seen.append("gates loaded before pending")
+        write_json(path, value)
+
+    monkeypatch.setattr(storage, "write_json", guarded_write)
+    storage.apply("a" * 40)
+    assert seen == ["gates loaded before pending"]
+    assert not (storage.local(storage.STATE) / "pending.json").exists()
+    assert all(
+        storage.writer_gate_path(unit).read_bytes() == storage.WRITER_GATE
+        for unit in storage.WRITERS
+    )
+
+
+def test_gate_drift_after_commit_is_detected(machine):
+    storage.apply("a" * 40)
+    storage.writer_gate_path("sudo-api.service").write_bytes(b"[Unit]\nConditionPathExists=\n")
+    with pytest.raises(storage.StorageError, match="writer_gate_drift"):
+        storage.verify()
+
+
+def test_gate_installation_cannot_disguise_a_writer_start(machine, monkeypatch):
+    checks = []
+
+    def quiescent():
+        checks.append(None)
+        if len(checks) == 2:
+            raise storage.StorageError("storage_writer_not_stopped:sudo-api.service")
+
+    monkeypatch.setattr(storage, "require_quiescent", quiescent)
+    with pytest.raises(storage.StorageError, match="writer_not_stopped"):
+        storage.apply("a" * 40)
+    assert not (storage.local(storage.STATE) / "pending.json").exists()
+    assert machine["new_images"] == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux systemd condition evaluation")
+def test_retained_gate_blocks_reboot_writers_until_recovery_settles(machine):
+    binary = shutil.which("systemd-analyze")
+    if binary is None:
+        pytest.skip("systemd-analyze unavailable")
+    machine["fault"] = "rollback"
+    with pytest.raises(storage.StorageError, match="rollback_failed_operator_review"):
+        storage.apply("a" * 40)
+    pending = storage.local(storage.STATE) / "pending.json"
+    transaction = json.loads(pending.read_text())["transaction"]
+    content = storage.writer_gate_path("sudo-api.service").read_text()
+    condition = next(
+        line for line in content.splitlines() if line.startswith("ConditionPathExists=")
+    )
+    assert condition == "ConditionPathExists=!" + storage.STATE + "/pending.json"
+    condition = condition.replace(storage.STATE, str(storage.local(storage.STATE)), 1)
+    denied = subprocess.run([binary, "condition", condition], capture_output=True, text=True)
+    assert denied.returncode != 0, denied.stdout + denied.stderr
+    machine["fault"] = None
+    storage.rollback(transaction)
+    assert not pending.exists()
+    assert storage.writer_gate_path("sudo-api.service").read_text() == content
+    allowed = subprocess.run([binary, "condition", condition], capture_output=True, text=True)
+    assert allowed.returncode == 0, allowed.stdout + allowed.stderr
 
 
 def test_production_iso_limits_are_real_upstream_and_single_release():

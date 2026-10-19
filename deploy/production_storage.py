@@ -17,12 +17,14 @@ import stat
 import subprocess
 import tempfile
 import uuid
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import physical_storage
 import runtime_profile
 
 ROOT = Path("/")
+ROOT_UID = 0
 GIB = 1024**3
 STATE = "/var/lib/sudo-production-storage"
 IMAGE_DIRECTORY = "/srv/mirror/.sudo-storage"
@@ -84,6 +86,11 @@ WRITERS = (
     ),
 )
 REQUIRED_OPTIONS = {"rw", "nodev", "nosuid", "noexec"}
+WRITER_GATE_NAME = "90-production-storage-transaction.conf"
+WRITER_GATE = (
+    "# Managed by SUDO production storage. Retained after migration for interrupted recovery.\n"
+    "[Unit]\nConditionPathExists=!" + STATE + "/pending.json\n"
+).encode()
 
 
 class StorageError(RuntimeError):
@@ -118,6 +125,80 @@ def directory(path: Path, *, create: bool = False, private: bool = False) -> Non
         and stat.S_IMODE(metadata.st_mode) != 0o700
     ):
         raise StorageError("unsafe_storage_directory")
+
+
+@contextmanager
+def shared_lock(path: Path):
+    """Use the same lock inodes as the release installer and runtime provisioner."""
+    import fcntl
+
+    if path.parent == local("/run/lock"):
+        directory(path.parent.parent)
+        parent = path.parent.lstat()
+        if (
+            not stat.S_ISDIR(parent.st_mode)
+            or parent.st_uid != ROOT_UID
+            or parent.st_mode & 0o022
+            and stat.S_IMODE(parent.st_mode) != 0o1777
+        ):
+            raise StorageError("unsafe_shared_lock_directory")
+    else:
+        directory(path.parent)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        metadata = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(metadata.st_mode)
+            or metadata.st_uid != ROOT_UID
+            or metadata.st_nlink != 1
+            or stat.S_IMODE(metadata.st_mode) != 0o600
+        ):
+            raise StorageError("unsafe_shared_storage_lock")
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def migration_lock():
+    # Runtime provisioning takes runtime -> data; platform takes deploy -> runtime.
+    # Preserve that order so no installer can resume writers during a long copy.
+    with ExitStack() as locks:
+        for path in ("/var/lib/sudo-deploy/deploy.lock", "/run/lock/sudo-mirror-runtime.lock"):
+            locks.enter_context(shared_lock(local(path)))
+        locks.enter_context(physical_storage.storage_lock())
+        yield
+
+
+def writer_gate_path(unit: str) -> Path:
+    return local(f"/etc/systemd/system/{unit}.d/{WRITER_GATE_NAME}")
+
+
+def verify_writer_gates() -> None:
+    for unit in WRITERS:
+        path = writer_gate_path(unit)
+        if read_file(path) != WRITER_GATE:
+            raise StorageError("production_writer_gate_drift")
+        loaded = command(["systemctl", "show", unit, "--property=DropInPaths", "--value"])
+        if str(path) not in loaded.split():
+            raise StorageError("production_writer_gate_not_loaded")
+
+
+def install_writer_gates() -> None:
+    # These no-op guards remain installed after commit/rollback. The durable
+    # pending marker blocks boot-time starts until the transaction is settled.
+    # Refuse every unknown file before writing any guard.
+    for unit in WRITERS:
+        path = writer_gate_path(unit)
+        directory(path.parent, create=True)
+        if (path.exists() or path.is_symlink()) and read_file(path) != WRITER_GATE:
+            raise StorageError("unmanaged_production_writer_gate")
+    for unit in WRITERS:
+        atomic(writer_gate_path(unit), WRITER_GATE, 0o644)
+    command(["systemctl", "daemon-reload"])
+    verify_writer_gates()
+    require_quiescent()
 
 
 def read_file(path: Path, limit: int = 262144) -> bytes:
@@ -469,6 +550,7 @@ def recover(journal: dict) -> dict:
     validate_journal(journal)
     target()
     require_quiescent()
+    verify_writer_gates()
     if journal["phase"] == "committed":
         return {"result": "unchanged", "phase": journal["phase"]}
     for name in VOLUMES:
@@ -510,6 +592,7 @@ def verify_manifest(manifest: dict) -> dict:
     if manifest["phase"] != "committed" or set(manifest["new"]) != set(VOLUMES):
         raise StorageError("production_storage_not_committed")
     target()
+    verify_writer_gates()
     volumes = {
         name: verify_volume(manifest["new"][name], spec["target"]) for name, spec in VOLUMES.items()
     }
@@ -583,7 +666,7 @@ def apply(commit: str) -> dict:
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise StorageError("full_source_commit_required")
     target()
-    with physical_storage.storage_lock():
+    with migration_lock():
         directory(local(STATE), create=True, private=True)
         if (local(STATE) / "current.json").exists():
             return verify()
@@ -593,6 +676,7 @@ def apply(commit: str) -> dict:
         require_quiescent()
         capacity(allocate=True)
         old = legacy_volumes()
+        install_writer_gates()
         transaction = uuid.uuid4().hex
         directory(local(STATE) / transaction, create=True, private=True)
         journal = {
@@ -672,7 +756,7 @@ def apply(commit: str) -> dict:
 
 def rollback(transaction: str) -> dict:
     target()
-    with physical_storage.storage_lock():
+    with migration_lock():
         directory(local(STATE), private=True)
         if (local(STATE) / "current.json").exists():
             raise StorageError("committed_storage_cannot_be_rolled_back")
