@@ -1,6 +1,7 @@
 """SQLite schema and connection boundaries."""
 
 from contextlib import contextmanager
+import os
 from pathlib import Path
 import sqlite3
 from typing import Iterator
@@ -247,6 +248,14 @@ def transaction(path: Path) -> Iterator[sqlite3.Connection]:
 
 def initialize(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    # SQLite inherits the database mode for WAL/SHM files. Create privately before
+    # it writes any data, without changing the process umask or existing files.
+    try:
+        descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)
+    except FileExistsError:
+        pass
+    else:
+        os.close(descriptor)
     with connect(path) as connection:
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if version not in (0, 1, 2, 3, 4, SCHEMA_VERSION):
