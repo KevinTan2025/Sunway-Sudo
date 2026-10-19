@@ -53,6 +53,8 @@ class Settings:
             ):
                 raise ValueError("SUDO_PUBLIC_BASE_URL must be an HTTPS origin")
             object.__setattr__(self, "public_base_url", self.public_base_url.rstrip("/"))
+        if self.environment == "production" and self.public_base_url != "https://sudo.kevin.moe":
+            raise ValueError("Production requires its reviewed public HTTPS origin")
 
     @classmethod
     def from_env(cls) -> "Settings":

@@ -17,9 +17,14 @@ import {
   type Release,
 } from './status'
 import { useStatus } from './useStatus'
+import { environmentForOrigin, operatorAccess } from './environment'
 
 const browsePath = directoryPath(window.location.pathname)
-const alertsPage = ['/alerts', '/alerts/'].includes(window.location.pathname)
+const alertsPage = ['/alerts', '/alerts/', '/operator/alerts', '/operator/alerts/'].includes(
+  window.location.pathname,
+)
+const operator = operatorAccess(window.location.origin, window.location.pathname)
+const hostEnvironment = environmentForOrigin(window.location.origin)
 const status = browsePath === null && !alertsPage ? useStatus() : null
 const data = computed(() => status?.data.value ?? null)
 const version = computed(() => status?.version.value ?? null)
@@ -47,6 +52,14 @@ const isoSummaryState = computed(() => {
 })
 const refresh = () => status?.refresh()
 const currentVersion = computed(() => version.value || data.value?.version)
+const environment = computed(() => hostEnvironment ?? data.value?.environment ?? null)
+const environmentLabel = computed(() =>
+  environment.value === 'production'
+    ? 'Production'
+    : environment.value === 'development'
+      ? 'Development'
+      : 'Environment unverified',
+)
 const observation = computed(() => data.value?.metrics)
 const usableMeasurements = computed(
   () =>
@@ -138,7 +151,7 @@ function releaseState(release: Release): string {
         ><a href="/alerts/" :aria-current="alertsPage ? 'page' : undefined">Alerts</a
         ><a href="/#history">History</a><a href="/#guidance">Get started</a>
       </nav>
-      <span class="environment-badge"><span aria-hidden="true"></span>Development</span>
+      <span class="environment-badge"><span aria-hidden="true"></span>{{ environmentLabel }}</span>
     </div>
   </header>
 
@@ -147,7 +160,7 @@ function releaseState(release: Release): string {
   </main>
   <main v-else-if="alertsPage" id="main" class="alerts-page" tabindex="-1">
     <a class="back-link" href="/">← Service overview</a>
-    <AlertCenter />
+    <AlertCenter :can-acknowledge="operator.canAcknowledge" :operator-api="operator.operatorApi" />
   </main>
   <main v-else id="main" tabindex="-1">
     <section class="hero" aria-labelledby="page-title">
@@ -158,8 +171,14 @@ function releaseState(release: Release): string {
           Package delivery and verified ISO publications, with their operating states kept in view.
         </p>
         <p class="development-note">
-          You are viewing the development environment. Service availability and measurements are
-          reported by the API.
+          {{
+            environment === 'production'
+              ? 'Public package downloads and verified ISO images.'
+              : environment === 'development'
+                ? 'You are viewing the development environment.'
+                : 'Waiting to verify this service environment.'
+          }}
+          Service availability and measurements are reported by the API.
         </p>
       </div>
       <div class="overview-card">
@@ -249,9 +268,7 @@ function releaseState(release: Release): string {
         }}
       </p>
     </div>
-    <div v-if="!data && loading" class="notice" role="status">
-      Fetching the development service report…
-    </div>
+    <div v-if="!data && loading" class="notice" role="status">Fetching the service report…</div>
 
     <section class="metrics" aria-label="Measured statistics" :class="{ 'stale-data': stale }">
       <article v-for="metric in metrics" :key="metric.label" class="metric-card">
@@ -564,7 +581,11 @@ function releaseState(release: Release): string {
         include client identifiers. Anonymous HTTP status counts and service startup diagnostics
         remain available.
       </p>
-      <PackageGuide :packages="data?.packages || []" :stale="stale || !!error" />
+      <PackageGuide
+        :packages="data?.packages || []"
+        :stale="stale || !!error || !data"
+        :environment="data?.environment ?? 'development'"
+      />
     </section>
   </main>
 
@@ -572,7 +593,9 @@ function releaseState(release: Release): string {
     <div>
       <a class="footer-brand" href="/">SUDO<span aria-hidden="true"> / </span></a>
       <p>
-        A student-operated mirror project for university network environments.<br />Development
+        A student-operated mirror project for university network environments.<br />{{
+          environmentLabel
+        }}
         service · Best effort · No SLA<br /><a
           href="https://github.com/KevinTan2025/Sunway-Sudo/issues"
           rel="noopener noreferrer"
@@ -585,7 +608,7 @@ function releaseState(release: Release): string {
       This is not an official university mirror.<br /><span v-if="browsePath !== null"
         >Directory information is supplied by the browsing API.</span
       ><span v-else-if="data">API snapshot: {{ formatTime(data.generated_at) }}</span
-      ><span v-else-if="alertsPage">Internal alert records update every 30 seconds.</span
+      ><span v-else-if="alertsPage">Alert records update every 30 seconds.</span
       ><span v-else>No API snapshot received.</span>
     </p>
   </footer>

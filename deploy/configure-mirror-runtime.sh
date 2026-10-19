@@ -4,7 +4,7 @@ set -Eeuo pipefail
 umask 027
 die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 mode=${1:-}; shift || true
-[[ $mode == --apply || $mode == --activate ]] || die 'Usage: configure-mirror-runtime.sh --apply|--activate [--profile mirror-development|development|ci-reduced] [--commit SHA]'
+[[ $mode == --apply || $mode == --activate ]] || die 'Usage: configure-mirror-runtime.sh --apply|--activate [--profile production|mirror-development|development|ci-reduced] [--commit SHA]'
 profile=development commit=''
 while (($#)); do
     case "$1" in
@@ -22,7 +22,7 @@ profile_json=$(python3 "$source_dir/runtime_profile.py" "${guard[@]}")
 command -v setfacl >/dev/null || die 'Missing prerequisite: setfacl (install the acl package).'
 size=$(python3 -c 'import json,sys; print(json.loads(sys.argv[1])["iso_size_bytes"])' "$profile_json")
 physical=0
-[[ $profile != mirror-development ]] || physical=1
+[[ $profile != mirror-development && $profile != production ]] || physical=1
 physical_args=()
 [[ -z $commit ]] || physical_args+=(--commit "$commit")
 if ((physical)); then
@@ -31,6 +31,11 @@ if ((physical)); then
     done
 fi
 [[ -f /etc/sudo-mirror/app.env && ! -L /etc/sudo-mirror/app.env ]] || die 'Configure the application environment before mirror storage.'
+if [[ $profile == production ]]; then
+    python3 "$source_dir/production_storage.py" --verify
+    [[ -f /etc/sudo-mirror/iso.toml && ! -L /etc/sudo-mirror/iso.toml ]] || die 'Install the production ISO policy before runtime provisioning.'
+    cmp -s "$source_dir/iso-production.toml" /etc/sudo-mirror/iso.toml || die 'Production ISO policy differs from the reviewed initial selection and budget.'
+fi
 exec 9>/run/lock/sudo-mirror-runtime.lock
 flock -n 9 || die 'Another runtime configuration is running.'
 names=(sudo-packages sudo-metrics sudo-iso-discovery sudo-iso-worker sudo-iso-reconcile)
@@ -93,7 +98,9 @@ for suffix in timer service; do
 done
 if ((physical)); then
     root_free=$(df --output=avail -B1 / | tail -n 1 | tr -d ' ')
-    (( root_free >= 2147483648 )) || die 'Root filesystem must retain its independent 2 GiB reserve.'
+    root_reserve=2147483648
+    [[ $profile != production ]] || root_reserve=5368709120
+    (( root_free >= root_reserve )) || die 'Root filesystem must retain its independent profile reserve.'
     for path in /srv/mirror /srv/mirror/staging /srv/mirror/published /var/log/sudo-downloads; do
         [[ ! -L $path ]] || die "Refusing storage symlink: $path"
     done

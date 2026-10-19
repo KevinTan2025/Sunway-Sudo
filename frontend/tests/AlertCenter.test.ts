@@ -56,6 +56,36 @@ afterEach(() => {
 })
 
 describe('internal alert center', () => {
+  it('renders public records without operator controls or a false recovery claim', async () => {
+    const fetchMock = vi.fn(() => response(report([alert()])))
+    vi.stubGlobal('fetch', fetchMock)
+    wrapper = mount(AlertCenter)
+    await flushPromises()
+    expect(wrapper.find('.acknowledge-button').exists()).toBe(false)
+    expect(wrapper.text()).toContain('Read-only view')
+    expect(wrapper.text()).toContain('Awaiting operator attention')
+    expect(wrapper.text()).not.toContain('Recovery recorded')
+    expect(
+      fetchMock.mock.calls.every(
+        (call) => call.length === 0 || !JSON.stringify(call).includes('POST'),
+      ),
+    ).toBe(true)
+  })
+  it('uses the separate production operator URL for an authenticated acknowledgement', async () => {
+    const fetchMock = vi.fn((_path: string, options: RequestInit) =>
+      options.method === 'POST' ? response({}, 403) : response(report([alert()])),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    wrapper = mount(AlertCenter, { props: { canAcknowledge: true, operatorApi: true } })
+    await flushPromises()
+    await wrapper.find('.acknowledge-button').trigger('click')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/operator/api/v1/alerts/4/acknowledge',
+      expect.objectContaining({ method: 'POST', body: '{}' }),
+    )
+    expect(wrapper.text()).toContain('not authorized')
+  })
   it('renders actual alert lifecycle, provenance and history without equating acknowledgement with recovery', async () => {
     const entries = [
       alert(),
@@ -72,7 +102,7 @@ describe('internal alert center', () => {
       'fetch',
       vi.fn(() => response(report(entries))),
     )
-    wrapper = mount(AlertCenter)
+    wrapper = mount(AlertCenter, { props: { canAcknowledge: true } })
     await flushPromises()
     expect(wrapper.findAll('.alert-record')).toHaveLength(3)
     expect(wrapper.text()).toContain('Test fixture · simulated condition')
@@ -95,7 +125,7 @@ describe('internal alert center', () => {
       return response(report([current]))
     })
     vi.stubGlobal('fetch', fetchMock)
-    wrapper = mount(AlertCenter)
+    wrapper = mount(AlertCenter, { props: { canAcknowledge: true } })
     await flushPromises()
     await wrapper.find('.acknowledge-button').trigger('click')
     await flushPromises()
@@ -124,7 +154,7 @@ describe('internal alert center', () => {
         options.method === 'POST' ? response({}, 403) : response(report()),
       ),
     )
-    wrapper = mount(AlertCenter)
+    wrapper = mount(AlertCenter, { props: { canAcknowledge: true } })
     await flushPromises()
     await wrapper.find('.acknowledge-button').trigger('click')
     await flushPromises()
@@ -151,7 +181,7 @@ describe('internal alert center', () => {
         )
       }),
     )
-    wrapper = mount(AlertCenter)
+    wrapper = mount(AlertCenter, { props: { canAcknowledge: true } })
     await flushPromises()
     await wrapper.find('.acknowledge-button').trigger('click')
     await flushPromises()
@@ -162,7 +192,7 @@ describe('internal alert center', () => {
   it('requests the chosen server filter and preserves previous results with an explicit stale warning on failure', async () => {
     const fetchMock = vi.fn(() => response(report()))
     vi.stubGlobal('fetch', fetchMock)
-    wrapper = mount(AlertCenter)
+    wrapper = mount(AlertCenter, { props: { canAcknowledge: true } })
     await flushPromises()
     fetchMock.mockRejectedValue(new Error('Connection lost'))
     const resolved = wrapper
@@ -180,7 +210,7 @@ describe('internal alert center', () => {
       'fetch',
       vi.fn(() => response(report([]))),
     )
-    wrapper = mount(AlertCenter)
+    wrapper = mount(AlertCenter, { props: { canAcknowledge: true } })
     await flushPromises()
     expect(wrapper.text()).toContain('No alerts have been recorded')
     expect(wrapper.text()).toContain('does not confirm the health')
@@ -197,7 +227,7 @@ describe('internal alert center', () => {
   it('pauses its own polling while hidden and resumes when visible', async () => {
     const fetchMock = vi.fn(() => response(report()))
     vi.stubGlobal('fetch', fetchMock)
-    wrapper = mount(AlertCenter)
+    wrapper = mount(AlertCenter, { props: { canAcknowledge: true } })
     await flushPromises()
     await vi.advanceTimersByTimeAsync(30_000)
     expect(fetchMock).toHaveBeenCalledTimes(2)

@@ -48,6 +48,53 @@ def test_authorized_acknowledgement_persists_without_marking_recovered(db_path, 
 
 
 @pytest.mark.parametrize(
+    "origin", [None, ORIGIN, "https://sudo.kevin.moe.invalid", "http://sudo.kevin.moe"]
+)
+def test_production_configuration_requires_its_exact_public_origin(db_path, origin):
+    with pytest.raises(ValueError, match="reviewed public HTTPS origin|HTTPS origin"):
+        Settings(db_path, environment="production", public_base_url=origin)
+
+
+def test_production_read_head_and_fixed_operator_identity(db_path, alert_id):
+    app = create_app(
+        Settings(
+            db_path,
+            environment="production",
+            public_base_url="https://sudo.kevin.moe",
+            trust_proxy_auth=True,
+        )
+    )
+    with TestClient(app, client=("127.0.0.1", 51000)) as client:
+        for path in ("/api/v1/version", "/api/v1/status", "/api/v1/alerts"):
+            assert client.get(path).status_code == 200
+            response = client.head(path)
+            assert response.status_code == 200 and response.content == b""
+        for actor, origin in (
+            ("", "https://sudo.kevin.moe"),
+            ("operator", "https://sudo.kevin.moe"),
+            ("kevin", ORIGIN),
+        ):
+            headers = {**HEADERS, "Origin": origin, "X-SUDO-Authenticated-User": actor}
+            assert (
+                client.post(
+                    f"/api/v1/alerts/{alert_id}/acknowledge", json={}, headers=headers
+                ).status_code
+                == 403
+            )
+        headers = {
+            **HEADERS,
+            "Origin": "https://sudo.kevin.moe",
+            "X-SUDO-Authenticated-User": "kevin",
+        }
+        assert (
+            client.post(f"/api/v1/alerts/{alert_id}/acknowledge", json={}, headers=headers).json()[
+                "alert"
+            ]["state"]
+            == "acknowledged"
+        )
+
+
+@pytest.mark.parametrize(
     "field,value",
     [
         ("Origin", "https://attacker.invalid"),

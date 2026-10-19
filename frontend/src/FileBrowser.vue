@@ -74,7 +74,7 @@ async function load(nextOffset = offset.value) {
     })
     if (!response.ok) {
       if (response.status === 401 || response.status === 403)
-        throw new Error('Directory access requires your development login.')
+        throw new Error('Directory access requires sign-in for this environment.')
       if (response.status === 404 || response.status === 400)
         throw new Error('This directory is not available in the supported catalog.')
       throw new Error('The directory source is unavailable. Try again shortly.')

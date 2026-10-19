@@ -300,10 +300,12 @@ def _validate_profile(
 ) -> dict:
     validate_platform()
     details = {}
-    if profile == "mirror-development":
+    if profile in ("mirror-development", "production"):
         if iso_size_bytes not in (None, MIRROR_ISO_BYTES):
             raise ProfileError("mirror_capacity_is_fixed")
         details = mirror_identity()
+        if profile == "production":
+            details.update(environment="production", public_base_url="https://sudo.kevin.moe")
         if commit is not None:
             managed_release(commit)
         size = MIRROR_ISO_BYTES
@@ -361,7 +363,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--profile",
-        choices=("mirror-development", "development", "ci-reduced"),
+        choices=("production", "mirror-development", "development", "ci-reduced"),
         default=DEFAULT_PROFILE,
     )
     identity = parser.add_mutually_exclusive_group()

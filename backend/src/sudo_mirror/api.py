@@ -32,6 +32,8 @@ def _proxy_actor(request: Request, settings: Settings) -> str:
         or not local_peer
         or not settings.public_base_url
         or not re.fullmatch(r"[a-zA-Z0-9_.@-]{1,128}", identity)
+        or settings.environment == "production"
+        and identity != "kevin"
         or request.headers.get("origin") != settings.public_base_url
         or request.headers.get("x-sudo-request") != "acknowledge-alert"
         or request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
@@ -63,7 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.settings = configured
     application.state.browser = browser
 
-    @application.get("/api/v1/browse")
+    @application.api_route("/api/v1/browse", methods=["GET", "HEAD"])
     def browse_directory(
         path: str = Query(default="/", min_length=1, max_length=1024),
         offset: int = Query(default=0, ge=0, le=10000),
@@ -76,18 +78,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except (sqlite3.Error, RuntimeError, OSError, ValueError):
             raise HTTPException(status_code=503, detail="Directory data is unavailable") from None
 
-    @application.get("/healthz")
+    @application.api_route("/healthz", methods=["GET", "HEAD"])
     def healthz() -> dict:
         return {"status": "alive"}
 
-    @application.get("/readyz")
+    @application.api_route("/readyz", methods=["GET", "HEAD"])
     def readyz() -> JSONResponse:
         available = ready(configured.db_path)
         return JSONResponse(
             {"status": "ready" if available else "not_ready"}, status_code=200 if available else 503
         )
 
-    @application.get("/api/v1/version")
+    @application.api_route("/api/v1/version", methods=["GET", "HEAD"])
     def version() -> dict:
         return {
             "version": configured.version,
@@ -95,14 +97,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "environment": configured.environment,
         }
 
-    @application.get("/api/v1/status")
+    @application.api_route("/api/v1/status", methods=["GET", "HEAD"])
     def status() -> dict:
         try:
             return build_status(configured)
         except (sqlite3.Error, RuntimeError, OSError):
             raise HTTPException(status_code=503, detail="Status data is unavailable") from None
 
-    @application.get("/api/v1/alerts")
+    @application.api_route("/api/v1/alerts", methods=["GET", "HEAD"])
     def alerts(
         state: Literal["all", "open", "acknowledged", "resolved"] = "all",
         limit: int = Query(default=100, ge=1, le=500),
@@ -112,7 +114,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except (sqlite3.Error, RuntimeError, OSError):
             raise HTTPException(status_code=503, detail="Alert data is unavailable") from None
 
-    @application.get("/api/v1/metrics/history")
+    @application.api_route("/api/v1/metrics/history", methods=["GET", "HEAD"])
     def metrics_history(
         period: Literal["month", "year"] = "month",
         year: int | None = Query(default=None, ge=1970, le=2100),

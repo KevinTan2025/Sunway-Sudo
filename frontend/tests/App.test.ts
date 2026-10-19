@@ -100,6 +100,18 @@ afterEach(() => {
 })
 
 describe('development dashboard API behavior', () => {
+  it('renders a production snapshot without development-only service labeling', async () => {
+    const data = { ...snapshot(), environment: 'production' }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)),
+    )
+    wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.find('.environment-badge').text()).toBe('Production')
+    expect(wrapper.text()).toContain('Public package downloads and verified ISO images')
+    expect(wrapper.text()).not.toContain('You are viewing the development environment')
+  })
   it('links to a separate alert center without mounting alerts on the overview', async () => {
     vi.stubGlobal(
       'fetch',

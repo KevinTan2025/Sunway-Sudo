@@ -80,7 +80,9 @@ describe('truthful status and publication presentation', () => {
     expect(stateInfo('FAILED').tone).toBe('danger')
   })
   it('rejects malformed or wrong-environment reports rather than guessing a healthy state', () => {
-    expect(() => parseStatus({ ...sample(), environment: 'production' })).toThrow()
+    expect(() => parseStatus({ ...sample(), environment: 'staging' })).toThrow()
+    expect(parseStatus({ ...sample(), environment: 'production' }).environment).toBe('production')
+    expect(() => parseStatus({ ...sample(), environment: 'production' }, 'development')).toThrow()
     expect(() => parseStatus({ ...sample(), packages: {} })).toThrow()
     expect(() =>
       parseStatus({ ...sample(), stats: { ...sample().stats, cache_hit_ratio: 101 } }),
