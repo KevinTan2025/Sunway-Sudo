@@ -77,6 +77,7 @@ def signed_source(tmp_path, *, enabled=True, transfer_delay=0):
 
     sign()
     requests = []
+    iso_http = {"unavailable": False, "responses": []}
 
     class Handler(SimpleHTTPRequestHandler):
         def log_message(self, *_):
@@ -84,6 +85,14 @@ def signed_source(tmp_path, *, enabled=True, transfer_delay=0):
 
         def do_GET(self):
             requests.append(("GET", self.path))
+            if self.path == "/" + FILENAME:
+                if iso_http["unavailable"]:
+                    iso_http["responses"].append(503)
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                iso_http["responses"].append(200)
             if transfer_delay and self.path == "/" + FILENAME:
                 data = (source / FILENAME).read_bytes()
                 self.send_response(200)
@@ -130,6 +139,7 @@ def signed_source(tmp_path, *, enabled=True, transfer_delay=0):
             "source": source,
             "sign": sign,
             "requests": requests,
+            "iso_http": iso_http,
             "fingerprint": fingerprint,
             "payload": payload,
         }

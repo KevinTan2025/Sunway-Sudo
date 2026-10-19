@@ -264,6 +264,96 @@ def test_real_tunasync_runs_one_transfer_then_verified_atomic_publication(db_pat
     os.name != "posix" or not os.environ.get("SUDO_TEST_TUNASYNC"),
     reason="Requires the pinned real Linux tunasync binary",
 )
+def test_real_tunasync_http_failure_retries_without_replacing_verified_publication(
+    db_path, tmp_path
+):
+    with signed_source(tmp_path) as fixture:
+        settings = replace(
+            fixture["settings"],
+            tunasync_binary=os.environ["SUDO_TEST_TUNASYNC"],
+            curl_binary=shutil.which("curl"),
+        )
+        discovery = Discovery(db_path, settings)
+        worker = IsoWorker(db_path, settings)
+        discovery.check(RELEASE)
+        assert worker.once()["status"] == "published"
+        root = worker.publisher.release_root(RELEASE)
+        previous = os.readlink(root / "current")
+        original = (root / previous / FILENAME).read_bytes()
+
+        updated = b"verified ISO after upstream recovery\n" * 2048
+        fixture["sign"](updated)
+        update = discovery.check(RELEASE)
+        fixture["iso_http"]["unavailable"] = True
+        failed = worker.once()
+        assert failed["status"] == "failed" and failed["reason"] == "transfer_failed"
+        assert fixture["iso_http"]["responses"] == [200, 503]
+        assert os.readlink(root / "current") == previous
+        assert (root / previous / FILENAME).read_bytes() == original
+        with connect(db_path, readonly=True) as connection:
+            attempt = connection.execute(
+                "SELECT * FROM job_attempts WHERE job_id=? ORDER BY id DESC LIMIT 1",
+                (update["job_id"],),
+            ).fetchone()
+            job = connection.execute(
+                "SELECT * FROM jobs WHERE id=?", (update["job_id"],)
+            ).fetchone()
+            assert job["state"] == "retry_wait" and job["attempts"] == 1
+            assert job["available_at"] - attempt["finished_at"] == 300
+            assert attempt["outcome"] == "failed" and attempt["error_code"] == "transfer_failed"
+        failed_logs = settings.staging_root / f"{job['id']}-{attempt['lease_token']}" / "logs"
+        latest = failed_logs / "latest"
+        assert latest.is_symlink()
+        assert os.readlink(latest).endswith(".log.fail")
+        assert latest.is_file() and not (failed_logs / os.readlink(latest)).is_symlink()
+
+        # Retry cleanup must accept tunasync's real failure log link without
+        # bypassing the scheduled backoff or disturbing the verified generation.
+        assert worker.once()["status"] == "idle"
+        assert fixture["iso_http"]["responses"] == [200, 503]
+        assert os.readlink(root / "current") == previous
+        assert (root / previous / FILENAME).read_bytes() == original
+        with transaction(db_path) as connection:
+            connection.execute(
+                "UPDATE jobs SET available_at=0 WHERE id=? AND state='retry_wait'",
+                (job["id"],),
+            )
+        fixture["iso_http"]["unavailable"] = False
+        recovered = worker.once()
+        assert recovered["status"] == "published", recovered
+        assert recovered["job_id"] == job["id"]
+        assert recovered["executor"]["engine"] == "tunasync-v0.10.0/curl"
+        assert recovered["executor"]["attempts"] == 1
+        assert fixture["iso_http"]["responses"] == [200, 503, 200]
+        assert os.readlink(root / "current") != previous
+        assert (root / "current" / FILENAME).read_bytes() == updated
+        assert (root / previous / FILENAME).read_bytes() == original
+        assert latest.is_file()
+        item = candidate(db_path)
+        verify_content(
+            item, (root / "current").resolve(), settings, "Ubuntu", lambda: None, metadata=True
+        )
+        with connect(db_path, readonly=True) as connection:
+            attempts = connection.execute(
+                "SELECT lease_token,outcome,verified_at FROM job_attempts WHERE job_id=? ORDER BY id",
+                (job["id"],),
+            ).fetchall()
+            assert len(attempts) == 2
+            assert attempts[0]["outcome"] == "failed"
+            assert attempts[1]["outcome"] == "published" and attempts[1]["verified_at"] is not None
+            assert attempts[0]["lease_token"] != attempts[1]["lease_token"]
+            assert (
+                connection.execute(
+                    "SELECT COUNT(*) FROM iso_publications WHERE state='committed'"
+                ).fetchone()[0]
+                == 2
+            )
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or not os.environ.get("SUDO_TEST_TUNASYNC"),
+    reason="Requires the pinned real Linux tunasync binary",
+)
 def test_real_tunasync_checksum_failure_and_capacity_refusal_do_not_publish(db_path, tmp_path):
     with signed_source(tmp_path) as fixture:
         settings = replace(
