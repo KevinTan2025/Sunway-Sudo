@@ -28,6 +28,7 @@ spec = importlib.util.spec_from_file_location(
 app = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(app)
 COMMIT = "b" * 40
+NOTICE_CONTENT = b"SUDO dependency notices\nPreserved fixture license text.\n"
 
 
 def test_wrong_host_is_refused_before_any_application_write(tmp_path, monkeypatch):
@@ -263,8 +264,11 @@ def nginx_application(tmp_path, binary):
     (frontend / "alerts").mkdir(parents=True)
     (frontend / "index.html").write_text("public frontend fixture")
     (frontend / "alerts/index.html").write_text("alert frontend fixture")
+    (frontend / "third-party-notices.txt").write_bytes(NOTICE_CONTENT)
     # Even a private file accidentally added to the frontend has no matching route.
     (frontend / "app.env").write_text("must never be served")
+    (frontend / "private.txt").write_text("must never be served")
+    (frontend / "third-party-notices.txt.bak").write_text("must never be served")
     revision = "a" * 64 + "-" + "b" * 12
     iso = (
         tmp_path
@@ -380,6 +384,15 @@ def test_public_reads_operator_auth_forged_headers_private_paths_and_iso_ranges(
         assert request("/")[0] == 200
         assert request("/alerts/")[0] == 200
         assert request("/debian/")[0] == 200
+        status, headers, body = request("/third-party-notices.txt")
+        assert status == 200 and body == NOTICE_CONTENT
+        assert headers["Content-Type"] == "text/plain"
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        status, headers, body = request("/third-party-notices.txt", method="HEAD")
+        assert status == 200 and body == b""
+        assert headers["Content-Length"] == str(len(NOTICE_CONTENT))
+        assert request("/third-party-notices.txt", method="POST", body="{}")[0] == 405
+        assert forwarded == []
         assert request("/api/v1/status", method="HEAD")[0] == 200
         assert request("/api/v1/browse?path=%2Fdebian%2F")[0] == 200
         assert request("/debian/dists/trixie/InRelease")[0] == 200
@@ -388,6 +401,8 @@ def test_public_reads_operator_auth_forged_headers_private_paths_and_iso_ranges(
         assert request(iso, headers={"Range": "bytes=0-7"})[0::2] == (206, b"verified")
         for path in (
             "/app.env",
+            "/private.txt",
+            "/third-party-notices.txt.bak",
             "/staging/fixture.iso",
             "/iso/staging/fixture.iso",
             "/acng-report.html",
