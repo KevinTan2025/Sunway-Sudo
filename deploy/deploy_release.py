@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Trusted, root-owned development release installer; receives an archive on stdin."""
+"""Trusted, root-owned release installer; receives an archive on stdin."""
 
 from __future__ import annotations
 
@@ -27,14 +27,17 @@ WORK = Path("/var/lib/sudo-deploy")
 CURRENT = BASE / "current"
 MAX_ARCHIVE = 128 * 1024**2
 MAX_EXPANDED = 256 * 1024**2
+INSTALLED_PROFILES = {
+    Path("/usr/local/sbin/sudo-deploy-release").absolute(): "development",
+    Path("/usr/local/sbin/sudo-deploy-production-release").absolute(): "production",
+}
 
 
 def validate_install_host(profile: str) -> None:
     """Load the host guard from the root-owned installer directory, never PYTHONPATH."""
     source = Path(__file__).absolute()
-    installed = Path("/usr/local/sbin/sudo-deploy-release").absolute()
-    if source == installed:
-        if profile != "development":
+    if source in INSTALLED_PROFILES:
+        if profile != INSTALLED_PROFILES[source]:
             raise ValueError("installed_target_profile_is_fixed")
     elif source.name != "deploy_release.py" or source.parent.name != "deploy":
         raise ValueError("unexpected_installer_location")
@@ -306,7 +309,7 @@ def verify_existing_release(final: Path, manifest: dict):
             raise ValueError("existing release content differs from its manifest")
 
 
-def check_health(commit: str):
+def check_health(commit: str, environment: str | None = None):
     failure = "API did not become ready"
     for _ in range(30):
         try:
@@ -319,6 +322,8 @@ def check_health(commit: str):
                 body = json.load(response)
                 if body.get("commit") != commit:
                     raise ValueError("API commit does not match the deployed artifact")
+                if environment is not None and body.get("environment") != environment:
+                    raise ValueError("API environment does not match the deployment target")
             return
         except Exception as exc:
             failure = type(exc).__name__ + ": " + str(exc)
@@ -391,6 +396,15 @@ def install(commit: str, profile: str = "development"):
     if os.geteuid() != 0:
         raise PermissionError("installer must run as root")
     validate_install_host(profile)
+    # The source profile and installed command are validated before any mutation.
+    production = profile == "production"
+
+    def health(sha: str):
+        if production:
+            check_health(sha, "production")
+        else:
+            check_health(sha)
+
     code_gid = grp.getgrnam("sudo-code").gr_gid
     app_uid = pwd.getpwnam("sudo-app").pw_uid
     app_gid = grp.getgrnam("sudo-app").gr_gid
@@ -525,10 +539,12 @@ def install(commit: str, profile: str = "development"):
                 backup_ready = True
             environment = dict(os.environ)
             environment.update(
-                SUDO_ENVIRONMENT="development",
+                SUDO_ENVIRONMENT="production" if production else "development",
                 SUDO_STATE_DIR=str(STATE),
                 SUDO_DB_PATH=str(database),
-                SUDO_PUBLIC_BASE_URL="https://dev.sudo.kevin.moe",
+                SUDO_PUBLIC_BASE_URL=(
+                    "https://sudo.kevin.moe" if production else "https://dev.sudo.kevin.moe"
+                ),
                 SUDO_COMMIT=commit,
                 SUDO_VERSION=manifest["version"],
             )
@@ -540,7 +556,7 @@ def install(commit: str, profile: str = "development"):
             )
             switch(final)
             execute(["systemctl", "start", "sudo-api.service"])
-            check_health(commit)
+            health(commit)
             record = {
                 "commit": commit,
                 "version": manifest["version"],
@@ -582,7 +598,7 @@ def install(commit: str, profile: str = "development"):
                                 )
                     if old:
                         execute(["systemctl", "start", "sudo-api.service"])
-                        check_health(old.name)
+                        health(old.name)
                     restore_writers(writer_states)
                     preserve_staging = False
                     print(
@@ -649,13 +665,23 @@ def install(commit: str, profile: str = "development"):
                     )
 
 
-if __name__ == "__main__":
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("commit")
-    parser.add_argument(
-        "--profile",
-        choices=("mirror-development", "development", "ci-reduced"),
-        default="development",
-    )
+    fixed = INSTALLED_PROFILES.get(Path(__file__).absolute())
+    if fixed == "production":
+        # A sudoers wildcard cannot turn the installed production command into a
+        # general provisioning entry point. Reject --profile at argument parsing.
+        parser.set_defaults(profile=fixed)
+    else:
+        parser.add_argument(
+            "--profile",
+            choices=("production", "mirror-development", "development", "ci-reduced"),
+            default="development",
+        )
     arguments = parser.parse_args()
     install(arguments.commit, arguments.profile)
+
+
+if __name__ == "__main__":
+    main()

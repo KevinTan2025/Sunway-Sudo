@@ -1,6 +1,9 @@
+import type { Environment } from './environment'
+
 export interface Version {
   version: string
   commit: string
+  environment?: Environment
 }
 export interface PackageEntry {
   id: string
@@ -60,7 +63,7 @@ export interface Measurements {
   sources: { nginx: MeasurementSource | null; acng: MeasurementSource | null }
 }
 export interface StatusDocument {
-  environment: 'development'
+  environment: Environment
   generated_at: string
   version: Version
   summary: { package_state: string; iso_state: string }
@@ -104,7 +107,17 @@ const array = (value: unknown): unknown[] => {
 }
 export function parseVersion(value: unknown): Version {
   const data = object(value)
-  return { version: text(data.version), commit: text(data.commit) }
+  if (
+    data.environment !== undefined &&
+    data.environment !== 'development' &&
+    data.environment !== 'production'
+  )
+    throw new Error('Unsupported API environment.')
+  return {
+    version: text(data.version),
+    commit: text(data.commit),
+    ...(data.environment === undefined ? {} : { environment: data.environment as Environment }),
+  }
 }
 function parseSync(value: unknown, expectedMode: SyncTiming['mode']): SyncTiming | null {
   if (value == null) return null
@@ -173,18 +186,21 @@ function parseMeasurements(value: unknown): Measurements | null {
     sources: { nginx: source(sources.nginx), acng: source(sources.acng) },
   }
 }
-export function parseStatus(value: unknown): StatusDocument {
+export function parseStatus(value: unknown, expectedEnvironment?: Environment): StatusDocument {
   const data = object(value),
     summary = object(data.summary),
     stats = object(data.stats)
-  if (data.environment !== 'development')
-    throw new Error('This page requires a development API response.')
+  if (
+    (data.environment !== 'development' && data.environment !== 'production') ||
+    (expectedEnvironment !== undefined && data.environment !== expectedEnvironment)
+  )
+    throw new Error('The API environment does not match this service.')
   const generated = timestamp(data.generated_at)
   if (!generated) throw new Error('The API did not provide a generation time.')
   const ratio = number(stats.cache_hit_ratio)
   if (ratio !== null && ratio > 1) throw new Error('Unexpected cache hit ratio.')
   return {
-    environment: 'development',
+    environment: data.environment,
     generated_at: generated,
     version: parseVersion(data.version),
     summary: { package_state: text(summary.package_state), iso_state: text(summary.iso_state) },

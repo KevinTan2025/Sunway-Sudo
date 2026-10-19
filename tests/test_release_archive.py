@@ -66,9 +66,58 @@ def test_installed_development_entry_cannot_select_native_or_guest_profile(monke
     monkeypatch.setattr(
         installer, "__file__", str(Path("/usr/local/sbin/sudo-deploy-release").absolute())
     )
-    for profile in ("mirror-development", "ci-reduced", "unknown"):
+    for profile in ("production", "mirror-development", "ci-reduced", "unknown"):
         with pytest.raises(ValueError, match="installed_target_profile_is_fixed"):
             installer.validate_install_host(profile)
+
+
+def test_installed_production_entry_rejects_every_other_role_before_loading_guard(monkeypatch):
+    monkeypatch.setattr(
+        installer,
+        "__file__",
+        str(Path("/usr/local/sbin/sudo-deploy-production-release").absolute()),
+    )
+    for profile in ("development", "mirror-development", "ci-reduced", "unknown"):
+        with pytest.raises(ValueError, match="installed_target_profile_is_fixed"):
+            installer.validate_install_host(profile)
+
+
+@pytest.mark.parametrize("arguments", [["--profile", "development"], ["--profile", "production"]])
+def test_installed_production_cli_cannot_accept_profile_options(monkeypatch, arguments):
+    monkeypatch.setattr(
+        installer,
+        "__file__",
+        str(Path("/usr/local/sbin/sudo-deploy-production-release").absolute()),
+    )
+    monkeypatch.setattr(installer, "install", lambda *_: pytest.fail("installer reached"))
+    monkeypatch.setattr(sys, "argv", ["installed", COMMIT, *arguments])
+    with pytest.raises(SystemExit) as stopped:
+        installer.main()
+    assert stopped.value.code == 2
+
+
+def test_installed_production_cli_always_selects_production(monkeypatch):
+    monkeypatch.setattr(
+        installer,
+        "__file__",
+        str(Path("/usr/local/sbin/sudo-deploy-production-release").absolute()),
+    )
+    seen = []
+    monkeypatch.setattr(installer, "install", lambda *args: seen.append(args))
+    monkeypatch.setattr(sys, "argv", ["installed", COMMIT])
+    installer.main()
+    assert seen == [(COMMIT, "production")]
+
+
+def test_installed_development_cli_preserves_explicit_development_option(monkeypatch):
+    monkeypatch.setattr(
+        installer, "__file__", str(Path("/usr/local/sbin/sudo-deploy-release").absolute())
+    )
+    seen = []
+    monkeypatch.setattr(installer, "install", lambda *args: seen.append(args))
+    monkeypatch.setattr(sys, "argv", ["installed", COMMIT, "--profile", "development"])
+    installer.main()
+    assert seen == [(COMMIT, "development")]
 
 
 @pytest.fixture
@@ -123,6 +172,11 @@ def test_installer_loads_only_sibling_guard_despite_import_path_shadow(trusted_g
     )
     with pytest.raises(RuntimeError, match="trusted:mirror-development"):
         installer.validate_install_host("mirror-development")
+
+
+def test_production_source_loads_the_same_trusted_sibling_guard(trusted_guard):
+    with pytest.raises(RuntimeError, match="trusted:production"):
+        installer.validate_install_host("production")
 
 
 @pytest.mark.parametrize(
@@ -356,6 +410,65 @@ def test_wrong_install_host_is_rejected_before_files_services_or_upload_are_touc
     assert installer.sys.stdin.buffer.tell() == 0
     assert deployment.commands == []
     assert db_value(deployment.database) == "before"
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_production_migration_and_rollback_use_the_verified_target(deployment, monkeypatch, failed):
+    environments = []
+    checked = []
+
+    def execute(command, **kwargs):
+        if command[-1] == "init-db":
+            environments.append(kwargs["env"])
+        deployment.execute(command, **kwargs)
+
+    def health(commit, environment):
+        checked.append((commit, environment))
+        if failed and commit == COMMIT:
+            raise RuntimeError("candidate environment failed")
+
+    monkeypatch.setattr(installer, "execute", execute)
+    monkeypatch.setattr(installer, "check_health", health)
+    if failed:
+        with pytest.raises(RuntimeError, match="candidate environment failed"):
+            installer.install(COMMIT, "production")
+        assert db_value(deployment.database) == "before"
+        assert deployment.current.target == deployment.old
+        assert checked == [(COMMIT, "production"), (deployment.old.name, "production")]
+    else:
+        installer.install(COMMIT, "production")
+        assert db_value(deployment.database) == "after"
+        assert checked == [(COMMIT, "production")]
+    assert len(environments) == 1
+    assert environments[0]["SUDO_ENVIRONMENT"] == "production"
+    assert environments[0]["SUDO_PUBLIC_BASE_URL"] == "https://sudo.kevin.moe"
+    assert environments[0]["SUDO_COMMIT"] == COMMIT
+
+
+@pytest.mark.parametrize("returned", ["production", "development", None])
+def test_production_health_requires_ready_matching_commit_and_environment(monkeypatch, returned):
+    calls = []
+
+    def response(url, **kwargs):
+        calls.append(url)
+        body = (
+            {"status": "ready"}
+            if url.endswith("/readyz")
+            else {"commit": COMMIT, "environment": returned}
+        )
+        stream = io.BytesIO(json.dumps(body).encode())
+        stream.status = 200
+        return stream
+
+    monkeypatch.setattr(installer.urllib.request, "urlopen", response)
+    monkeypatch.setattr(installer.time, "sleep", lambda _: None)
+    if returned == "production":
+        installer.check_health(COMMIT, "production")
+        assert len(calls) == 2
+    else:
+        with pytest.raises(RuntimeError, match="API environment does not match"):
+            installer.check_health(COMMIT, "production")
+        assert len(calls) == 60
 
 
 def test_metadata_failure_rolls_back_database_code_and_records(deployment, monkeypatch):

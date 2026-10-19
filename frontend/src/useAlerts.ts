@@ -7,7 +7,7 @@ import {
   type OperationalAlert,
 } from './alerts'
 
-export function useAlerts() {
+export function useAlerts(options: { canAcknowledge: boolean; operatorApi: boolean }) {
   const report = ref<AlertReport | null>(null),
     filter = ref<AlertFilter>('all'),
     shownFilter = ref<AlertFilter>('all')
@@ -51,7 +51,7 @@ export function useAlerts() {
       if (!response.ok)
         throw new Error(
           response.status === 401
-            ? 'Sign in to view the internal alert center.'
+            ? 'Sign in to view the alert center.'
             : `The alert service returned HTTP ${response.status}.`,
         )
       if (!response.headers.get('content-type')?.includes('application/json'))
@@ -79,7 +79,13 @@ export function useAlerts() {
     void refresh()
   }
   async function acknowledge(alert: OperationalAlert) {
-    if (alert.state !== 'open' || stale.value || loading.value || acknowledging.value !== null)
+    if (
+      !options.canAcknowledge ||
+      alert.state !== 'open' ||
+      stale.value ||
+      loading.value ||
+      acknowledging.value !== null
+    )
       return
     controller?.abort()
     ++sequence
@@ -97,18 +103,21 @@ export function useAlerts() {
       active.abort()
     }, 10_000)
     try {
-      const response = await fetch(`/api/v1/alerts/${alert.id}/acknowledge`, {
-        method: 'POST',
-        credentials: 'same-origin',
-        signal: active.signal,
-        cache: 'no-store',
-        headers: {
-          Accept: 'application/json',
-          'Content-Type': 'application/json',
-          'X-SUDO-Request': 'acknowledge-alert',
+      const response = await fetch(
+        `${options.operatorApi ? '/operator' : ''}/api/v1/alerts/${alert.id}/acknowledge`,
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          signal: active.signal,
+          cache: 'no-store',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+            'X-SUDO-Request': 'acknowledge-alert',
+          },
+          body: JSON.stringify({}),
         },
-        body: JSON.stringify({}),
-      })
+      )
       if (request !== actionSequence) return
       if (response.status === 409) {
         actionMessage.value =
@@ -119,7 +128,7 @@ export function useAlerts() {
       if (!response.ok)
         throw new Error(
           response.status === 403
-            ? 'Acknowledgement was not authorized. Check your development sign-in and the configured access policy.'
+            ? 'Acknowledgement was not authorized. Check your operator sign-in and the configured access policy.'
             : response.status === 404
               ? 'This alert no longer exists. Refresh the list.'
               : `Acknowledgement failed with HTTP ${response.status}.`,

@@ -1,5 +1,6 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { parseStatus, parseVersion, type StatusDocument, type Version } from './status'
+import { environmentForOrigin } from './environment'
 
 export function useStatus() {
   const data = ref<StatusDocument | null>(null),
@@ -48,7 +49,9 @@ export function useStatus() {
     loading.value = true
     try {
       const [statusResult, versionResult] = await Promise.allSettled([
-        fetchJson('/api/v1/status', active.signal).then(parseStatus),
+        fetchJson('/api/v1/status', active.signal).then((value) =>
+          parseStatus(value, environmentForOrigin(window.location.origin) ?? undefined),
+        ),
         fetchJson('/api/v1/version', active.signal).then(parseVersion),
       ])
       if (request !== sequence || (active.signal.aborted && !timedOut)) return

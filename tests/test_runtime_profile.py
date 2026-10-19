@@ -323,6 +323,45 @@ def test_mirror_adopts_only_exact_existing_partition_without_an_image(mirror, ho
     assert {row[0] for row in mirror[-2]} == {"dpkg", "ip", "findmnt", "lsblk"}
 
 
+def test_production_reuses_exact_physical_identity_with_explicit_origin(mirror):
+    result = profile.validate_install_target("production")
+    assert result["profile"] == "production"
+    assert result["environment"] == "production"
+    assert result["public_base_url"] == "https://sudo.kevin.moe"
+    assert result["storage_mode"] == "existing-mount"
+    assert result["iso_uuid"] == "6ed79e36-f568-4a0d-afe7-dbab869b144f"
+    assert result["iso_device"] == "/dev/sda2"
+    assert result["iso_size_bytes"] == 450 * 1024**3
+    assert result["public_ipv4"] == "89.23.82.43"
+    assert {row[0] for row in mirror[-2]} == {"dpkg", "ip", "findmnt", "lsblk"}
+
+
+@pytest.mark.parametrize("kind", ["dev-ip", "vm", "root", "data", "missing-data", "disk-size"])
+def test_production_rejects_development_and_changed_physical_identity(mirror, kind):
+    addresses, mounts, disk, identity, *_ = mirror
+    if kind == "dev-ip":
+        addresses[0]["addr_info"][0]["local"] = "45.77.174.139"
+    elif kind == "vm":
+        identity["vm"] = profile.DEVELOPMENT_VM_UUID
+    elif kind in ("root", "data"):
+        mounts["/" if kind == "root" else "/srv/mirror"]["uuid"] = "unrelated-filesystem"
+    elif kind == "missing-data":
+        mounts["/srv/mirror"]["target"] = "/"
+    else:
+        disk["size"] -= 1024
+    with pytest.raises(profile.ProfileError, match="mirror_.*invalid"):
+        profile.validate_install_target("production")
+
+
+def test_production_capacity_is_fixed_and_existing_release_must_match(mirror, monkeypatch):
+    with pytest.raises(profile.ProfileError, match="mirror_capacity_is_fixed"):
+        profile.validate_profile("production", None, 10 * 1024**3)
+    checked = []
+    monkeypatch.setattr(profile, "managed_release", lambda commit: checked.append(commit))
+    profile.validate_profile("production", COMMIT)
+    assert checked == [COMMIT]
+
+
 @pytest.mark.parametrize(
     "kind",
     ["old-host", "wrong-interface", "missing-addresses", "wrong-family", "wrong-scope", "wrong-vm"],

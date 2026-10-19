@@ -2,12 +2,16 @@
 import { computed, ref, watch } from 'vue'
 import type { PackageEntry } from './status'
 import { packageGuide } from './packageGuide'
+import type { Environment } from './environment'
 
-const props = defineProps<{ packages: PackageEntry[]; stale: boolean }>()
+const props = withDefaults(
+  defineProps<{ packages: PackageEntry[]; stale: boolean; environment?: Environment }>(),
+  { environment: 'development' },
+)
 const selected = ref('')
 const copyStatus = ref('')
 const selectedPackage = computed(() => props.packages.find((item) => item.id === selected.value))
-const guide = computed(() => packageGuide(selectedPackage.value, props.stale))
+const guide = computed(() => packageGuide(selectedPackage.value, props.stale, props.environment))
 watch([selected, guide], () => {
   copyStatus.value = ''
 })
@@ -25,7 +29,7 @@ async function copySources() {
 
 <template>
   <details class="package-guide">
-    <summary>APT setup for a test client</summary>
+    <summary>APT client setup</summary>
     <p>
       Use a disposable amd64 client running the selected release. Save its current APT sources
       before editing. Do not mix distributions or release suites.
@@ -37,10 +41,10 @@ async function copySources() {
         v-for="entry in packages"
         :key="entry.id"
         :value="entry.id"
-        :disabled="!packageGuide(entry, stale)"
+        :disabled="!packageGuide(entry, stale, environment)"
       >
         {{ entry.name }} {{ entry.version }} (amd64){{
-          packageGuide(entry, stale) ? '' : ' — unavailable'
+          packageGuide(entry, stale, environment) ? '' : ' — unavailable'
         }}
       </option>
     </select>
@@ -71,8 +75,8 @@ async function copySources() {
         </li>
         <li>
           Update your matching <code>.sources</code> entries, or save the reviewed example as
-          <code>/etc/apt/sources.list.d/sudo-dev.sources</code> and disable only duplicate entries
-          for the same suites. Preserve unrelated repositories and your backup.
+          <code>/etc/apt/sources.list.d/{{ guide.sourceFile }}</code> and disable only duplicate
+          entries for the same suites. Preserve unrelated repositories and your backup.
         </li>
       </ol>
       <div class="guide-copy">
@@ -81,21 +85,30 @@ async function copySources() {
       </div>
       <textarea id="apt-sources" :value="guide.sources" readonly spellcheck="false" rows="15" />
       <p class="copy-status" role="status" aria-live="polite">{{ copyStatus }}</p>
-      <p>
-        This development site requires login. Create
-        <code>/etc/apt/auth.conf.d/sudo-dev.conf</code> owned by root with mode <code>0600</code>,
-        then replace both placeholders with your development credentials. Keep credentials out of
-        source URLs and shared logs.
-      </p>
-      <label for="apt-auth">Authentication template — placeholders only</label>
-      <textarea id="apt-auth" :value="guide.authentication" readonly spellcheck="false" rows="4" />
+      <template v-if="guide.authentication">
+        <p>
+          This development site requires login. Create
+          <code>/etc/apt/auth.conf.d/sudo-dev.conf</code> owned by root with mode <code>0600</code>,
+          then replace both placeholders with your development credentials. Keep credentials out of
+          source URLs and shared logs.
+        </p>
+        <label for="apt-auth">Authentication template — placeholders only</label>
+        <textarea
+          id="apt-auth"
+          :value="guide.authentication"
+          readonly
+          spellcheck="false"
+          rows="4"
+        />
+      </template>
+      <p v-else>Production package downloads are public. No APT authentication file is required.</p>
       <p>
         Run <code>sudo apt update</code> and check that metadata verification succeeds before
-        installing anything. If the mirror fails, restore your original sources, remove the
-        development entries and auth file, and run the update again. Never work around a signature
-        or expiry error by disabling verification.
+        installing anything. If the mirror fails, restore your original sources, remove the mirror
+        entries<span v-if="guide.authentication"> and auth file</span>, and run the update again.
+        Never work around a signature or expiry error by disabling verification.
       </p>
-      <p>
+      <p v-if="guide.authentication">
         <a
           href="https://manpages.debian.org/bookworm/apt/apt_auth.conf.5.en.html"
           rel="noopener noreferrer"

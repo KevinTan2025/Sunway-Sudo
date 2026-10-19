@@ -16,6 +16,25 @@ const entry = (id = 'debian-13-amd64'): PackageEntry => ({
 })
 
 describe('client configuration boundary', () => {
+  it('creates public production sources only for its reviewed origin without an auth file', async () => {
+    const production = { ...entry(), base_url: 'https://sudo.kevin.moe/debian/' }
+    const guide = packageGuide(production, false, 'production')!
+    expect(guide.sources).toContain('URIs: https://sudo.kevin.moe/debian/')
+    expect(guide.sources).toContain('URIs: https://sudo.kevin.moe/debian-security/')
+    expect(guide.authentication).toBeNull()
+    expect(guide.sourceFile).toBe('sudo.sources')
+    expect(packageGuide(entry(), false, 'production')).toBeNull()
+    expect(packageGuide(production, false, 'development')).toBeNull()
+    const wrapper = mount(PackageGuide, {
+      props: { packages: [production], stale: false, environment: 'production' },
+    })
+    await wrapper.get('select').setValue(production.id)
+    expect(wrapper.find('#apt-auth').exists()).toBe(false)
+    expect(wrapper.text()).toContain('No APT authentication file is required')
+    expect(wrapper.text()).not.toContain('YOUR_PASSWORD')
+    expect(wrapper.text()).toContain('/etc/apt/sources.list.d/sudo.sources')
+    wrapper.unmount()
+  })
   it.each([
     ['ubuntu-22.04-amd64', 'ubuntu', 'jammy'],
     ['ubuntu-24.04-amd64', 'ubuntu', 'noble'],

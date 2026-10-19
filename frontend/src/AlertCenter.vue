@@ -4,6 +4,11 @@ import { alertCodeLabel, alertStateLabel, type AlertFilter } from './alerts'
 import { formatTime } from './status'
 import { useAlerts } from './useAlerts'
 
+const props = withDefaults(defineProps<{ canAcknowledge?: boolean; operatorApi?: boolean }>(), {
+  canAcknowledge: false,
+  operatorApi: false,
+})
+
 const {
   report,
   filter,
@@ -17,7 +22,7 @@ const {
   refresh,
   selectFilter,
   acknowledge,
-} = useAlerts()
+} = useAlerts(props)
 const filters: AlertFilter[] = ['all', 'open', 'acknowledged', 'resolved']
 const total = computed(() =>
   report.value ? Object.values(report.value.counts).reduce((sum, value) => sum + value, 0) : null,
@@ -30,17 +35,21 @@ const count = (value: AlertFilter) =>
   <section id="alerts" class="data-section alert-center" aria-labelledby="alerts-title">
     <div class="section-heading">
       <div>
-        <p class="eyebrow">Internal operations</p>
+        <p class="eyebrow">{{ canAcknowledge ? 'Operator access' : 'Service conditions' }}</p>
         <h1 id="alerts-title">Alert center</h1>
         <p>
-          Review recorded conditions and acknowledge attention. Acknowledgement does not resolve a
-          fault; recovery is recorded by the service checks.
+          Review recorded conditions. Operator acknowledgement does not resolve a fault; recovery is
+          recorded by the service checks.
         </p>
       </div>
       <button class="refresh-button" :disabled="loading || acknowledging !== null" @click="refresh">
         <span aria-hidden="true">↻</span>{{ loading ? 'Refreshing alerts…' : 'Refresh alerts' }}
       </button>
     </div>
+    <p v-if="!canAcknowledge" class="alert-internal-note">
+      Read-only view. <a href="/operator/alerts/">Operator sign-in</a> is required to acknowledge
+      alerts.
+    </p>
     <div class="alert-center-toolbar">
       <div class="alert-filters" role="group" aria-label="Filter alerts by lifecycle">
         <button
@@ -54,7 +63,7 @@ const count = (value: AlertFilter) =>
         </button>
       </div>
       <span class="alert-internal-note"
-        >Internal records · External notifications are not enabled</span
+        >Recorded conditions · External notifications are not enabled</span
       >
     </div>
     <div v-if="error" class="notice notice-error" role="alert">
@@ -84,9 +93,7 @@ const count = (value: AlertFilter) =>
       <button class="text-button" :disabled="loading" @click="refresh">Refresh alert state</button>
     </div>
     <p v-if="actionMessage" class="alert-action-message" role="status">{{ actionMessage }}</p>
-    <p v-if="loading && !report" class="alert-empty" role="status">
-      Loading internal alert records…
-    </p>
+    <p v-if="loading && !report" class="alert-empty" role="status">Loading alert records…</p>
     <p v-else-if="!report" class="alert-empty">
       No alert report is available. This does not confirm that services are healthy.
     </p>
@@ -126,7 +133,7 @@ const count = (value: AlertFilter) =>
         </div>
         <div class="alert-record-action">
           <button
-            v-if="alert.state === 'open'"
+            v-if="alert.state === 'open' && canAcknowledge"
             class="acknowledge-button"
             :disabled="stale || loading || acknowledging !== null"
             @click="acknowledge(alert)"
@@ -134,7 +141,9 @@ const count = (value: AlertFilter) =>
             {{ acknowledging === alert.id ? 'Saving…' : 'Acknowledge' }}</button
           ><span v-else-if="alert.state === 'acknowledged'" class="alert-awaiting"
             >Acknowledged<br />Waiting for observed recovery</span
-          ><span v-else class="alert-recovered">Recovery recorded</span>
+          ><span v-else-if="alert.state === 'resolved'" class="alert-recovered"
+            >Recovery recorded</span
+          ><span v-else class="alert-awaiting">Awaiting operator attention</span>
         </div>
         <dl class="alert-history">
           <div>

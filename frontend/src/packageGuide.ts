@@ -1,4 +1,5 @@
 import type { PackageEntry } from './status'
+import { publicOrigins, type Environment } from './environment'
 
 const releases: Record<string, { family: 'ubuntu' | 'debian'; suite: string }> = {
   'ubuntu-22.04-amd64': { family: 'ubuntu', suite: 'jammy' },
@@ -9,7 +10,11 @@ const releases: Record<string, { family: 'ubuntu' | 'debian'; suite: string }> =
   'debian-13-amd64': { family: 'debian', suite: 'trixie' },
 }
 
-export function packageGuide(entry: PackageEntry | undefined, stale = false) {
+export function packageGuide(
+  entry: PackageEntry | undefined,
+  stale = false,
+  environment: Environment = 'development',
+) {
   if (
     !entry ||
     stale ||
@@ -19,8 +24,10 @@ export function packageGuide(entry: PackageEntry | undefined, stale = false) {
     return null
   const release = releases[entry.id]
   if (!release || !entry.base_url) return null
-  // Client configuration is restricted to the reviewed development routes.
-  const base = `https://dev.sudo.kevin.moe/${release.family}`
+  // Never derive client configuration from an arbitrary API-supplied origin.
+  const origin = publicOrigins[environment]
+  if (!origin) return null
+  const base = `${origin}/${release.family}`
   if (![base, base + '/'].includes(entry.base_url)) return null
   const stanza = (uri: string, suites: string) =>
     [
@@ -34,7 +41,11 @@ export function packageGuide(entry: PackageEntry | undefined, stale = false) {
   return {
     suite: release.suite,
     sources: `${stanza(base + '/', `${release.suite} ${release.suite}-updates`)}\n\n${stanza(base + '-security/', release.suite + '-security')}\n`,
-    authentication: `machine https://dev.sudo.kevin.moe/${release.family}/ login YOUR_USERNAME password YOUR_PASSWORD\nmachine https://dev.sudo.kevin.moe/${release.family}-security/ login YOUR_USERNAME password YOUR_PASSWORD\n`,
+    authentication:
+      environment === 'development'
+        ? `machine ${origin}/${release.family}/ login YOUR_USERNAME password YOUR_PASSWORD\nmachine ${origin}/${release.family}-security/ login YOUR_USERNAME password YOUR_PASSWORD\n`
+        : null,
+    sourceFile: environment === 'production' ? 'sudo.sources' : 'sudo-dev.sources',
     components:
       release.family === 'ubuntu'
         ? 'main restricted universe multiverse'
