@@ -197,6 +197,23 @@ if [[ ! -e /var/log/sudo-downloads/iso.log ]]; then install -m 0640 -o www-data 
 for name in "${names[@]}"; do
     for suffix in service timer; do install -m 0644 "$source_dir/$name.$suffix" "/etc/systemd/system/$name.$suffix"; done
 done
+# Recovery guests activate before their isolated fixtures or selected upstream refill.
+# Keep that explicit step local; production and development retain the daily upstream fallback.
+python3 - "$profile" /etc/systemd/system/sudo-iso-reconcile.service <<'PYRECONCILE'
+from pathlib import Path
+import sys
+
+if sys.argv[1] == 'ci-reduced':
+    path = Path(sys.argv[2])
+    content = path.read_text()
+    commands = [line for line in content.splitlines() if line.startswith('ExecStart=')]
+    if len(commands) != 1 or commands[0].count(' --check-upstream') != 1:
+        raise SystemExit('Expected exactly one upstream reconciliation command in the reviewed template.')
+    content = content.replace(commands[0], commands[0].replace(' --check-upstream', '', 1))
+    lines = ['Description=Reconcile local publication and durable jobs in the isolated recovery guest'
+             if line.startswith('Description=') else line for line in content.splitlines()]
+    path.write_text('\n'.join(lines) + '\n')
+PYRECONCILE
 install -m 0644 "$source_dir/iso-nginx.conf" /etc/nginx/sudo-routes/iso.conf
 nginx -t
 systemctl daemon-reload

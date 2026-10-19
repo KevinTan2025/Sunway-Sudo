@@ -1,6 +1,6 @@
 # Managed by SUDO mirror runtime.
 [Unit]
-Description=Reconcile verified ISO publication and durable jobs
+Description=Check upstream ISO revisions and reconcile verified publication and durable jobs
 After=network-online.target sudo-api.service srv-mirror.mount
 Requires=srv-mirror.mount
 BindsTo=srv-mirror.mount
@@ -28,9 +28,10 @@ RestrictSUIDSGID=false
 CapabilityBoundingSet=
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 TasksMax=48
-ExecStart=/opt/sudo/current/.venv/bin/python -m sudo_mirror iso --config /etc/sudo-mirror/iso.toml reconcile
+ExecStart=/opt/sudo/current/.venv/bin/python -m sudo_mirror iso --config /etc/sudo-mirror/iso.toml reconcile --check-upstream --busy-retries 5 --busy-retry-seconds 30
 ReadWritePaths=/var/lib/sudo-mirror /srv/mirror
-TimeoutStartSec=900s
+# Allow the discovery and local verification budgets plus the bounded busy retries.
+TimeoutStartSec=2100s
 TimeoutStopSec=45s
 KillMode=control-group
 MemoryMax=128M

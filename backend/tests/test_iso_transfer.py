@@ -5,7 +5,7 @@ import socket
 import subprocess
 import time
 from contextlib import contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import pytest
 from iso_fixtures import FILENAME, RELEASE, signed_source
 from sudo_mirror.database import connect
-from sudo_mirror.iso.config import IsoSettings
+from sudo_mirror.iso.config import MAX_TRANSFER_BYTES, IsoSettings
 from sudo_mirror.iso.discovery import Discovery
 from sudo_mirror.iso.publication import Publisher
 from sudo_mirror.iso.transfer import TransferFailure, TransferPlan, build_plan, execute
@@ -39,6 +39,7 @@ def fixture_plan(tmp_path):
     return TransferPlan(
         filename=FILENAME,
         declared_bytes=4,
+        max_iso_bytes=8 * 1024**3,
         https_url=f"http://127.0.0.1:12345/{FILENAME}",
         rsync_url=f"rsync://127.0.0.1:12346/iso/{FILENAME}",
         fixture=True,
@@ -46,6 +47,69 @@ def fixture_plan(tmp_path):
         rsync_binary=str(tmp_path / "rsync"),
         timeout_seconds=30,
     )
+
+
+@pytest.mark.parametrize("size", [8 * 1024**3, 8 * 1024**3 + 1, 10 * 1024**3])
+def test_production_size_limit_survives_the_serialized_transfer_boundary(tmp_path, size):
+    configured = settings(tmp_path, fixture=True, max_iso_bytes=MAX_TRANSFER_BYTES)
+    plan = build_plan(
+        configured,
+        {
+            "release_id": RELEASE,
+            "filename": FILENAME,
+            "source_url": f"http://127.0.0.1:12345/{FILENAME}",
+            "declared_bytes": size,
+        },
+    )
+    restored = TransferPlan(**json.loads(json.dumps(asdict(plan))))
+    restored.validate()
+    assert restored.max_iso_bytes == configured.max_iso_bytes == 10 * 1024**3
+    assert restored.declared_bytes == size
+
+
+def test_a_smaller_configured_limit_is_not_replaced_by_the_production_ceiling(tmp_path):
+    configured = settings(tmp_path, fixture=True)
+    assert configured.max_iso_bytes == 8 * 1024**3
+    with pytest.raises(IntegrityError, match="Invalid bounded transfer plan"):
+        build_plan(
+            configured,
+            {
+                "release_id": RELEASE,
+                "filename": FILENAME,
+                "source_url": f"http://127.0.0.1:12345/{FILENAME}",
+                "declared_bytes": 8 * 1024**3 + 1,
+            },
+        )
+
+
+@pytest.mark.parametrize("limit", [0, -1, True, 8.0 * 1024**3, 10 * 1024**3 + 1])
+def test_configuration_cannot_remove_or_raise_the_hard_transfer_ceiling(tmp_path, limit):
+    with pytest.raises(ValueError, match="Invalid ISO capacity bounds"):
+        settings(tmp_path, max_iso_bytes=limit)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"max_iso_bytes": True},
+        {"max_iso_bytes": 10.0 * 1024**3},
+        {"max_iso_bytes": 10 * 1024**3 + 1},
+        {"max_iso_bytes": 3},
+        {"max_iso_bytes": 10 * 1024**3, "declared_bytes": 10 * 1024**3 + 1},
+    ],
+)
+def test_serialized_size_policy_is_rejected_before_any_transfer(tmp_path, monkeypatch, changes):
+    monkeypatch.chdir(tmp_path)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("An invalid plan must not start rsync or curl")
+
+    monkeypatch.setattr("sudo_mirror.iso.transfer.subprocess.run", forbidden)
+    document = asdict(fixture_plan(tmp_path)) | changes
+    restored = TransferPlan(**json.loads(json.dumps(document)))
+    with pytest.raises(IntegrityError, match="Invalid bounded transfer plan"):
+        execute(restored)
+    assert not (tmp_path / FILENAME).exists()
 
 
 @pytest.mark.parametrize(

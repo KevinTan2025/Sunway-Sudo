@@ -56,7 +56,7 @@ jobs:
         run: |
           sudo systemctl mask nginx.service
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends nginx rsync acl logrotate
+          sudo apt-get install -y --no-install-recommends nginx rsync acl logrotate age
           export SUDO_TEST_NGINX=/usr/sbin/nginx
           python scripts/prepare_tunasync_test.py --output "$RUNNER_TEMP/tunasync"
           export SUDO_TEST_TUNASYNC="$RUNNER_TEMP/tunasync"

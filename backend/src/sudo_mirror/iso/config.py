@@ -4,6 +4,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+MAX_TRANSFER_BYTES = 10 * 1024**3
+
 UBUNTU_SIGNERS = ("843938DF228D22F7B3742BC0D94AA3F0EFE21092",)
 DEBIAN_SIGNERS = (
     "DF9B9C49EAA9298432589D76DA87E80D6294BE9B",
@@ -41,7 +43,8 @@ class IsoSettings:
     def __post_init__(self):
         if (
             self.min_free_bytes < 0
-            or self.max_iso_bytes <= 0
+            or type(self.max_iso_bytes) is not int
+            or not 0 < self.max_iso_bytes <= MAX_TRANSFER_BYTES
             or self.max_staging_bytes <= 0
             or self.max_published_bytes <= 0
             or self.rollback_retention_seconds < 0

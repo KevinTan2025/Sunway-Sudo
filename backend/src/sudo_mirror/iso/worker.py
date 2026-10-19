@@ -56,19 +56,23 @@ class IsoWorker:
 
     def reconcile(self) -> dict:
         self._paths()
-        with exclusive_lock(self.settings.lock_root / "global.lock"):
-            publications = self.publisher.reconcile_prepared()
-            publications += self.publisher.reconcile_current()
-            recovered = self.queue.recover_expired()
-            cleaned = self._cleanup()
-            pruned = self.publisher.prune()
-            return {
-                "publications": publications,
-                "expired_leases": recovered,
-                "staging_bytes": tree_bytes(self.settings.staging_root),
-                "cleaned_attempts": cleaned,
-                "pruned_generations": pruned,
-            }
+        try:
+            with exclusive_lock(self.settings.lock_root / "global.lock"):
+                publications = self.publisher.reconcile_prepared()
+                publications += self.publisher.reconcile_current()
+                recovered = self.queue.recover_expired()
+                cleaned = self._cleanup()
+                pruned = self.publisher.prune()
+                return {
+                    "status": "completed",
+                    "publications": publications,
+                    "expired_leases": recovered,
+                    "staging_bytes": tree_bytes(self.settings.staging_root),
+                    "cleaned_attempts": cleaned,
+                    "pruned_generations": pruned,
+                }
+        except LockBusy:
+            return {"status": "deferred", "reason": "execution_lock_busy"}
 
     def _cleanup(self) -> int:
         # Only known finished attempts beneath the validated staging root are
