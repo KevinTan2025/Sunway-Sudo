@@ -599,3 +599,26 @@ def test_busy_management_lock_releases_all_earlier_locks(tmp_path, monkeypatch):
             with checkpoint.checkpoint_locks(fake):
                 pytest.fail("busy lock cannot enter checkpoint")
     assert events == ["entered", "released"]
+
+
+def test_frozen_source_inventory_contains_storage_verification_templates(tmp_path):
+    # Exercise the real transitive file reads from only the exported source set.
+    for name in checkpoint.SOURCE_FILES:
+        destination = tmp_path / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_bytes((ROOT / name).read_bytes())
+    code = """
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import production_storage
+volumes = {name: {"image": spec["old_image"]} for name, spec in production_storage.VOLUMES.items()}
+print(json.dumps(sorted(production_storage.config_contents(volumes))))
+"""
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", code, str(tmp_path / "deploy")],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=True,
+    )
+    assert set(json.loads(result.stdout)) == set(deps.production_storage.CONFIG_PATHS)
