@@ -189,7 +189,11 @@ def machine(tmp_path, monkeypatch):
                 state["mounts"][volume["target"]] = dict(old[name])
         elif args[:2] == ["systemctl", "show"]:
             if "--property=DropInPaths" in args:
+                if args[2] in (item["unit"] for item in storage.VOLUMES.values()):
+                    return ""
                 return str(storage.writer_gate_path(args[2]))
+            if "--property=FragmentPath" in args:
+                return str(storage.local("/etc/systemd/system/" + args[2]))
             if "--property=What" in args:
                 if state["effective_what"] != "image":
                     volume = next(
@@ -304,6 +308,35 @@ def test_systemd_active_kernel_what_is_bound_to_verified_loop_device(machine):
 
 def test_systemd_unrelated_loop_what_refuses_and_rolls_back(machine):
     machine["effective_what"] = "/dev/loop999"
+    with pytest.raises(storage.StorageError, match="failed_rolled_back"):
+        storage.apply("a" * 40)
+    journal = json.loads(next(storage.local(storage.STATE).glob("*/journal.json")).read_text())
+    assert journal["failure_reason"] == "production_mount_effective_configuration_drift"
+    assert journal["phase"] == "rolled_back"
+
+
+@pytest.mark.parametrize(
+    "property_name,value",
+    [
+        ("FragmentPath", "/run/systemd/system/wrong.mount"),
+        ("DropInPaths", "/etc/systemd/system/var-cache-sudoapt.mount.d/override.conf"),
+    ],
+)
+def test_active_correct_loop_does_not_hide_next_boot_mount_configuration_drift(
+    machine, monkeypatch, property_name, value
+):
+    machine["effective_what"] = "kernel"
+    command = storage.command
+
+    def overridden(args, **kwargs):
+        if (
+            args[:3] == ["systemctl", "show", "var-cache-sudoapt.mount"]
+            and "--property=" + property_name in args
+        ):
+            return value
+        return command(args, **kwargs)
+
+    monkeypatch.setattr(storage, "command", overridden)
     with pytest.raises(storage.StorageError, match="failed_rolled_back"):
         storage.apply("a" * 40)
     journal = json.loads(next(storage.local(storage.STATE).glob("*/journal.json")).read_text())

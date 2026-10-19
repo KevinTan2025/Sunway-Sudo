@@ -603,6 +603,12 @@ def verify_manifest(manifest: dict) -> dict:
         if read_file(local(path)) != expected:
             raise StorageError("production_storage_configuration_drift")
     for name, spec in VOLUMES.items():
+        fragment = command(
+            ["systemctl", "show", spec["unit"], "--property=FragmentPath", "--value"]
+        )
+        dropins = command(["systemctl", "show", spec["unit"], "--property=DropInPaths", "--value"])
+        if fragment != str(local("/etc/systemd/system/" + spec["unit"])) or dropins:
+            raise StorageError("production_mount_effective_configuration_drift")
         properties = command(["systemctl", "show", spec["unit"], "--property=What", "--value"])
         # systemd reports the active kernel loop device on this host, while an
         # inactive unit reports its configured image. Both must bind to the
