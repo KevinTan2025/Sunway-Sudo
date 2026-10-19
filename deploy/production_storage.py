@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -258,15 +259,14 @@ def require_utilities() -> None:
             raise StorageError("storage_utility_missing:" + executable)
 
 
-def capacity(*, allocate: bool) -> dict:
+def capacity(*, allocate: bool, reuse_images: bool = False) -> dict:
     data_free = shutil.disk_usage(local("/srv/mirror")).free
     root_free = shutil.disk_usage(ROOT).free
     required = BUDGET["data_reserve_bytes"]
     if allocate:
-        required += sum(
-            BUDGET[name]
-            for name in ("apt_bytes", "metrics_bytes", "published_bytes", "staging_bytes")
-        )
+        required += BUDGET["published_bytes"] + BUDGET["staging_bytes"]
+        if not reuse_images:
+            required += BUDGET["apt_bytes"] + BUDGET["metrics_bytes"]
     if data_free < required:
         raise StorageError("production_data_budget_insufficient")
     if root_free < BUDGET["root_reserve_bytes"]:
@@ -512,7 +512,7 @@ def temporary_mount(journal: dict, name: str) -> str:
     return f"{STATE}/{journal['transaction']}/{name}-copy"
 
 
-def migrate_files(name: str, journal: dict) -> None:
+def migrate_files(name: str, journal: dict, *, refresh: bool = False) -> None:
     destination = temporary_mount(journal, name)
     directory(local(destination), create=True, private=True)
     if mounted(destination) is not None:
@@ -526,7 +526,10 @@ def migrate_files(name: str, journal: dict) -> None:
         verify_volume(journal["old"][name], VOLUMES[name]["target"])
         arguments = ["rsync", "-aHAXx", "--numeric-ids"]
         source = VOLUMES[name]["target"] + "/"
-        command([*arguments, source, destination + "/"], timeout=1200)
+        # A resumed target may contain files removed from the old authoritative
+        # volume since the failed attempt. Only the verified copy is refreshed.
+        copy_options = ["--checksum", "--delete"] if refresh else []
+        command([*arguments, *copy_options, source, destination + "/"], timeout=1200)
         differences = command(
             [
                 *arguments,
@@ -600,8 +603,17 @@ def verify_manifest(manifest: dict) -> dict:
         if read_file(local(path)) != expected:
             raise StorageError("production_storage_configuration_drift")
     for name, spec in VOLUMES.items():
+        fragment = command(
+            ["systemctl", "show", spec["unit"], "--property=FragmentPath", "--value"]
+        )
+        dropins = command(["systemctl", "show", spec["unit"], "--property=DropInPaths", "--value"])
+        if fragment != str(local("/etc/systemd/system/" + spec["unit"])) or dropins:
+            raise StorageError("production_mount_effective_configuration_drift")
         properties = command(["systemctl", "show", spec["unit"], "--property=What", "--value"])
-        if properties != manifest["new"][name]["image"]:
+        # systemd reports the active kernel loop device on this host, while an
+        # inactive unit reports its configured image. Both must bind to the
+        # exact image/UUID/inode already verified above; arbitrary loops fail.
+        if properties not in (manifest["new"][name]["image"], volumes[name]["device"]):
             raise StorageError("production_mount_effective_configuration_drift")
         for dependency in ("Requires", "BindsTo"):
             actual = command(
@@ -644,6 +656,26 @@ def verify() -> dict:
     return result
 
 
+def complete_committed_cleanup() -> dict:
+    """Under migration_lock, settle a committed transaction after interruption."""
+    result = verify()
+    pending = local(STATE) / "pending.json"
+    if not pending.exists():
+        return result
+    # verify() binds the pending marker to this verified committed layout. Do
+    # not leave writers permanently gated after a post-commit cleanup failure.
+    manifest = runtime_profile.unique_json(read_file(local(STATE) / "current.json").decode())
+    try:
+        save(manifest)
+        pending.unlink()
+        physical_storage.sync_parent(pending.parent)
+    except (OSError, StorageError):
+        result["cleanup_warnings"] = ["committed_transaction_cleanup_pending"]
+    else:
+        result.pop("cleanup_warnings", None)
+    return result
+
+
 def prepare() -> dict:
     """Read-only readiness check; no directories, image files or units are changed."""
     identity = target()
@@ -662,6 +694,73 @@ def prepare() -> dict:
     }
 
 
+def execute_transaction(journal: dict, *, create_images: bool) -> dict:
+    transaction = journal["transaction"]
+    cleanup = []
+    try:
+        save(journal)
+        for name in VOLUMES:
+            if create_images:
+                create_image(name, journal)
+                migrate_files(name, journal)
+            else:
+                reusable_image(journal["new"][name])
+                migrate_files(name, journal, refresh=True)
+        require_quiescent()
+        target()
+        unchanged_configs(journal["configs"])
+        journal.update(phase="switching", switch_started=True)
+        save(journal)
+        for spec in VOLUMES.values():
+            command(["systemctl", "stop", spec["unit"]])
+            if mounted(spec["target"]) is not None:
+                raise StorageError("legacy_mount_still_active")
+        for path, content in config_contents(journal["new"]).items():
+            atomic(local(path), content, 0o644)
+        command(["systemctl", "daemon-reload"])
+        for spec in VOLUMES.values():
+            command(["systemctl", "start", spec["unit"]])
+        journal["phase"] = "committed"
+        result = verify_manifest(journal)
+        # current.json is the commit point; incomplete cleanup cannot undo it.
+        write_json(local(STATE) / "current.json", journal)
+    except BaseException as error:
+        current = local(STATE) / "current.json"
+        # Rename may succeed before fsync reports failure. Never roll back
+        # storage whose durable commit marker is already visible.
+        if current.exists():
+            committed = json.loads(read_file(current))
+            if committed.get("transaction") != transaction:
+                raise StorageError("unexpected_storage_commit_operator_review_required") from error
+            result = verify_manifest(committed)
+            return {
+                **result,
+                "result": "configured",
+                "cleanup_warnings": ["commit_cleanup_pending"],
+            }
+        journal["phase"] = "failed"
+        journal["failure_reason"] = (
+            str(error)
+            if isinstance(error, (StorageError, runtime_profile.ProfileError))
+            else type(error).__name__
+        )
+        try:
+            save(journal)
+            recover(journal)
+        except BaseException:  # noqa: BLE001 - report interrupted recovery distinctly.
+            raise StorageError(
+                "production_storage_rollback_failed_operator_review_required:" + transaction
+            ) from error
+        raise StorageError("production_storage_failed_rolled_back:" + transaction) from error
+    try:
+        save(journal)
+        (local(STATE) / "pending.json").unlink()
+        physical_storage.sync_parent(local(STATE))
+    except (OSError, StorageError):
+        cleanup.append("transaction_cleanup_pending")
+    return {**result, "result": "configured", "cleanup_warnings": cleanup}
+
+
 def apply(commit: str) -> dict:
     if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise StorageError("full_source_commit_required")
@@ -669,7 +768,7 @@ def apply(commit: str) -> dict:
     with migration_lock():
         directory(local(STATE), create=True, private=True)
         if (local(STATE) / "current.json").exists():
-            return verify()
+            return complete_committed_cleanup()
         if (local(STATE) / "pending.json").exists():
             raise StorageError("pending_storage_transaction_requires_recovery")
         require_utilities()
@@ -692,66 +791,92 @@ def apply(commit: str) -> dict:
         }
         save(journal)
         write_json(local(STATE) / "pending.json", {"transaction": transaction})
-        cleanup = []
-        try:
-            for name in VOLUMES:
-                create_image(name, journal)
-                migrate_files(name, journal)
-            require_quiescent()
-            target()
-            unchanged_configs(journal["configs"])
-            journal.update(phase="switching", switch_started=True)
-            save(journal)
-            for spec in VOLUMES.values():
-                command(["systemctl", "stop", spec["unit"]])
-                if mounted(spec["target"]) is not None:
-                    raise StorageError("legacy_mount_still_active")
-            for path, content in config_contents(journal["new"]).items():
-                atomic(local(path), content, 0o644)
-            command(["systemctl", "daemon-reload"])
-            for spec in VOLUMES.values():
-                command(["systemctl", "start", spec["unit"]])
-            journal["phase"] = "committed"
-            result = verify_manifest(journal)
-            # current.json is the commit point; incomplete cleanup cannot undo it.
-            write_json(local(STATE) / "current.json", journal)
-        except BaseException as error:
-            current = local(STATE) / "current.json"
-            # Rename may succeed before fsync reports failure. Never roll back
-            # storage whose durable commit marker is already visible.
-            if current.exists():
-                committed = json.loads(read_file(current))
-                if committed.get("transaction") != transaction:
-                    raise StorageError(
-                        "unexpected_storage_commit_operator_review_required"
-                    ) from error
-                result = verify_manifest(committed)
-                return {
-                    **result,
-                    "result": "configured",
-                    "cleanup_warnings": ["commit_cleanup_pending"],
-                }
-            journal["phase"] = "failed"
-            journal["failure_reason"] = (
-                str(error)
-                if isinstance(error, (StorageError, runtime_profile.ProfileError))
-                else type(error).__name__
-            )
-            try:
-                save(journal)
-                recover(journal)
-            except BaseException:  # noqa: BLE001 - report interrupted recovery distinctly.
-                raise StorageError(
-                    "production_storage_rollback_failed_operator_review_required:" + transaction
-                ) from error
-            raise StorageError("production_storage_failed_rolled_back:" + transaction) from error
-        try:
-            save(journal)
-            (local(STATE) / "pending.json").unlink()
-            physical_storage.sync_parent(local(STATE))
-        except (OSError, StorageError):
-            cleanup.append("transaction_cleanup_pending")
-        return {**result, "result": "configured", "cleanup_warnings": cleanup}
+        return execute_transaction(journal, create_images=True)
+
+
+def reusable_image(record: dict) -> None:
+    inode = record.get("inode")
+    if (
+        not isinstance(inode, list)
+        or len(inode) != 2
+        or any(type(number) is not int or number < 0 for number in inode)
+        or not re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            record.get("uuid", ""),
+        )
+    ):
+        raise StorageError("resumable_image_identity_incomplete")
+    image_identity(record["image"], record["bytes"], inode)
+    if command(["losetup", "--associated", record["image"], "--noheadings", "--output", "NAME"]):
+        raise StorageError("resumable_image_already_attached")
+    if (
+        command(["blkid", "-p", "-s", "TYPE", "-o", "value", record["image"]]) != "ext4"
+        or command(["blkid", "-p", "-s", "UUID", "-o", "value", record["image"]]) != record["uuid"]
+    ):
+        raise StorageError("resumable_image_filesystem_identity_changed")
+
+
+def preserve_resume_history(transaction: str, original: bytes) -> dict:
+    path = journal_path(transaction).parent / ("resume-before-" + uuid.uuid4().hex + ".json")
+    directory(path.parent, private=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(descriptor, "wb") as stream:
+        stream.write(original)
+        stream.flush()
+        os.fsync(stream.fileno())
+    physical_storage.sync_parent(path.parent)
+    return {"file": path.name, "sha256": hashlib.sha256(original).hexdigest()}
+
+
+def resume(transaction: str, commit: str) -> dict:
+    """Reuse complete rolled-back images without formatting or allocating again."""
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise StorageError("full_source_commit_required")
+    journal_file = journal_path(transaction)
+    target()
+    with migration_lock():
+        directory(local(STATE), private=True)
+        directory(journal_file.parent, private=True)
+        if (local(STATE) / "current.json").exists():
+            raise StorageError("committed_storage_cannot_be_resumed")
+        if (local(STATE) / "pending.json").exists():
+            raise StorageError("pending_storage_transaction_requires_recovery")
+        original = read_file(journal_file)
+        journal = runtime_profile.unique_json(original.decode())
+        validate_journal(journal)
+        if (
+            journal["transaction"] != transaction
+            or journal["phase"] != "rolled_back"
+            or set(journal["new"]) != set(VOLUMES)
+            or not re.fullmatch(r"[0-9a-f]{40}", journal.get("source_commit", ""))
+        ):
+            raise StorageError("complete_rolled_back_transaction_required")
+        require_utilities()
+        require_quiescent()
+        verify_writer_gates()
+        capacity(allocate=True, reuse_images=True)
+        legacy_volumes()
+        unchanged_configs(journal["configs"])
+        for name, spec in VOLUMES.items():
+            verify_volume(journal["old"][name], spec["target"])
+            if mounted(temporary_mount(journal, name)) is not None:
+                raise StorageError("unexpected_migration_mount")
+            reusable_image(journal["new"][name])
+        history = journal.get("resume_history", [])
+        if not isinstance(history, list) or len(history) >= 32:
+            raise StorageError("invalid_resume_history")
+        preserved = preserve_resume_history(transaction, original)
+        journal.update(
+            phase="resuming",
+            switch_started=False,
+            source_commit=commit,
+            initial_source_commit=journal.get("initial_source_commit", journal["source_commit"]),
+            resume_history=[*history, preserved],
+        )
+        # Pending first: if interrupted before the updated journal is persisted,
+        # the old rolled-back journal is still sufficient for explicit recovery.
+        write_json(local(STATE) / "pending.json", {"transaction": transaction})
+        return execute_transaction(journal, create_images=False)
 
 
 def rollback(transaction: str) -> dict:
@@ -773,6 +898,7 @@ def main() -> int:
     modes.add_argument("--prepare", action="store_true")
     modes.add_argument("--verify", action="store_true")
     modes.add_argument("--rollback", action="store_true")
+    modes.add_argument("--resume", metavar="TRANSACTION")
     parser.add_argument("--commit")
     parser.add_argument("--transaction")
     args = parser.parse_args()
@@ -783,6 +909,8 @@ def main() -> int:
             if args.apply
             else rollback(args.transaction or "")
             if args.rollback
+            else resume(args.resume, args.commit or "")
+            if args.resume is not None
             else prepare()
             if args.prepare
             else verify()
