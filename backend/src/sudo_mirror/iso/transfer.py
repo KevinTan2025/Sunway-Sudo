@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .config import IsoSettings
+from .config import MAX_TRANSFER_BYTES, IsoSettings
 from .sources import approved_url
 from .trust import IntegrityError
 
@@ -80,6 +80,7 @@ def rsync_source(settings: IsoSettings, candidate: dict) -> str | None:
 class TransferPlan:
     filename: str
     declared_bytes: int
+    max_iso_bytes: int
     https_url: str
     rsync_url: str | None
     fixture: bool
@@ -93,7 +94,8 @@ class TransferPlan:
             or not re.fullmatch(r"[A-Za-z0-9_.-]+\.iso", self.filename)
             or self.filename.startswith(".")
             or type(self.declared_bytes) is not int
-            or not 0 < self.declared_bytes <= 8 * 1024**3
+            or type(self.max_iso_bytes) is not int
+            or not 0 < self.declared_bytes <= self.max_iso_bytes <= MAX_TRANSFER_BYTES
             or type(self.timeout_seconds) is not int
             or self.timeout_seconds < 10
             or type(self.fixture) is not bool
@@ -166,6 +168,7 @@ def build_plan(settings: IsoSettings, candidate: dict) -> TransferPlan:
     plan = TransferPlan(
         filename=candidate["filename"],
         declared_bytes=candidate["declared_bytes"],
+        max_iso_bytes=settings.max_iso_bytes,
         https_url=candidate["source_url"],
         rsync_url=rsync_source(settings, candidate),
         fixture=settings.fixture,

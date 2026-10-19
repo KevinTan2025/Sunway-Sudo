@@ -819,11 +819,20 @@ def test_retained_gate_blocks_reboot_writers_until_recovery_settles(machine):
     assert allowed.returncode == 0, allowed.stdout + allowed.stderr
 
 
-def test_production_iso_limits_are_real_upstream_and_single_release():
+def test_production_iso_limits_cover_the_exact_upstream_catalog_without_changing_storage_budget():
     from sudo_mirror.iso.config import IsoSettings
 
     settings = IsoSettings.load(DEPLOY / "iso-production.toml")
-    assert settings.enabled_transfers == ("debian-13-dvd-1-amd64",)
+    expected = {
+        *(f"debian-{version}-dvd-1-amd64" for version in ("11", "12", "13")),
+        *(
+            f"ubuntu-{version}-{variant}-amd64"
+            for version in ("22.04", "24.04", "26.04")
+            for variant in ("desktop", "server")
+        ),
+    }
+    assert len(settings.enabled_transfers) == 9
+    assert set(settings.enabled_transfers) == expected
     assert settings.public_base_url == "https://sudo.kevin.moe"
     assert settings.fixture is False
     assert settings.min_free_bytes == storage.BUDGET["data_reserve_bytes"]

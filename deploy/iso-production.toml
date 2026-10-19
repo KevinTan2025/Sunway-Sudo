@@ -1,9 +1,19 @@
-# Production policy: one verified Debian DVD initially; expand selection separately.
+# Production policy: the latest selected amd64 image for every approved release.
 staging_root = "/srv/mirror/staging"
 published_root = "/srv/mirror/published"
 lock_root = "/var/lib/sudo-mirror/iso-locks"
 public_base_url = "https://sudo.kevin.moe"
-enabled_transfers = ["debian-13-dvd-1-amd64"]
+enabled_transfers = [
+    "debian-11-dvd-1-amd64",
+    "debian-12-dvd-1-amd64",
+    "debian-13-dvd-1-amd64",
+    "ubuntu-22.04-desktop-amd64",
+    "ubuntu-22.04-server-amd64",
+    "ubuntu-24.04-desktop-amd64",
+    "ubuntu-24.04-server-amd64",
+    "ubuntu-26.04-desktop-amd64",
+    "ubuntu-26.04-server-amd64",
+]
 gpgv_binary = "/usr/bin/gpgv"
 tunasync_binary = "/usr/local/bin/tunasync"
 curl_binary = "/usr/bin/curl"

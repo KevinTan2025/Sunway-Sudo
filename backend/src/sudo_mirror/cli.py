@@ -17,6 +17,29 @@ from .queue import Queue
 from .status import build_status
 
 
+def discover_iso(db_path, iso, releases=()):
+    from .iso.discovery import Discovery
+
+    with connect(db_path, readonly=True) as connection:
+        selected = releases or [
+            row[0] for row in connection.execute("SELECT id FROM releases ORDER BY id")
+        ]
+    detector = Discovery(db_path, iso)
+    result = []
+    for release in selected:
+        try:
+            result.append(detector.check(release))
+        except Exception as error:
+            result.append(
+                {
+                    "release_id": release,
+                    "disposition": "check_failed",
+                    "reason": type(error).__name__,
+                }
+            )
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="sudo-mirror")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -93,7 +116,14 @@ def main() -> int:
     discover = iso_commands.add_parser("discover")
     discover.add_argument("--release", action="append", default=[])
     iso_commands.add_parser("worker-once")
-    iso_commands.add_parser("reconcile")
+    reconcile = iso_commands.add_parser("reconcile")
+    reconcile.add_argument(
+        "--check-upstream",
+        action="store_true",
+        help="Check every upstream release before attempting local reconciliation",
+    )
+    reconcile.add_argument("--busy-retries", type=int, choices=range(0, 11), default=0)
+    reconcile.add_argument("--busy-retry-seconds", type=int, choices=range(1, 61), default=30)
     arguments = parser.parse_args()
     try:
         settings = Settings.from_env()
@@ -201,34 +231,33 @@ def main() -> int:
             )
         elif arguments.command == "iso":
             from .iso.config import IsoSettings
-            from .iso.discovery import Discovery
             from .iso.worker import IsoWorker
 
             iso = IsoSettings.load(arguments.config)
             if settings.public_base_url != iso.public_base_url:
                 raise ValueError("ISO public origin must match the API public origin")
             if arguments.iso_command == "discover":
-                with connect(settings.db_path, readonly=True) as connection:
-                    releases = arguments.release or [
-                        row[0] for row in connection.execute("SELECT id FROM releases ORDER BY id")
-                    ]
-                detector = Discovery(settings.db_path, iso)
-                result = []
-                for release in releases:
-                    try:
-                        result.append(detector.check(release))
-                    except Exception as error:
-                        result.append(
-                            {
-                                "release_id": release,
-                                "disposition": "check_failed",
-                                "reason": type(error).__name__,
-                            }
-                        )
+                result = discover_iso(settings.db_path, iso, arguments.release)
             elif arguments.iso_command == "worker-once":
                 result = IsoWorker(settings.db_path, iso).once()
             else:
-                result = IsoWorker(settings.db_path, iso).reconcile()
+                # Upstream checks must still run when a transfer holds the local lock.
+                discovery = discover_iso(settings.db_path, iso) if arguments.check_upstream else []
+                worker = IsoWorker(settings.db_path, iso)
+                for attempt in range(arguments.busy_retries + 1):
+                    reconciliation = worker.reconcile()
+                    if reconciliation["status"] != "deferred" or attempt == arguments.busy_retries:
+                        break
+                    time.sleep(arguments.busy_retry_seconds)
+                result = {
+                    "status": "failed"
+                    if any(row.get("disposition") == "check_failed" for row in discovery)
+                    else reconciliation["status"],
+                    "reconciliation": reconciliation,
+                    "reconciliation_attempts": attempt + 1,
+                    "upstream_checked": arguments.check_upstream,
+                    "discovery": discovery,
+                }
         else:
             queue = Queue(settings.db_path)
             if arguments.queue_command == "enqueue":
@@ -244,6 +273,12 @@ def main() -> int:
             else:
                 result = queue.list_jobs()
         print(json.dumps(result, indent=2))
+        if (
+            arguments.command == "iso"
+            and isinstance(result, dict)
+            and result.get("status") == "deferred"
+        ):
+            return 75
         if arguments.command == "iso" and (
             (isinstance(result, dict) and result.get("status") == "failed")
             or (

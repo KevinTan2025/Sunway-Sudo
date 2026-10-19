@@ -1,6 +1,6 @@
 # Managed by SUDO mirror runtime.
 [Unit]
-Description=Schedule reconcile verified iso publication and durable jobs
+Description=Schedule daily upstream checks and verified ISO reconciliation
 
 [Timer]
 OnBootSec=60s
