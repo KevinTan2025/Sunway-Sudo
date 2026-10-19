@@ -1,6 +1,7 @@
 """Production migration guards, durable commit and rollback fault injection."""
 
 import importlib.util
+import hashlib
 import json
 import os
 import shutil
@@ -46,6 +47,21 @@ def test_production_has_independent_root_reserve(monkeypatch):
     )
     with pytest.raises(storage.StorageError, match="root_reserve"):
         storage.capacity(allocate=True)
+
+
+def test_resume_budget_requires_only_unallocated_iso_capacity_and_reserve(monkeypatch):
+    monkeypatch.setattr(
+        storage.shutil, "disk_usage", lambda path: SimpleNamespace(free=202 * storage.GIB)
+    )
+    assert (
+        storage.capacity(allocate=True, reuse_images=True)["required_data_free_bytes"]
+        == 202 * storage.GIB
+    )
+    monkeypatch.setattr(
+        storage.shutil, "disk_usage", lambda path: SimpleNamespace(free=202 * storage.GIB - 1)
+    )
+    with pytest.raises(storage.StorageError, match="data_budget_insufficient"):
+        storage.capacity(allocate=True, reuse_images=True)
 
 
 @pytest.mark.parametrize("change", ["uuid", "source", "fstype", "options", "backing", "missing"])
@@ -98,6 +114,7 @@ def machine(tmp_path, monkeypatch):
     """Model units/mounts and real journal files, injecting failures at boundaries."""
     monkeypatch.setattr(storage, "ROOT", tmp_path)
     monkeypatch.setattr(storage, "migration_lock", nullcontext)
+    monkeypatch.setattr(storage.os, "O_NOFOLLOW", getattr(os, "O_NOFOLLOW", 0), raising=False)
     monkeypatch.setattr(storage.physical_storage, "sync_parent", lambda path: None)
     state = {
         "commands": [],
@@ -108,6 +125,8 @@ def machine(tmp_path, monkeypatch):
         "mounts": {},
         "copies": [],
         "quiescent": True,
+        "effective_what": "image",
+        "refresh_copies": [],
     }
 
     def guard():
@@ -172,6 +191,16 @@ def machine(tmp_path, monkeypatch):
             if "--property=DropInPaths" in args:
                 return str(storage.writer_gate_path(args[2]))
             if "--property=What" in args:
+                if state["effective_what"] != "image":
+                    volume = next(
+                        item for item in storage.VOLUMES.values() if item["unit"] == args[2]
+                    )
+                    actual = state["mounts"][volume["target"]]
+                    return (
+                        actual["device"]
+                        if state["effective_what"] == "kernel"
+                        else state["effective_what"]
+                    )
                 return next(
                     line[5:]
                     for line in storage.local("/etc/systemd/system/" + args[2])
@@ -182,6 +211,9 @@ def machine(tmp_path, monkeypatch):
             if "--property=ExecStart" in args:
                 return "shrink 180G -f --storage.tsdb.retention.size=6GB --storage.tsdb.retention.time=30d"
             return "srv-mirror.mount"
+        elif args[0] == "blkid":
+            item = next(item for item in state["new_images"] if item["image"] == args[-1])
+            return "ext4" if args[3] == "TYPE" else item["uuid"]
         elif (
             args[:2] == ["systemctl", "daemon-reload"]
             and state["fault"] == "reload"
@@ -196,15 +228,16 @@ def machine(tmp_path, monkeypatch):
         item = {
             "image": storage.new_image_path(name, journal["transaction"]),
             "bytes": storage.BUDGET[name + "_bytes"],
-            "uuid": name + "-new-uuid",
+            "uuid": "12345678-1234-1234-1234-12345678900" + ("1" if name == "apt" else "2"),
             "inode": [3, 4],
+            "device": "/dev/loop2" if name == "apt" else "/dev/loop3",
         }
         journal["new"][name] = item
         state["new_images"].append(dict(item))
         storage.save(journal)
         return item
 
-    def copy(name, journal):
+    def copy(name, journal, *, refresh=False):
         if state["fault"] == "copy":
             raise storage.StorageError("injected_checksum_difference")
         if state["fault"] == "interrupt":
@@ -212,12 +245,25 @@ def machine(tmp_path, monkeypatch):
         if state["fault"] == "race":
             storage.local(storage.CONFIG_PATHS[0]).write_bytes(b"operator's concurrent edit")
         state["copies"].append(name)
+        if refresh:
+            state["refresh_copies"].append(name)
 
     def verify_volume(record, mountpoint):
         actual = state["mounts"].get(mountpoint)
-        if actual is None or actual["image"] != record["image"] or actual["uuid"] != record["uuid"]:
+        if (
+            actual is None
+            or actual["image"] != record["image"]
+            or actual["uuid"] != record["uuid"]
+            or actual["inode"] != record["inode"]
+        ):
             raise storage.StorageError("modeled_wrong_volume")
-        return dict(record)
+        return {**record, "device": record.get("device", "/dev/loop0")}
+
+    def image_identity(image, size, inode):
+        item = next(item for item in state["new_images"] if item["image"] == image)
+        if item["bytes"] != size or item["inode"] != inode:
+            raise storage.StorageError("storage_image_identity_invalid")
+        return dict(item)
 
     monkeypatch.setattr(storage, "target", guard)
     monkeypatch.setattr(storage, "directory", directory)
@@ -228,6 +274,7 @@ def machine(tmp_path, monkeypatch):
     monkeypatch.setattr(storage, "require_utilities", lambda: None)
     monkeypatch.setattr(storage, "legacy_volumes", lambda: old)
     monkeypatch.setattr(storage, "create_image", create)
+    monkeypatch.setattr(storage, "image_identity", image_identity)
     monkeypatch.setattr(storage, "migrate_files", copy)
     monkeypatch.setattr(storage, "verify_volume", verify_volume)
     monkeypatch.setattr(storage, "mounted", lambda path: state["mounts"].get(path))
@@ -246,6 +293,196 @@ def test_success_commits_mounts_preserves_old_images_and_is_idempotent(machine):
     assert storage.verify()["transaction"] == result["transaction"]
     assert storage.apply("b" * 40)["transaction"] == result["transaction"]
     assert len(machine["new_images"]) == 2
+
+
+def test_systemd_active_kernel_what_is_bound_to_verified_loop_device(machine):
+    machine["effective_what"] = "kernel"
+    result = storage.apply("a" * 40)
+    assert result["volumes"]["apt"]["device"] == "/dev/loop2"
+    assert storage.verify()["result"] == "verified"
+
+
+def test_systemd_unrelated_loop_what_refuses_and_rolls_back(machine):
+    machine["effective_what"] = "/dev/loop999"
+    with pytest.raises(storage.StorageError, match="failed_rolled_back"):
+        storage.apply("a" * 40)
+    journal = json.loads(next(storage.local(storage.STATE).glob("*/journal.json")).read_text())
+    assert journal["failure_reason"] == "production_mount_effective_configuration_drift"
+    assert journal["phase"] == "rolled_back"
+
+
+@pytest.fixture
+def rolled_back(machine):
+    machine["fault"] = "mount"
+    with pytest.raises(storage.StorageError, match="failed_rolled_back"):
+        storage.apply("a" * 40)
+    path = next(storage.local(storage.STATE).glob("*/journal.json"))
+    machine["fault"] = None
+    machine["fired"] = False
+    machine["effective_what"] = "kernel"
+    return machine, path.parent.name, path.read_bytes()
+
+
+def test_resume_reuses_images_refreshes_copies_and_preserves_original_failure(
+    rolled_back, monkeypatch
+):
+    machine, transaction, original = rolled_back
+    monkeypatch.setattr(
+        storage, "create_image", lambda *args: pytest.fail("resume allocated/formatted an image")
+    )
+    result = storage.resume(transaction, "b" * 40)
+    assert result["result"] == "configured"
+    assert result["transaction"] == transaction
+    assert result["source_commit"] == "b" * 40
+    assert machine["refresh_copies"] == ["apt", "metrics"]
+    assert len(machine["new_images"]) == 2
+    journal = json.loads(storage.journal_path(transaction).read_text())
+    assert journal["initial_source_commit"] == "a" * 40
+    history = journal["resume_history"]
+    assert len(history) == 1
+    assert (storage.journal_path(transaction).parent / history[0]["file"]).read_bytes() == original
+    assert history[0]["sha256"] == hashlib.sha256(original).hexdigest()
+    assert json.loads(original)["failure_reason"] == "injected_new_mount_failure"
+    assert not (storage.local(storage.STATE) / "pending.json").exists()
+    assert not any(call[0] in ("mkfs.ext4", "fallocate") for call in machine["commands"])
+
+
+@pytest.mark.parametrize("fault", ["copy", "config", "reload", "mount", "interrupt"])
+def test_resumed_failure_restores_old_mounts_and_all_history_survives_retry(rolled_back, fault):
+    machine, transaction, original = rolled_back
+    machine["fault"] = fault
+    with pytest.raises(storage.StorageError, match="failed_rolled_back"):
+        storage.resume(transaction, "b" * 40)
+    for spec in storage.VOLUMES.values():
+        assert machine["mounts"][spec["target"]]["image"] == spec["old_image"]
+    failed = storage.journal_path(transaction).read_bytes()
+    journal = json.loads(failed)
+    assert journal["phase"] == "rolled_back"
+    assert (
+        storage.journal_path(transaction).parent / journal["resume_history"][0]["file"]
+    ).read_bytes() == original
+    machine["fault"] = None
+    machine["fired"] = False
+    storage.resume(transaction, "c" * 40)
+    journal = json.loads(storage.journal_path(transaction).read_text())
+    assert len(journal["resume_history"]) == 2
+    assert (
+        storage.journal_path(transaction).parent / journal["resume_history"][1]["file"]
+    ).read_bytes() == failed
+    assert len(machine["new_images"]) == 2
+
+
+@pytest.mark.parametrize(
+    "change", ["phase", "incomplete", "inode", "uuid", "old_inode", "redirect"]
+)
+def test_resume_rejects_incomplete_or_changed_transaction_before_pending(rolled_back, change):
+    machine, transaction, original = rolled_back
+    journal = json.loads(original)
+    if change == "phase":
+        journal["phase"] = "failed"
+    elif change == "incomplete":
+        del journal["new"]["metrics"]
+    elif change == "inode":
+        journal["new"]["apt"]["inode"] = [9, 9]
+    elif change == "uuid":
+        journal["new"]["apt"]["uuid"] = "ffffffff-1234-1234-1234-123456789001"
+    elif change == "old_inode":
+        journal["old"]["apt"]["inode"] = [9, 9]
+    else:
+        journal["new"]["apt"]["image"] = "/dev/sda2"
+    storage.write_json(storage.journal_path(transaction), journal)
+    with pytest.raises(storage.StorageError):
+        storage.resume(transaction, "b" * 40)
+    assert not (storage.local(storage.STATE) / "pending.json").exists()
+    assert list(storage.journal_path(transaction).parent.glob("resume-before-*.json")) == []
+    assert machine["refresh_copies"] == []
+
+
+def test_resume_refuses_attached_image_before_recopied_data(rolled_back, monkeypatch):
+    machine, transaction, original = rolled_back
+    command = storage.command
+    monkeypatch.setattr(
+        storage,
+        "command",
+        lambda args, **kwargs: "/dev/loop8" if args[0] == "losetup" else command(args, **kwargs),
+    )
+    with pytest.raises(storage.StorageError, match="already_attached"):
+        storage.resume(transaction, "b" * 40)
+    assert storage.journal_path(transaction).read_bytes() == original
+    assert machine["refresh_copies"] == []
+
+
+def test_resume_requires_pending_recovery_and_refuses_committed_layout(rolled_back):
+    machine, transaction, original = rolled_back
+    pending = storage.local(storage.STATE) / "pending.json"
+    storage.write_json(pending, {"transaction": transaction})
+    with pytest.raises(storage.StorageError, match="requires_recovery"):
+        storage.resume(transaction, "b" * 40)
+    pending.unlink()
+    storage.resume(transaction, "b" * 40)
+    with pytest.raises(storage.StorageError, match="committed_storage_cannot_be_resumed"):
+        storage.resume(transaction, "c" * 40)
+
+
+def test_resume_cli_passes_exact_transaction_and_reviewed_source(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(
+        sys, "argv", ["production_storage.py", "--resume", "1" * 32, "--commit", "a" * 40]
+    )
+    monkeypatch.setattr(storage.physical_storage, "install_interrupt_handlers", lambda: None)
+    monkeypatch.setattr(
+        storage,
+        "resume",
+        lambda transaction, commit: calls.append((transaction, commit)) or {"result": "configured"},
+    )
+    assert storage.main() == 0
+    assert calls == [("1" * 32, "a" * 40)]
+    assert json.loads(capsys.readouterr().out)["result"] == "configured"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Linux rsync metadata/checksum behavior")
+def test_resume_real_rsync_repairs_equal_size_time_corruption_and_removes_stale_copy(
+    tmp_path, monkeypatch
+):
+    if shutil.which("rsync") is None:
+        pytest.skip("rsync unavailable")
+    source, destination = tmp_path / "old", tmp_path / "copy"
+    source.mkdir()
+    destination.mkdir()
+    original = source / "package.deb"
+    copied = destination / "package.deb"
+    original.write_bytes(b"good")
+    copied.write_bytes(b"bad!")
+    os.utime(original, (1600000000, 1600000000))
+    os.utime(copied, (1600000000, 1600000000))
+    (destination / "obsolete.deb").write_bytes(b"removed upstream since failed migration")
+    commands, verified = [], []
+    run = storage.command
+
+    def command(args, **kwargs):
+        commands.append(args)
+        if args[0] in ("mount", "umount"):
+            return ""
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(storage, "ROOT", Path("/"))
+    monkeypatch.setattr(storage, "VOLUMES", {"apt": {"target": str(source)}})
+    monkeypatch.setattr(storage, "temporary_mount", lambda *args: str(destination))
+    monkeypatch.setattr(storage, "directory", lambda *args, **kwargs: None)
+    monkeypatch.setattr(storage, "mounted", lambda path: None)
+    monkeypatch.setattr(storage, "save", lambda journal: None)
+    monkeypatch.setattr(storage, "verify_volume", lambda record, path: verified.append(path))
+    monkeypatch.setattr(storage, "command", command)
+    journal = {"old": {"apt": {"image": "old"}}, "new": {"apt": {"image": "new"}}}
+    storage.migrate_files("apt", journal, refresh=True)
+    assert original.read_bytes() == b"good"
+    assert copied.read_bytes() == b"good"
+    assert not (destination / "obsolete.deb").exists()
+    assert verified == [str(destination), str(source)]
+    assert commands[-1] == ["umount", str(destination)]
+    copies = [args for args in commands if args[0] == "rsync"]
+    assert "--checksum" in copies[0] and "--delete" in copies[0]
+    assert "--dry-run" in copies[1]
 
 
 def test_prepare_is_read_only_and_exposes_exact_budget(machine):
@@ -323,6 +560,38 @@ def test_commit_rename_followed_by_fsync_failure_never_rolls_back(machine):
     with pytest.raises(storage.StorageError, match="committed_storage_cannot"):
         storage.rollback(result["transaction"])
     assert all("production-" in item["image"] for item in machine["mounts"].values())
+
+
+def test_idempotent_apply_settles_committed_pending_gate_without_reallocation(machine):
+    machine["fault"] = "after_commit"
+    result = storage.apply("a" * 40)
+    assert (storage.local(storage.STATE) / "pending.json").exists()
+    machine["fault"] = None
+    settled = storage.apply("b" * 40)
+    assert settled["transaction"] == result["transaction"]
+    assert "cleanup_warnings" not in settled
+    assert not (storage.local(storage.STATE) / "pending.json").exists()
+    assert len(machine["new_images"]) == 2
+    assert all("production-" in item["image"] for item in machine["mounts"].values())
+    assert (
+        json.loads(storage.journal_path(result["transaction"]).read_text())["phase"] == "committed"
+    )
+
+
+def test_committed_cleanup_never_removes_mismatched_pending_or_hides_invalid_mount(machine):
+    storage.apply("a" * 40)
+    pending = storage.local(storage.STATE) / "pending.json"
+    storage.write_json(pending, {"transaction": "f" * 32})
+    original = pending.read_bytes()
+    with pytest.raises(storage.StorageError, match="pending_storage_transaction_mismatch"):
+        storage.apply("b" * 40)
+    assert pending.read_bytes() == original
+    manifest = json.loads((storage.local(storage.STATE) / "current.json").read_text())
+    storage.write_json(pending, {"transaction": manifest["transaction"]})
+    machine["mounts"][storage.VOLUMES["apt"]["target"]] = machine["old"]["apt"]
+    with pytest.raises(storage.StorageError, match="modeled_wrong_volume"):
+        storage.apply("b" * 40)
+    assert pending.exists()
 
 
 def test_configuration_drift_blocks_verification(machine):
