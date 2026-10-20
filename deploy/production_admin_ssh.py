@@ -1,10 +1,8 @@
-"""Create and transactionally restrict the fixed production management path."""
+"""Transactionally move production administration to key-only SSH on one public port."""
 
 from __future__ import annotations
 
 import argparse
-import configparser
-import io
 import json
 import math
 import os
@@ -22,7 +20,6 @@ import runtime_profile
 from management_vpn import (
     ManagementError,
     directory,
-    key,
     read_private,
     run,
     ssh_session_started,
@@ -31,19 +28,72 @@ from management_vpn import (
 )
 
 PROFILE = "production"
-INTERFACE = "wg-sudo-prod"
-SERVER = "10.204.44.1"
-CLIENT = "10.204.44.2"
-PORT = 51844
-SSH_PORT = 2222
+ADMIN_PORT = 53808
 PUBLIC_IPV4 = "89.23.82.43"
 PUBLIC_IPV6 = "2a0f:1cc6:bab1::43"
-MAX_HANDSHAKE_AGE_SECONDS = 180
-CONFIG = Path("/etc/wireguard/wg-sudo-prod.conf")
 SSH_POLICY = Path("/etc/ssh/sshd_config.d/00-sudo-production-management.conf")
 STATE = Path("/var/lib/sudo-production-management")
 ROLLBACK_UNIT = "sudo-production-management-rollback"
-MARKER = "# Managed SUDO production management access\n"
+ROLLBACK_SECONDS = 300
+MARKER = "# Managed SUDO production administration access\n"
+# The retired WireGuard path is accepted only as the predecessor that rollback restores.
+LEGACY_INTERFACE = "wg-sudo-prod"
+LEGACY_SERVER = "10.204.44.1"
+LEGACY_PORT = 51844
+LEGACY_SSH_PORT = 2222
+LEGACY_CONFIG = Path("/etc/wireguard/wg-sudo-prod.conf")
+LEGACY_POLICY = (
+    "# Managed SUDO production management access\n"
+    "Port 22\nPort 2222\n"
+    "PubkeyAuthentication yes\nPasswordAuthentication no\n"
+    "KbdInteractiveAuthentication no\nAuthenticationMethods publickey\n"
+    "PermitRootLogin prohibit-password\n"
+    "AllowUsers root@10.204.44.2/32 sudo-deploy\n"
+    "Match LocalPort 22\n    DenyUsers root\nMatch all\n"
+)
+WEB_RULES = frozenset({("ufw", "allow", "80/tcp"), ("ufw", "allow", "443/tcp")})
+ADMIN_RULE = ("ufw", "allow", f"{ADMIN_PORT}/tcp")
+LEGACY_RULES = frozenset(
+    {
+        ("ufw", "allow", "22/tcp"),
+        ("ufw", "allow", f"{LEGACY_PORT}/udp"),
+        (
+            "ufw",
+            "allow",
+            "in",
+            "on",
+            LEGACY_INTERFACE,
+            "to",
+            LEGACY_SERVER,
+            "port",
+            str(LEGACY_SSH_PORT),
+            "proto",
+            "tcp",
+        ),
+    }
+)
+FINAL_RULES = WEB_RULES | {ADMIN_RULE}
+TRANSITION_RULES = FINAL_RULES | LEGACY_RULES
+REQUIRED_SETTINGS = {
+    "pubkeyauthentication": "yes",
+    "passwordauthentication": "no",
+    "kbdinteractiveauthentication": "no",
+    "authenticationmethods": "publickey",
+    "permitrootlogin": "without-password",
+    "maxauthtries": "3",
+    "logingracetime": "20",
+}
+PROOF_FIELDS = {
+    "nonce",
+    "observed_at",
+    "observer",
+    "origin",
+    "origin_ipv6",
+    "admin_port_publickey_only",
+    "ipv6_admin_port_publickey_only",
+    "legacy_port_closed",
+    "ipv6_legacy_port_closed",
+}
 
 
 def target(*, rollback: bool = False) -> None:
@@ -55,143 +105,31 @@ def target(*, rollback: bool = False) -> None:
         runtime_profile.mirror_identity()
 
 
-def server_config(private: str, peer: str) -> str:
-    return (
-        f"[Interface]\nAddress = {SERVER}/30\nListenPort = {PORT}\n"
-        f"PrivateKey = {key(private)}\nMTU = 1420\n\n"
-        f"[Peer]\nPublicKey = {key(peer)}\nAllowedIPs = {CLIENT}/32\n"
-    )
-
-
-def validate_config(content: str) -> tuple[str, str]:
-    parser = configparser.ConfigParser(interpolation=None)
-    try:
-        parser.read_file(io.StringIO(content))
-        if parser.defaults() or parser.sections() != ["Interface", "Peer"]:
-            raise ValueError
-        interface, peer = parser["Interface"], parser["Peer"]
-        if set(interface) != {"address", "listenport", "privatekey", "mtu"} or set(peer) != {
-            "publickey",
-            "allowedips",
-        }:
-            raise ValueError
-        if (
-            interface["address"] != SERVER + "/30"
-            or interface["listenport"] != str(PORT)
-            or interface["mtu"] != "1420"
-            or peer["allowedips"] != CLIENT + "/32"
-        ):
-            raise ValueError
-        return key(interface["privatekey"]), key(peer["publickey"])
-    except (configparser.Error, KeyError, ValueError):
-        raise ManagementError("unexpected_management_config") from None
-
-
 def ssh_policy() -> str:
     return (
         MARKER
-        + f"Port 22\nPort {SSH_PORT}\n"
+        + f"Port {ADMIN_PORT}\n"
         + "PubkeyAuthentication yes\nPasswordAuthentication no\n"
         + "KbdInteractiveAuthentication no\nAuthenticationMethods publickey\n"
         + "PermitRootLogin prohibit-password\n"
-        + f"AllowUsers root@{CLIENT}/32 sudo-deploy\n"
-        + "Match LocalPort 22\n    DenyUsers root\nMatch all\n"
+        + "MaxAuthTries 3\nLoginGraceTime 20\n"
+        + "AllowUsers root sudo-deploy\n"
     )
 
 
-def prepare(peer: str) -> dict:
-    key(peer)
-    directory(CONFIG.parent)
-    directory(STATE)
-    if not Path("/usr/bin/wg").exists():
-        run(["apt-get", "update", "-qq"], timeout=180)
-        run(["apt-get", "install", "-y", "--no-install-recommends", "wireguard-tools"], timeout=180)
-    if CONFIG.exists() or CONFIG.is_symlink():
-        private, existing_peer = validate_config(read_private(CONFIG))
-        if existing_peer != peer:
-            raise ManagementError("management_peer_changed")
-    else:
-        private = key(run(["/usr/bin/wg", "genkey"]))
-        write(CONFIG, server_config(private, peer), 0o600)
-    run(["modprobe", "wireguard"])
-    run(["ufw", "allow", str(PORT) + "/udp", "comment", "SUDO production WireGuard"])
-    run(
-        [
-            "ufw",
-            "allow",
-            "in",
-            "on",
-            INTERFACE,
-            "to",
-            SERVER,
-            "port",
-            str(SSH_PORT),
-            "proto",
-            "tcp",
-            "comment",
-            "SUDO production management SSH",
-        ]
-    )
-    run(["systemctl", "enable", "--now", "wg-quick@" + INTERFACE + ".service"])
-    return {
-        "profile": PROFILE,
-        "interface": INTERFACE,
-        "server": SERVER,
-        "client": CLIENT,
-        "port": PORT,
-        "ssh_port": SSH_PORT,
-        "server_public_key": run(["/usr/bin/wg", "pubkey"], input=private + "\n"),
-        "ssh_restricted": False,
-    }
+def ipv6_ports(rules: frozenset) -> set[str]:
+    return {rule[2] for rule in rules if len(rule) == 3}
 
 
-def recent_peer(*, confirm_port: bool = False) -> None:
-    _, peer = validate_config(read_private(CONFIG))
-    rows = run(["/usr/bin/wg", "show", INTERFACE, "latest-handshakes"]).splitlines()
-    found = [row.split() for row in rows if row.split() and row.split()[0] == peer]
-    if len(rows) != 1 or len(found) != 1 or len(found[0]) != 2 or not found[0][1].isdigit():
-        raise ManagementError("management_handshake_missing")
-    at = int(found[0][1])
-    if at == 0 or not 0 <= time.time() - at < MAX_HANDSHAKE_AGE_SECONDS:
-        raise ManagementError("management_handshake_stale")
-    connection = os.environ.get("SSH_CONNECTION", "").split()
-    if (
-        len(connection) != 4
-        or connection[0] != CLIENT
-        or connection[2] != SERVER
-        or not connection[1].isdigit()
-        or connection[3] not in ("22", str(SSH_PORT))
-    ):
-        raise ManagementError("activation_requires_vpn_ssh")
-    if confirm_port and connection[3] != str(SSH_PORT):
-        raise ManagementError("confirmation_requires_private_admin_port")
-
-
-def firewall_boundary() -> None:
+def firewall_boundary(*accepted: frozenset) -> frozenset:
+    """Return which exact rule set is enforced; anything else is refused."""
+    accepted = accepted or (FINAL_RULES,)
     status = run(["ufw", "status", "verbose"])
     if "Status: active\n" not in status + "\n" or (
         "Default: deny (incoming), allow (outgoing), disabled (routed)" not in status
     ):
-        raise ManagementError("management_firewall_not_enforcing")
-    allowed = {
-        ("ufw", "allow", "22/tcp"),
-        ("ufw", "allow", "80/tcp"),
-        ("ufw", "allow", "443/tcp"),
-        ("ufw", "allow", str(PORT) + "/udp"),
-        (
-            "ufw",
-            "allow",
-            "in",
-            "on",
-            INTERFACE,
-            "to",
-            SERVER,
-            "port",
-            str(SSH_PORT),
-            "proto",
-            "tcp",
-        ),
-    }
+        raise ManagementError("administration_firewall_not_enforcing")
+    known = frozenset().union(*accepted)
     present = set()
     for row in run(["ufw", "show", "added"]).splitlines():
         if not row.startswith("ufw "):
@@ -199,22 +137,21 @@ def firewall_boundary() -> None:
         fields = shlex.split(row)
         if "comment" in fields:
             fields = fields[: fields.index("comment")]
-        rule = tuple(fields)
-        if rule not in allowed:
-            raise ManagementError("unexpected_management_firewall_rule")
-        present.add(rule)
-    if present != allowed:
-        raise ManagementError("management_firewall_rule_missing")
-    ipv6_firewall_boundary(status)
-    validate_config(read_private(CONFIG))
+        if tuple(fields) not in known:
+            raise ManagementError("unexpected_administration_firewall_rule")
+        present.add(tuple(fields))
+    matched = next((rules for rules in accepted if present == rules), None)
+    if matched is None:
+        raise ManagementError("administration_firewall_rule_missing")
+    ipv6_firewall_boundary(status, ipv6_ports(matched))
+    return matched
 
 
-def ipv6_firewall_boundary(status: str) -> None:
+def ipv6_firewall_boundary(status: str, required: set[str]) -> None:
     content = runtime_profile.root_file(Path("/etc/default/ufw"), limit=65536).decode()
     settings = [row.strip() for row in content.splitlines() if row.strip().startswith("IPV6=")]
     if settings not in (["IPV6=yes"], ['IPV6="yes"']):
-        raise ManagementError("management_ipv6_firewall_disabled")
-    required = {"22/tcp", "80/tcp", "443/tcp", f"{PORT}/udp"}
+        raise ManagementError("administration_ipv6_firewall_disabled")
     observed = set()
     for row in status.splitlines():
         if "(v6)" not in row:
@@ -224,10 +161,10 @@ def ipv6_firewall_boundary(status: str) -> None:
             row.strip(),
         )
         if match is None or match[1] not in required:
-            raise ManagementError("unexpected_management_ipv6_rule")
+            raise ManagementError("unexpected_administration_ipv6_rule")
         observed.add(match[1])
     if observed != required:
-        raise ManagementError("management_ipv6_rule_missing")
+        raise ManagementError("administration_ipv6_rule_missing")
     expected = {
         ("-A", "ufw6-user-input", "-p", protocol, "-m", protocol, "--dport", port, "-j", "ACCEPT")
         for port, protocol in (entry.split("/") for entry in required)
@@ -245,49 +182,66 @@ def ipv6_firewall_boundary(status: str) -> None:
                 or fields[index - 2 : index] != ["-m", "comment"]
                 or index + 1 >= len(fields)
             ):
-                raise ManagementError("unexpected_management_ipv6_chain")
+                raise ManagementError("unexpected_administration_ipv6_chain")
             fields = fields[: index - 2] + fields[index + 2 :]
         if tuple(fields) not in expected:
-            raise ManagementError("unexpected_management_ipv6_chain")
+            raise ManagementError("unexpected_administration_ipv6_chain")
         actual.add(tuple(fields))
     if actual != expected:
-        raise ManagementError("management_ipv6_chain_missing")
+        raise ManagementError("administration_ipv6_chain_missing")
 
 
 def effective_policy() -> None:
-    contexts = [
-        ("root", "203.0.113.1", PUBLIC_IPV4, 22, ("root",)),
-        ("root", "2001:db8::1", PUBLIC_IPV6, 22, ("root",)),
-        ("root", CLIENT, SERVER, SSH_PORT, ()),
-        ("sudo-deploy", "203.0.113.1", PUBLIC_IPV4, 22, ("root",)),
-    ]
-    required = {
-        "pubkeyauthentication": "yes",
-        "passwordauthentication": "no",
-        "kbdinteractiveauthentication": "no",
-        "authenticationmethods": "publickey",
-        "permitrootlogin": "without-password",
-    }
-    for user, address, local, port, denied in contexts:
+    contexts = (
+        ("root", "203.0.113.1", PUBLIC_IPV4),
+        ("root", "2001:db8::1", PUBLIC_IPV6),
+        ("sudo-deploy", "203.0.113.1", PUBLIC_IPV4),
+    )
+    for user, address, local in contexts:
         output = run(
             [
                 "/usr/sbin/sshd",
                 "-T",
                 "-C",
-                f"user={user},addr={address},host=management-check,laddr={local},lport={port}",
+                f"user={user},addr={address},host=administration-check,"
+                f"laddr={local},lport={ADMIN_PORT}",
             ]
         )
         try:
-            validate_ssh_users(output, allowed=(f"root@{CLIENT}/32", "sudo-deploy"), denied=denied)
-            for name, value in required.items():
-                if [line for line in output.splitlines() if line.startswith(name + " ")] != [
-                    name + " " + value
-                ]:
+            validate_ssh_users(output, allowed=("root", "sudo-deploy"))
+            lines = output.splitlines()
+            for name, value in REQUIRED_SETTINGS.items():
+                if [line for line in lines if line.startswith(name + " ")] != [f"{name} {value}"]:
                     raise ManagementError("public_key_policy_not_enforcing")
+            if [line for line in lines if line.startswith("port ")] != [f"port {ADMIN_PORT}"]:
+                raise ManagementError("unexpected_ssh_ports")
         except ManagementError:
-            raise ManagementError("management_ssh_policy_not_enforcing") from None
-    if not run(["ss", "-H", "-ltn", f"sport = :{SSH_PORT}"]):
-        raise ManagementError("private_admin_port_not_listening")
+            raise ManagementError("administration_ssh_policy_not_enforcing") from None
+    if not run(["ss", "-H", "-ltn", f"sport = :{ADMIN_PORT}"]):
+        raise ManagementError("administration_port_not_listening")
+    for port in (22, LEGACY_SSH_PORT):
+        if run(["ss", "-H", "-ltn", f"sport = :{port}"]):
+            raise ManagementError("legacy_ssh_port_still_listening")
+
+
+def session() -> tuple[str, str]:
+    connection = os.environ.get("SSH_CONNECTION", "").split()
+    if len(connection) != 4 or not connection[1].isdigit() or not connection[3].isdigit():
+        raise ManagementError("ssh_session_required")
+    return connection[2], connection[3]
+
+
+def management_session() -> None:
+    """Activation may start from the retired path or from the new administration port."""
+    local, port = session()
+    if (local, port) != (LEGACY_SERVER, str(LEGACY_SSH_PORT)) and port != str(ADMIN_PORT):
+        raise ManagementError("activation_requires_management_session")
+
+
+def public_admin_session() -> None:
+    local, port = session()
+    if port != str(ADMIN_PORT) or local not in (PUBLIC_IPV4, PUBLIC_IPV6):
+        raise ManagementError("public_administration_session_required")
 
 
 @contextmanager
@@ -325,11 +279,11 @@ def sync_state() -> None:
 
 def stable_source(source: Path) -> Path:
     source = source.resolve(strict=True)
-    if source != STATE / "source/production_management_vpn.py":
+    if source != STATE / "source/production_admin_ssh.py":
         raise ManagementError("unexpected_rollback_source")
     directory(source.parent)
     for module, name in (
-        (None, "production_management_vpn.py"),
+        (None, "production_admin_ssh.py"),
         (common, "management_vpn.py"),
         (runtime_profile, "runtime_profile.py"),
     ):
@@ -380,10 +334,23 @@ def rollback() -> bool:
         return rollback_locked()
 
 
+def prepare() -> dict:
+    """Open the administration port next to the existing path; SSH is not changed yet."""
+    firewall_boundary(TRANSITION_RULES - {ADMIN_RULE}, TRANSITION_RULES, FINAL_RULES)
+    run(["ufw", "allow", f"{ADMIN_PORT}/tcp", "comment", "SUDO production administration SSH"])
+    matched = firewall_boundary(TRANSITION_RULES, FINAL_RULES)
+    return {
+        "profile": PROFILE,
+        "admin_port": ADMIN_PORT,
+        "firewall": "final" if matched == FINAL_RULES else "transition",
+        "ssh_changed": False,
+    }
+
+
 def activate(source: Path, commit: str) -> dict:
     with transaction_lock():
-        recent_peer()
-        firewall_boundary()
+        management_session()
+        firewall_boundary(TRANSITION_RULES, FINAL_RULES)
         if (
             run(["systemctl", "show", "ssh.socket", "--property=ActiveState", "--value"])
             != "inactive"
@@ -393,16 +360,10 @@ def activate(source: Path, commit: str) -> dict:
         if (STATE / "pending").exists() or (STATE / "pending").is_symlink():
             raise ManagementError("management_transaction_pending")
         policy = ssh_policy()
-        if SSH_POLICY.exists() or SSH_POLICY.is_symlink():
-            existing = read_private(SSH_POLICY)
-            if existing != policy:
-                raise ManagementError("unexpected_existing_ssh_policy")
-            write(STATE / "previous-ssh-policy", existing, 0o600)
-        else:
-            effective = run(["/usr/sbin/sshd", "-T"]).splitlines()
-            if any(line.startswith(("allowusers ", "denyusers ")) for line in effective):
-                raise ManagementError("existing_ssh_user_policy")
-            (STATE / "previous-ssh-policy").unlink(missing_ok=True)
+        existing = read_private(SSH_POLICY)
+        if existing not in (LEGACY_POLICY, policy):
+            raise ManagementError("unexpected_existing_ssh_policy")
+        write(STATE / "previous-ssh-policy", existing, 0o600)
         pending = {
             "profile": PROFILE,
             "commit": commit,
@@ -417,7 +378,7 @@ def activate(source: Path, commit: str) -> dict:
                     "systemd-run",
                     "--unit=" + ROLLBACK_UNIT,
                     "--collect",
-                    "--on-active=300s",
+                    f"--on-active={ROLLBACK_SECONDS}s",
                     "--timer-property=AccuracySec=1s",
                     "/usr/bin/python3",
                     "-B",
@@ -436,35 +397,31 @@ def activate(source: Path, commit: str) -> dict:
             raise
         return {
             "profile": PROFILE,
-            "management_source": CLIENT,
-            "ssh_restricted": True,
+            "admin_port": ADMIN_PORT,
             "confirmation_required": True,
-            "rollback_seconds": 300,
+            "rollback_seconds": ROLLBACK_SECONDS,
             "nonce": pending["nonce"],
         }
 
 
-def public_boundary_proof(proof: dict, pending: dict) -> None:
-    expected = {
-        "nonce",
-        "observed_at",
-        "origin",
-        "public_root_key_auth_denied",
-        "public_admin_port_closed",
-        "origin_ipv6",
-        "public_ipv6_root_key_auth_denied",
-        "public_ipv6_admin_port_closed",
-    }
+def boundary_proof(proof: dict, pending: dict) -> None:
     if (
         not isinstance(proof, dict)
-        or set(proof) != expected
+        or set(proof) != PROOF_FIELDS
         or proof["nonce"] != pending["nonce"]
         or proof["origin"] != PUBLIC_IPV4
         or proof["origin_ipv6"] != PUBLIC_IPV6
-        or proof["public_root_key_auth_denied"] is not True
-        or proof["public_admin_port_closed"] is not True
-        or proof["public_ipv6_root_key_auth_denied"] is not True
-        or proof["public_ipv6_admin_port_closed"] is not True
+        or not isinstance(proof["observer"], str)
+        or not 1 <= len(proof["observer"]) <= 64
+        or any(
+            proof[name] is not True
+            for name in (
+                "admin_port_publickey_only",
+                "ipv6_admin_port_publickey_only",
+                "legacy_port_closed",
+                "ipv6_legacy_port_closed",
+            )
+        )
         or type(proof["observed_at"]) not in (int, float)
         or not math.isfinite(proof["observed_at"])
         or not pending["started"] <= proof["observed_at"] <= time.time()
@@ -475,14 +432,14 @@ def public_boundary_proof(proof: dict, pending: dict) -> None:
 
 def confirm(proof: dict) -> dict:
     with transaction_lock():
-        recent_peer(confirm_port=True)
+        public_admin_session()
         pending = journal()
         if ssh_session_started() <= pending["started"]:
-            raise ManagementError("fresh_private_admin_session_required")
-        public_boundary_proof(proof, pending)
+            raise ManagementError("fresh_administration_session_required")
+        boundary_proof(proof, pending)
         if read_private(SSH_POLICY) != ssh_policy():
             raise ManagementError("management_policy_changed")
-        firewall_boundary()
+        firewall_boundary(TRANSITION_RULES, FINAL_RULES)
         effective_policy()
         try:
             pending["external_boundary"] = proof
@@ -513,21 +470,49 @@ def confirm(proof: dict) -> dict:
                 "cleanup_pending": True,
                 "reason": "confirmation_cleanup_unverified",
             }
-        return {"profile": PROFILE, "ssh_restricted": True, "confirmed": True}
+        return {"profile": PROFILE, "admin_port": ADMIN_PORT, "confirmed": True}
+
+
+def retire(commit: str) -> dict:
+    """Remove the WireGuard path and port 22 only after the new access was confirmed."""
+    with transaction_lock():
+        public_admin_session()
+        if (STATE / "pending").exists() or (STATE / "pending").is_symlink():
+            raise ManagementError("management_transaction_pending")
+        confirmed = runtime_profile.unique_json(read_private(STATE / "confirmed"))
+        if not isinstance(confirmed, dict) or confirmed.get("profile") != PROFILE:
+            raise ManagementError("administration_confirmation_required")
+        if read_private(SSH_POLICY) != ssh_policy():
+            raise ManagementError("administration_confirmation_required")
+        effective_policy()
+        present = firewall_boundary(TRANSITION_RULES, FINAL_RULES)
+        for rule in sorted(LEGACY_RULES & present):
+            run(["ufw", "--force", "delete", *rule[1:]])
+        run(["systemctl", "disable", "--now", f"wg-quick@{LEGACY_INTERFACE}.service"])
+        if LEGACY_CONFIG.exists() or LEGACY_CONFIG.is_symlink():
+            write(STATE / "retired-wg-sudo-prod.conf", read_private(LEGACY_CONFIG), 0o600)
+            LEGACY_CONFIG.unlink()
+        sync_state()
+        firewall_boundary(FINAL_RULES)
+        if Path("/sys/class/net", LEGACY_INTERFACE).exists():
+            raise ManagementError("legacy_interface_still_present")
+        effective_policy()
+        return {"profile": PROFILE, "retired": LEGACY_INTERFACE, "commit": commit}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=("prepare", "activate", "confirm", "rollback"))
+    parser.add_argument(
+        "operation", choices=("prepare", "activate", "confirm", "retire", "rollback")
+    )
     parser.add_argument("--commit", required=True)
-    parser.add_argument("--client-public-key")
     args = parser.parse_args()
     try:
         if not re.fullmatch(r"[0-9a-f]{40}", args.commit):
             raise ManagementError("full_commit_required")
         target(rollback=args.operation == "rollback")
         if args.operation == "prepare":
-            result = prepare(args.client_public_key or "")
+            result = prepare()
         elif args.operation == "activate":
             result = activate(Path(__file__), args.commit)
         elif args.operation == "confirm":
@@ -537,6 +522,8 @@ def main() -> int:
             if len(encoded) > 4096:
                 raise ManagementError("external_boundary_proof_too_large")
             result = confirm(runtime_profile.unique_json(encoded))
+        elif args.operation == "retire":
+            result = retire(args.commit)
         else:
             result = {"rolled_back": rollback()}
         print(json.dumps({"operation": args.operation, "result": "passed", **result}))

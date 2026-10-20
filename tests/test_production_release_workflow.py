@@ -25,6 +25,7 @@ def test_production_dispatch_never_publishes_or_retargets_development():
     assert "secrets.PROD_DEPLOY_SSH_KEY" in source
     assert "secrets.PROD_SSH_KNOWN_HOSTS" in source
     assert "sudo-deploy@89.23.82.43" in source
+    assert "ssh -p 53808 -o HostKeyAlias=89.23.82.43 " in source
     assert "45.77.174.139" not in source and "secrets.DEV_" not in source
     assert "needs: [source, build]" in source
     assert "uses: ./.github/workflows/ci.yml" in source

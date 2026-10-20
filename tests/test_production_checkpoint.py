@@ -1,6 +1,5 @@
 """Production-only checkpoint identity, bounded archives and real cryptographic negatives."""
 
-import base64
 from contextlib import contextmanager
 from copy import deepcopy
 import importlib.util
@@ -70,10 +69,11 @@ def contents(tmp_path):
         "origin": "89.23.82.43",
         "origin_ipv6": "2a0f:1cc6:bab1::43",
         "observed_at": 101,
-        "public_root_key_auth_denied": True,
-        "public_admin_port_closed": True,
-        "public_ipv6_root_key_auth_denied": True,
-        "public_ipv6_admin_port_closed": True,
+        "observer": "status-host",
+        "admin_port_publickey_only": True,
+        "ipv6_admin_port_publickey_only": True,
+        "legacy_port_closed": True,
+        "ipv6_legacy_port_closed": True,
     }
     evidence = {
         "profile": "production",
@@ -95,10 +95,7 @@ def contents(tmp_path):
         "operator-auth": b"kevin:$2y$12$" + b"A" * 53 + b"\n",
         "grafana-admin-password": b"fixture-admin-password-long",
         "grafana-secret-key": b"fixture-secret-key-long",
-        "management-wireguard": deps.production_management_vpn.server_config(
-            base64.b64encode(b"A" * 32).decode(), base64.b64encode(b"B" * 32).decode()
-        ).encode(),
-        "management-ssh": deps.production_management_vpn.ssh_policy().encode(),
+        "management-ssh": deps.production_admin_ssh.ssh_policy().encode(),
         "ssh-main": b"Include /etc/ssh/sshd_config.d/*.conf\nPermitRootLogin yes\n",
         "management-confirmed.json": json.dumps(
             {
@@ -147,7 +144,7 @@ def test_roundtrip_keeps_production_identity_and_private_entries(archive_file, c
     assert manifest["profile"] == "production"
     assert manifest["source_commit"] == SOURCE_COMMIT
     assert manifest["schema_version"] == 5
-    assert len(found) == 18
+    assert len(found) == 17
     assert set(found) == checkpoint.NAMES
 
 
@@ -157,25 +154,21 @@ def test_roundtrip_keeps_production_identity_and_private_entries(archive_file, c
         ("app.env", b"production", b"development"),
         ("app.env", b"https://sudo.kevin.moe", b"https://dev.sudo.kevin.moe"),
         ("iso.toml", b"53687091200", b"0"),
-        ("management-wireguard", b"10.204.44.1", b"10.204.43.1"),
-        ("management-wireguard", b"51844", b"51843"),
         ("management-ssh", b"PasswordAuthentication no", b"PasswordAuthentication yes"),
         ("operator-auth", b"$12$", b"$05$"),
         ("storage-state.json", b'"committed"', b'"rolled_back"'),
         ("platform-state.json", b'"configured"', b'"prepared"'),
         (
             "management-confirmed.json",
-            b'"public_ipv6_admin_port_closed": true',
-            b'"public_ipv6_admin_port_closed": false',
+            b'"ipv6_legacy_port_closed": true',
+            b'"ipv6_legacy_port_closed": false',
         ),
     ],
 )
 def test_export_rejects_dev_or_changed_production_policy(contents, filename, old, new):
     assert old in contents[filename]
     contents[filename] = contents[filename].replace(old, new)
-    with pytest.raises(
-        (checkpoint.CheckpointError, deps.production_management_vpn.ManagementError)
-    ):
+    with pytest.raises((checkpoint.CheckpointError, deps.production_admin_ssh.ManagementError)):
         checkpoint.archive(contents, COMMIT)
 
 
@@ -302,7 +295,7 @@ def test_lock_order_includes_shared_migration_before_management():
                 else pytest.fail("wrong management inode")
             ),
         ),
-        production_management_vpn=SimpleNamespace(STATE=Path("management-state")),
+        production_admin_ssh=SimpleNamespace(STATE=Path("management-state")),
     )
     with checkpoint.checkpoint_locks(fake):
         events.append("body")
@@ -589,7 +582,7 @@ def test_busy_management_lock_releases_all_earlier_locks(tmp_path, monkeypatch):
         production_storage=SimpleNamespace(
             migration_lock=earlier, shared_lock=deps.production_storage.shared_lock
         ),
-        production_management_vpn=SimpleNamespace(STATE=tmp_path),
+        production_admin_ssh=SimpleNamespace(STATE=tmp_path),
     )
     monkeypatch.setattr(deps.production_storage, "ROOT_UID", os.getuid())
     monkeypatch.setattr(deps.production_storage, "directory", lambda *a, **kw: None)
