@@ -281,9 +281,12 @@ async function setUp(id: string) {
     </div>
     <div class="ticker" aria-hidden="true">
       <div class="ticker-track">
-        <span v-for="copy in 2" :key="copy"
-          >Ubuntu ✦ Debian ✦ On-demand APT cache ✦ Signed ISO images ✦ HTTPS ✦ Observed, not assumed
-          ✦&nbsp;</span
+        <!-- Two identical groups: moving by exactly one group keeps the loop seamless. -->
+        <span v-for="group in 2" :key="group" class="ticker-group"
+          ><span v-for="phrase in 4" :key="phrase"
+            >Ubuntu ✦ Debian ✦ On-demand APT cache ✦ Signed ISO images ✦ HTTPS ✦ Observed, not
+            assumed ✦&nbsp;</span
+          ></span
         >
       </div>
     </div>
