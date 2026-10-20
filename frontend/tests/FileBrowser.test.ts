@@ -89,11 +89,7 @@ describe('directory browsing', () => {
         '1.2K',
       )
       expect(wrapper.text()).toContain('does not mean they are already stored locally')
-      expect(
-        wrapper
-          .get('[aria-label="Directory entries, scroll horizontally on small screens"]')
-          .attributes('tabindex'),
-      ).toBe('0')
+      expect(wrapper.get('[aria-label="Directory entries"]').attributes('tabindex')).toBe('0')
       expect(wrapper.get('[aria-current="page"]').text()).toBe('debian')
       expect(
         wrapper.findAll('button').every((button) => button.attributes('disabled') !== undefined),
@@ -270,6 +266,82 @@ describe('directory browsing', () => {
       wrapper.unmount()
     }
     expect(fetch.mock.calls[1][1].signal.aborted).toBe(true)
+  })
+
+  it('filters only the loaded page without another request', async () => {
+    const data = listing()
+    data.entries = Array.from({ length: 12 }, (_, index) => ({
+      name: `package-${index}.deb`,
+      type: 'file' as const,
+      href: `/debian/package-${index}.deb`,
+      size_bytes: 1024,
+      size_label: null,
+      modified_label: null,
+    }))
+    data.total = 12
+    const fetch = vi.fn(() => response(data))
+    vi.stubGlobal('fetch', fetch)
+    const wrapper = mount(FileBrowser, { props: { path: '/debian/' } })
+    try {
+      await flushPromises()
+      await wrapper.get('#directory-filter').setValue('package-1')
+      expect(wrapper.findAll('tbody th a').map((link) => link.text())).toEqual([
+        'Parent directory',
+        'package-1.deb (file)',
+        'package-10.deb (file)',
+        'package-11.deb (file)',
+      ])
+      expect(wrapper.text()).toContain('3 of 12 entries on this page match.')
+      expect(wrapper.text()).toContain('1–12 of 12 entries')
+      await wrapper.get('#directory-filter').setValue('missing')
+      expect(wrapper.text()).toContain('No entries on this page match the filter.')
+      expect(fetch).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('presents root repositories as described entry points', async () => {
+    const root: BrowseDocument = {
+      ...listing(),
+      path: '/',
+      parent: null,
+      kind: 'root',
+      entries: [
+        {
+          name: 'iso',
+          type: 'directory',
+          href: '/iso/',
+          size_bytes: null,
+          size_label: null,
+          modified_label: null,
+        },
+        {
+          name: 'debian',
+          type: 'directory',
+          href: '/debian/',
+          size_bytes: null,
+          size_label: null,
+          modified_label: null,
+        },
+      ],
+      total: 2,
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => response(root)),
+    )
+    const wrapper = mount(FileBrowser, { props: { path: '/' } })
+    try {
+      await flushPromises()
+      const cards = wrapper.findAll('a.directory-card')
+      expect(cards.map((card) => card.attributes('href'))).toEqual(['/debian/', '/iso/'])
+      expect(cards[0].text()).toContain('Debian archive · cached on demand')
+      expect(cards[1].text()).toContain('Verified installation images')
+      expect(wrapper.find('table').exists()).toBe(false)
+    } finally {
+      wrapper.unmount()
+    }
   })
 
   it.each([

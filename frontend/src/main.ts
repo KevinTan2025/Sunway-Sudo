@@ -7,6 +7,7 @@ import './styles/base.css'
 import './styles/components.css'
 import './styles/layout.css'
 import './styles/overview.css'
+import './styles/files.css'
 import App from './App.vue'
 import { applyTheme, readTheme } from './theme'
 
