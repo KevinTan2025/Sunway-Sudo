@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue'
+import DailyBarChart from './DailyBarChart.vue'
 import { parseHistory, type HistoryDocument, type NetworkDay } from './history'
 import { formatBytes, formatTime } from './status'
 
@@ -98,38 +99,43 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <section id="history" class="data-section traffic-history" aria-labelledby="history-title">
-    <div class="section-heading">
+  <section class="traffic-history card" aria-labelledby="history-title">
+    <div class="traffic-head">
       <div>
         <p class="eyebrow">Recorded traffic</p>
-        <h2 id="history-title">Traffic history</h2>
+        <h3 id="history-title">Traffic history</h3>
         <p>
           Daily aggregates retained across service restarts. Missing observations remain unknown,
           and future days are excluded.
         </p>
       </div>
+      <form class="history-controls" @submit.prevent="refresh">
+        <label class="field"
+          >Period<select v-model="period">
+            <option value="month">Month</option>
+            <option value="year">Year</option>
+          </select></label
+        >
+        <label class="field"
+          >Year (UTC)<input v-model.number="year" type="number" min="1970" max="2100" required
+        /></label>
+        <label v-if="period === 'month'" class="field"
+          >Month<select v-model.number="month">
+            <option v-for="value in 12" :key="value" :value="value">
+              {{ String(value).padStart(2, '0') }}
+            </option>
+          </select></label
+        >
+        <button type="submit" class="button button-primary" :disabled="loading">
+          {{ loading ? 'Loading…' : 'Show history' }}
+        </button>
+      </form>
     </div>
-    <form class="history-controls" @submit.prevent="refresh">
-      <label
-        >Period<select v-model="period">
-          <option value="month">Month</option>
-          <option value="year">Year</option>
-        </select></label
-      >
-      <label
-        >Year (UTC)<input v-model.number="year" type="number" min="1970" max="2100" required
-      /></label>
-      <label v-if="period === 'month'"
-        >Month<select v-model.number="month">
-          <option v-for="value in 12" :key="value" :value="value">
-            {{ String(value).padStart(2, '0') }}
-          </option>
-        </select></label
-      >
-      <button type="submit" :disabled="loading">{{ loading ? 'Loading…' : 'Show history' }}</button>
-    </form>
     <p v-if="error" class="notice notice-error" role="alert">{{ error }}</p>
-    <p v-else-if="loading" role="status" class="history-note">Fetching recorded traffic…</p>
+    <div v-else-if="loading" class="history-loading">
+      <p role="status" class="history-note">Fetching recorded traffic…</p>
+      <span class="skeleton history-skeleton" aria-hidden="true"></span>
+    </div>
     <template v-if="history && summary && network">
       <p class="history-note">
         <strong
@@ -187,6 +193,7 @@ onUnmounted(() => {
           </p>
         </article>
       </div>
+      <DailyBarChart :days="history.days" :range="range" />
       <p class="history-note" data-testid="network-coverage">
         <strong>Network coverage: {{ network.summary.coverage }}</strong
         ><br />
@@ -205,7 +212,7 @@ onUnmounted(() => {
         {{ formatTime(history.collector.last_collected_at) }} · Report generated:
         {{ formatTime(history.generated_at) }}
       </p>
-      <details class="history-days">
+      <details class="history-days disclosure">
         <summary>Daily records for {{ range }}</summary>
         <div
           class="table-wrap"
