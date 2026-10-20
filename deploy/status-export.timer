@@ -1,0 +1,12 @@
+# Managed by SUDO independent status.
+[Unit]
+Description=Schedule the daily SUDO status export
+
+[Timer]
+OnCalendar=*-*-* 00:10:00 UTC
+Persistent=true
+AccuracySec=1min
+Unit=status-export.service
+
+[Install]
+WantedBy=timers.target
