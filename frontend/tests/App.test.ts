@@ -151,7 +151,7 @@ describe('development dashboard API behavior', () => {
     wrapper = mount(App)
     await flushPromises()
     expect(wrapper.findAll('.service-row')[1].text()).toContain('Unknown')
-    expect(wrapper.find('#releases tbody tr').text()).not.toContain('Syncing')
+    expect(wrapper.find('#releases .release-card').text()).not.toContain('Syncing')
   })
   it.each(['/alerts/', '/alerts'])(
     'opens %s without fetching or polling the dashboard',
@@ -188,7 +188,7 @@ describe('development dashboard API behavior', () => {
     )
     wrapper = mount(App)
     await flushPromises()
-    const row = wrapper.get('#packages tbody tr')
+    const row = wrapper.get('#packages .package-card')
     expect(row.text()).toContain('Available')
     expect(row.text()).toContain('Retained archive')
     expect(row.text()).toContain('Official security updates ended 2026-08-31.')
@@ -311,6 +311,9 @@ describe('development dashboard API behavior', () => {
     expect(wrapper.text()).toContain('No verified download reported')
     expect(wrapper.find('a.download-link').exists()).toBe(false)
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.get('#releases .release-card .logo-tile img').attributes('src')).toContain(
+      'ubuntu-linux',
+    )
   })
   it('shows a recoverable initial API failure and no healthy-state claim', async () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error('Network unavailable'))
@@ -426,5 +429,51 @@ describe('development dashboard API behavior', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('This report is stale.')
     expect(wrapper.find('.live-label').text()).toBe('Report stale')
+  })
+
+  it('summarises reported states honestly in the header', async () => {
+    const data = {
+      ...snapshot(),
+      summary: { package_state: 'available', iso_state: 'UP_TO_DATE' },
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)),
+    )
+    wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.get('.header-status').text()).toBe('Operational')
+    expect(wrapper.get('.overall strong').text()).toBe('All services operational')
+    vi.setSystemTime('2026-10-02T06:05:00Z')
+    await vi.advanceTimersByTimeAsync(30_000)
+    expect(wrapper.get('.header-status').text()).toBe('Status unknown')
+    expect(wrapper.get('.overall strong').text()).toBe('Current status unknown')
+  })
+  it('opens the APT guide for a release chosen from its card', async () => {
+    const data = {
+      ...snapshot(),
+      environment: 'production',
+      packages: [
+        {
+          ...snapshot().packages[0],
+          id: 'debian-13-amd64',
+          name: 'Debian',
+          version: '13',
+          health: 'available',
+          base_url: 'https://sudo.kevin.moe/debian/',
+        },
+      ],
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)),
+    )
+    wrapper = mount(App, { attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('#packages .package-card button').trigger('click')
+    await flushPromises()
+    expect((wrapper.get('#apt-release').element as HTMLSelectElement).value).toBe('debian-13-amd64')
+    expect(wrapper.get('#apt-sources').element).toBeTruthy()
+    expect(document.activeElement?.id).toBe('apt-release')
   })
 })

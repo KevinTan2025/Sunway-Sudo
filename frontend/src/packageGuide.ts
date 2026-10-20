@@ -10,6 +10,10 @@ const releases: Record<string, { family: 'ubuntu' | 'debian'; suite: string }> =
   'debian-13-amd64': { family: 'debian', suite: 'trixie' },
 }
 
+export function releaseSuite(id: string): string | null {
+  return releases[id]?.suite ?? null
+}
+
 export function packageGuide(
   entry: PackageEntry | undefined,
   stale = false,

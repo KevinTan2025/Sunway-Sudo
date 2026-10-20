@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { alertCodeLabel, alertStateLabel, type AlertFilter } from './alerts'
+import AppIcon from './AppIcon.vue'
+import RelativeTime from './RelativeTime.vue'
+import { alertCodeLabel, alertStateLabel, type AlertFilter, type OperationalAlert } from './alerts'
 import { formatTime } from './status'
 import { useAlerts } from './useAlerts'
 
@@ -29,11 +31,35 @@ const total = computed(() =>
 )
 const count = (value: AlertFilter) =>
   value === 'all' ? total.value : (report.value?.counts[value] ?? null)
+const severityIcon = (alert: OperationalAlert) =>
+  alert.severity === 'critical' ? 'octagon' : alert.severity === 'warning' ? 'warning' : 'info'
+// The summary repeats the server's counts; an empty record is not a health claim.
+const summary = computed(() => {
+  const counts = report.value?.counts
+  if (!counts || stale.value || error.value) return null
+  if (counts.open)
+    return {
+      tone: 'warning',
+      icon: 'warning' as const,
+      title: `${counts.open} recorded ${counts.open === 1 ? 'condition needs' : 'conditions need'} attention`,
+    }
+  if (counts.acknowledged)
+    return {
+      tone: 'active',
+      icon: 'clock' as const,
+      title: `${counts.acknowledged} acknowledged ${counts.acknowledged === 1 ? 'condition is' : 'conditions are'} awaiting observed recovery`,
+    }
+  return {
+    tone: 'good',
+    icon: 'circleCheck' as const,
+    title: 'No open or acknowledged alerts are recorded',
+  }
+})
 </script>
 
 <template>
-  <section id="alerts" class="data-section alert-center" aria-labelledby="alerts-title">
-    <div class="section-heading">
+  <section id="alerts" class="alert-center" aria-labelledby="alerts-title">
+    <div class="alerts-head">
       <div>
         <p class="eyebrow">{{ canAcknowledge ? 'Operator access' : 'Service conditions' }}</p>
         <h1 id="alerts-title">Alert center</h1>
@@ -43,15 +69,25 @@ const count = (value: AlertFilter) =>
         </p>
       </div>
       <button class="refresh-button" :disabled="loading || acknowledging !== null" @click="refresh">
-        <span aria-hidden="true">↻</span>{{ loading ? 'Refreshing alerts…' : 'Refresh alerts' }}
+        <AppIcon name="refresh" />{{ loading ? 'Refreshing alerts…' : 'Refresh alerts' }}
       </button>
     </div>
+    <div v-if="summary" class="alert-summary" :class="`summary-${summary.tone}`">
+      <span class="alert-summary-icon" aria-hidden="true"><AppIcon :name="summary.icon" /></span>
+      <div>
+        <strong>{{ summary.title }}</strong>
+        <span
+          >{{ report?.counts.resolved ?? 0 }} resolved in the record · Report generated
+          <RelativeTime :value="report?.generated_at"
+        /></span>
+      </div>
+    </div>
     <p v-if="!canAcknowledge" class="alert-internal-note">
-      Read-only view. <a href="/operator/alerts/">Operator sign-in</a> is required to acknowledge
-      alerts.
+      <AppIcon name="lock" />Read-only view. <a href="/operator/alerts/">Operator sign-in</a> is
+      required to acknowledge alerts.
     </p>
     <div class="alert-center-toolbar">
-      <div class="alert-filters" role="group" aria-label="Filter alerts by lifecycle">
+      <div class="alert-filters segmented" role="group" aria-label="Filter alerts by lifecycle">
         <button
           v-for="item in filters"
           :key="item"
@@ -62,7 +98,7 @@ const count = (value: AlertFilter) =>
           {{ alertStateLabel[item] }} <span class="alert-count">{{ count(item) ?? '—' }}</span>
         </button>
       </div>
-      <span class="alert-internal-note"
+      <span class="alert-toolbar-note"
         >Recorded conditions · External notifications are not enabled</span
       >
     </div>
@@ -92,27 +128,41 @@ const count = (value: AlertFilter) =>
       <p>{{ actionError }}</p>
       <button class="text-button" :disabled="loading" @click="refresh">Refresh alert state</button>
     </div>
-    <p v-if="actionMessage" class="alert-action-message" role="status">{{ actionMessage }}</p>
-    <p v-if="loading && !report" class="alert-empty" role="status">Loading alert records…</p>
-    <p v-else-if="!report" class="alert-empty">
+    <p v-if="actionMessage" class="alert-action-message" role="status">
+      <AppIcon name="check" />{{ actionMessage }}
+    </p>
+    <div v-if="loading && !report" class="alert-loading">
+      <p class="alert-empty" role="status">Loading alert records…</p>
+      <div v-for="index in 3" :key="index" class="card skeleton-card" aria-hidden="true">
+        <span class="skeleton skeleton-title"></span><span class="skeleton"></span
+        ><span class="skeleton skeleton-short"></span>
+      </div>
+    </div>
+    <p v-else-if="!report" class="alert-empty card">
       No alert report is available. This does not confirm that services are healthy.
     </p>
     <div v-else :class="{ 'stale-data': stale }" :aria-busy="loading" class="alert-records">
-      <p v-if="!report.alerts.length" class="alert-empty">
-        {{
-          shownFilter === 'all'
-            ? 'No alerts have been recorded.'
-            : `No ${alertStateLabel[shownFilter].toLowerCase()} alerts were returned.`
-        }}
-        An empty list does not confirm the health of checks that are not configured.
-      </p>
+      <div v-if="!report.alerts.length" class="alert-empty card">
+        <AppIcon name="circleCheck" />
+        <p>
+          {{
+            shownFilter === 'all'
+              ? 'No alerts have been recorded.'
+              : `No ${alertStateLabel[shownFilter].toLowerCase()} alerts were returned.`
+          }}
+          An empty list does not confirm the health of checks that are not configured.
+        </p>
+      </div>
       <article
         v-for="alert in report.alerts"
         :key="alert.id"
-        class="alert-record"
-        :class="`alert-${alert.state}`"
+        class="alert-record card"
+        :class="[`alert-${alert.state}`, `severity-line-${alert.severity}`]"
         :aria-labelledby="`alert-${alert.id}-title`"
       >
+        <span class="alert-icon" :class="`severity-${alert.severity}`" aria-hidden="true"
+          ><AppIcon :name="severityIcon(alert)"
+        /></span>
         <div class="alert-record-main">
           <div class="alert-record-tags">
             <span class="alert-severity" :class="`severity-${alert.severity}`">{{
@@ -134,7 +184,7 @@ const count = (value: AlertFilter) =>
         <div class="alert-record-action">
           <button
             v-if="alert.state === 'open' && canAcknowledge"
-            class="acknowledge-button"
+            class="acknowledge-button button button-primary button-small"
             :disabled="stale || loading || acknowledging !== null"
             @click="acknowledge(alert)"
           >
@@ -142,27 +192,39 @@ const count = (value: AlertFilter) =>
           ><span v-else-if="alert.state === 'acknowledged'" class="alert-awaiting"
             >Acknowledged<br />Waiting for observed recovery</span
           ><span v-else-if="alert.state === 'resolved'" class="alert-recovered"
-            >Recovery recorded</span
+            ><AppIcon name="circleCheck" />Recovery recorded</span
           ><span v-else class="alert-awaiting">Awaiting operator attention</span>
         </div>
         <dl class="alert-history">
           <div>
             <dt>First seen</dt>
-            <dd>{{ formatTime(alert.first_seen) }}</dd>
+            <dd>
+              {{ formatTime(alert.first_seen) }}
+              <span><RelativeTime :value="alert.first_seen" /></span>
+            </dd>
           </div>
           <div>
             <dt>Last seen</dt>
-            <dd>{{ formatTime(alert.last_seen) }}</dd>
+            <dd>
+              {{ formatTime(alert.last_seen) }}
+              <span><RelativeTime :value="alert.last_seen" /></span>
+            </dd>
           </div>
-          <div v-if="alert.acknowledged_at">
+          <div v-if="alert.acknowledged_at" class="history-acknowledged">
             <dt>Acknowledged</dt>
-            <dd>{{ formatTime(alert.acknowledged_at) }}</dd>
+            <dd>
+              {{ formatTime(alert.acknowledged_at) }}
+              <span><RelativeTime :value="alert.acknowledged_at" /></span>
+            </dd>
           </div>
-          <div v-if="alert.resolved_at">
+          <div v-if="alert.resolved_at" class="history-resolved">
             <dt>Resolved</dt>
-            <dd>{{ formatTime(alert.resolved_at) }}</dd>
+            <dd>
+              {{ formatTime(alert.resolved_at) }}
+              <span><RelativeTime :value="alert.resolved_at" /></span>
+            </dd>
           </div>
-          <div>
+          <div class="history-count">
             <dt>Occurrences / reopened</dt>
             <dd>{{ alert.occurrences }} / {{ alert.reopened_count }}</dd>
           </div>

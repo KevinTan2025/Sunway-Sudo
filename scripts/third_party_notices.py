@@ -17,6 +17,7 @@ from pathlib import Path
 
 LIMIT = 1024 * 1024
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
+VENDORED = Path(__file__).resolve().parents[1] / "frontend" / "src" / "assets" / "vendor"
 
 
 def runtime_components(deploy: Path = DEPLOY) -> list[dict]:
@@ -435,6 +436,36 @@ def wheel_notices(wheels: Path) -> list[dict]:
     return result
 
 
+def vendored_notice(root: Path = VENDORED) -> str:
+    """Attribute files copied into the frontend source and keep their licence text."""
+    sections = [
+        "\nVendored frontend assets\n\n"
+        "These files are copied into the frontend source rather than installed as packages.\n"
+    ]
+    for manifest_path in sorted(root.glob("*/manifest.json")):
+        folder = manifest_path.parent
+        manifest = json.loads(bounded_text(manifest_path))
+        for name, digests in sorted(manifest["files"].items()):
+            path = (folder / name).resolve()
+            if not path.is_relative_to(folder.resolve()):
+                raise ValueError("Vendored asset path escapes its folder")
+            if sha256(path.read_bytes()).hexdigest() != digests["sha256"]:
+                raise ValueError(f"Vendored asset changed; review its source and licence: {name}")
+        sections.append(
+            f"\n{'=' * 72}\nasset: {manifest['name']}\n"
+            f"Source: {manifest['source']}\n"
+            f"Files: {', '.join(sorted(manifest['files']))}\n"
+            f"Declared license: {manifest['license']}\n"
+            f"Changes: {manifest['modification']}\n"
+            f"Trademarks: {manifest['trademarks']}\n"
+            f"\n--- {manifest['license_file']} ---\n"
+            f"{bounded_text(folder / manifest['license_file'])}"
+        )
+    if len(sections) == 1:
+        raise ValueError("Vendored asset inventory is empty")
+    return "".join(sections)
+
+
 def generate(
     inventory: Path, modules: Path, wheels: Path, output: Path, *, deploy: Path = DEPLOY
 ) -> None:
@@ -452,6 +483,7 @@ def generate(
         )
     ]
     sections.append(runtime_notice(deploy))
+    sections.append(vendored_notice())
     for entry in entries:
         sections.append(
             f"\n{'=' * 72}\n{entry['ecosystem']}: {entry['name']} {entry['version']}\n"
