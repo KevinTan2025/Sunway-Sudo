@@ -1,0 +1,27 @@
+# Managed by SUDO independent status.
+[Unit]
+Description=Export the previous UTC day of SUDO status observations
+
+[Service]
+Type=oneshot
+User=sudo-status
+Group=sudo-status
+WorkingDirectory=/opt/sudo-status
+ExecStart=/usr/bin/python3 -s -B -m sudo_status --db /var/lib/sudo-status/status.sqlite3 export --previous-day --out /var/lib/sudo-status/exports
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sudo-status
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+MemoryMax=256M

@@ -1,0 +1,44 @@
+# Managed by SUDO independent status.
+[Unit]
+Description=SUDO independent 60-second status collector
+After=network-online.target time-sync.target
+Wants=network-online.target time-sync.target
+
+[Service]
+Type=simple
+User=sudo-status
+Group=sudo-status
+WorkingDirectory=/opt/sudo-status
+EnvironmentFile=-/etc/sudo-status/notify.env
+ExecStart=/usr/bin/python3 -s -B -m sudo_status --db /var/lib/sudo-status/status.sqlite3 run --public /var/lib/sudo-status/public --lock /run/sudo-status/collector.lock
+Restart=always
+RestartSec=5s
+TimeoutStopSec=90s
+StateDirectory=sudo-status
+StateDirectoryMode=0755
+RuntimeDirectory=sudo-status
+RuntimeDirectoryMode=0750
+UMask=0022
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sudo-status
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+RestrictSUIDSGID=true
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+MemoryMax=192M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

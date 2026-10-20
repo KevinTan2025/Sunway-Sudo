@@ -395,6 +395,11 @@ def test_public_reads_operator_auth_forged_headers_private_paths_and_iso_ranges(
         assert forwarded == []
         assert request("/api/v1/status", method="HEAD")[0] == 200
         assert request("/api/v1/browse?path=%2Fdebian%2F")[0] == 200
+        # The independent status collector reads application readiness from outside.
+        status, _, body = request("/readyz")
+        assert status == 200 and json.loads(body) == {"path": "/readyz"}
+        assert request("/readyz", method="HEAD")[0] == 200
+        assert request("/readyz", method="POST", body="{}")[0] == 405
         assert request("/debian/dists/trixie/InRelease")[0] == 200
         assert request(iso)[2] == b"verified-fixture-payload"
         assert request(iso, method="HEAD")[2] == b""
@@ -408,6 +413,8 @@ def test_public_reads_operator_auth_forged_headers_private_paths_and_iso_ranges(
             "/acng-report.html",
             "/metrics",
             "/api/v1/unknown",
+            "/healthz",
+            "/readyz/extra",
             "/operator/private",
         ):
             assert request(path)[0] == 404
