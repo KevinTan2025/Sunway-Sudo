@@ -1,0 +1,195 @@
+:root {
+  --font-sans:
+    'Inter Variable', Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-display: 'M PLUS Rounded 1c', 'Inter Variable', ui-rounded, system-ui, sans-serif;
+  --font-mono:
+    'JetBrains Mono Variable', ui-monospace, 'Cascadia Code', SFMono-Regular, Consolas, monospace;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.9375rem;
+  --text-md: 1rem;
+  --text-lg: 1.125rem;
+  --text-xl: 1.375rem;
+  --text-2xl: clamp(1.75rem, 1.4rem + 1.4vw, 2.5rem);
+  --text-3xl: clamp(2.75rem, 1.9rem + 3.6vw, 4.6rem);
+
+  --radius-sm: 4px;
+  --radius: 6px;
+  --radius-lg: 8px;
+  --radius-full: 999px;
+  --border-width: 2px;
+
+  --space-page: clamp(16px, 4vw, 44px);
+  --content-width: 1180px;
+  --header-height: 66px;
+
+  color-scheme: light;
+  --bg: #fffdf7;
+  --bg-band: #f7f3e8;
+  --surface: #ffffff;
+  --surface-sunken: #f3efe4;
+  --ink: #1f2028;
+  --ink-soft: #3c3e49;
+  --ink-muted: #5b5e6b;
+  --line: #1f2028;
+  --line-soft: #ddd7c8;
+  --shadow-color: #1f2028;
+  --shadow-sm: 2px 2px 0 var(--shadow-color);
+  --shadow: 4px 4px 0 var(--shadow-color);
+  --shadow-lg: 6px 6px 0 var(--shadow-color);
+
+  --brand: #127369;
+  --brand-hover: #0c5c54;
+  --brand-soft: #d3efe9;
+  --on-brand: #ffffff;
+  --pink: #df3f76;
+  --pink-soft: #fde4ed;
+  --yellow: #fcd34d;
+  --yellow-soft: #fff5cc;
+  --sky: #2f9fcf;
+  --sky-soft: #dcf1fa;
+  --violet: #5e54c2;
+  --amber: #b26b00;
+  --focus: #df3f76;
+
+  --good-bg: #daf4e4;
+  --good-ink: #12603a;
+  --good-solid: #1f9d58;
+  --warning-bg: #fff1c2;
+  --warning-ink: #6e4a00;
+  --warning-solid: #e0a100;
+  --danger-bg: #ffe0e6;
+  --danger-ink: #9c1736;
+  --danger-solid: #d93a4f;
+  --active-bg: #dcf1fa;
+  --active-ink: #135a7c;
+  --active-solid: #2f9fcf;
+  --neutral-bg: #eeebe1;
+  --neutral-ink: #474955;
+  --neutral-solid: #8a8c97;
+
+  --ubuntu-tile: #e95420;
+  --debian-tile: #c70036;
+
+  --illo-sky: #d9f1ec;
+  --illo-ground: #efe6cf;
+  --illo-cloud: #ffffff;
+  --illo-sun: #fcd34d;
+  --illo-box: #f5c46b;
+  --illo-box-top: #fad995;
+  --illo-tape: #e3a94c;
+  --illo-disc: #eef1f6;
+  --illo-screen: #1f2028;
+  --illo-unit: #f3efe4;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    color-scheme: dark;
+    --bg: #15161c;
+    --bg-band: #1b1c24;
+    --surface: #20212a;
+    --surface-sunken: #191a21;
+    --ink: #f3efe4;
+    --ink-soft: #d8d4c8;
+    --ink-muted: #aaa79a;
+    --line: #d8d4c8;
+    --line-soft: #3a3b46;
+    --shadow-color: #050507;
+    --brand: #3cc4b1;
+    --brand-hover: #6dd8c8;
+    --brand-soft: #173b37;
+    --on-brand: #0b1f1c;
+    --pink: #ff6f9c;
+    --pink-soft: #3d2030;
+    --yellow: #fcd34d;
+    --yellow-soft: #3a3218;
+    --sky: #5cc4ee;
+    --sky-soft: #183444;
+    --violet: #a59bff;
+    --amber: #f2b247;
+    --focus: #ff6f9c;
+    --good-bg: #173a2a;
+    --good-ink: #8fe0b2;
+    --good-solid: #3ccf7f;
+    --warning-bg: #3a3014;
+    --warning-ink: #f6d173;
+    --warning-solid: #f2b93a;
+    --danger-bg: #431c25;
+    --danger-ink: #ffa6b4;
+    --danger-solid: #ff6b7f;
+    --active-bg: #163646;
+    --active-ink: #9ad8f4;
+    --active-solid: #5cc4ee;
+    --neutral-bg: #2a2b35;
+    --neutral-ink: #c9c6bb;
+    --neutral-solid: #8a8c97;
+    --ubuntu-tile: #f26a3b;
+    --debian-tile: #e8306a;
+    --illo-sky: #1c3a40;
+    --illo-ground: #2b2a2f;
+    --illo-cloud: #3a4a55;
+    --illo-sun: #f3efe4;
+    --illo-box: #c99a45;
+    --illo-box-top: #ddb466;
+    --illo-tape: #b58335;
+    --illo-disc: #c9d0db;
+    --illo-screen: #0b0c10;
+    --illo-unit: #2c2d37;
+  }
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #15161c;
+  --bg-band: #1b1c24;
+  --surface: #20212a;
+  --surface-sunken: #191a21;
+  --ink: #f3efe4;
+  --ink-soft: #d8d4c8;
+  --ink-muted: #aaa79a;
+  --line: #d8d4c8;
+  --line-soft: #3a3b46;
+  --shadow-color: #050507;
+  --brand: #3cc4b1;
+  --brand-hover: #6dd8c8;
+  --brand-soft: #173b37;
+  --on-brand: #0b1f1c;
+  --pink: #ff6f9c;
+  --pink-soft: #3d2030;
+  --yellow: #fcd34d;
+  --yellow-soft: #3a3218;
+  --sky: #5cc4ee;
+  --sky-soft: #183444;
+  --violet: #a59bff;
+  --amber: #f2b247;
+  --focus: #ff6f9c;
+  --good-bg: #173a2a;
+  --good-ink: #8fe0b2;
+  --good-solid: #3ccf7f;
+  --warning-bg: #3a3014;
+  --warning-ink: #f6d173;
+  --warning-solid: #f2b93a;
+  --danger-bg: #431c25;
+  --danger-ink: #ffa6b4;
+  --danger-solid: #ff6b7f;
+  --active-bg: #163646;
+  --active-ink: #9ad8f4;
+  --active-solid: #5cc4ee;
+  --neutral-bg: #2a2b35;
+  --neutral-ink: #c9c6bb;
+  --neutral-solid: #8a8c97;
+  --ubuntu-tile: #f26a3b;
+  --debian-tile: #e8306a;
+  --illo-sky: #1c3a40;
+  --illo-ground: #2b2a2f;
+  --illo-cloud: #3a4a55;
+  --illo-sun: #f3efe4;
+  --illo-box: #c99a45;
+  --illo-box-top: #ddb466;
+  --illo-tape: #b58335;
+  --illo-disc: #c9d0db;
+  --illo-screen: #0b0c10;
+  --illo-unit: #2c2d37;
+}

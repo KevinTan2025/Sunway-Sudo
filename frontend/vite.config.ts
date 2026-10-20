@@ -9,6 +9,8 @@ export default defineConfig(({ mode }) => {
   return {
     plugins: [vue()],
     build: {
+      // The production CSP only allows same-origin files, so never inline assets as data: URIs.
+      assetsInlineLimit: 0,
       rolldownOptions: {
         input: {
           overview: resolve(import.meta.dirname, 'index.html'),
