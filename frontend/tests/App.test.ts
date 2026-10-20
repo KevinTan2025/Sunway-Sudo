@@ -311,6 +311,9 @@ describe('development dashboard API behavior', () => {
     expect(wrapper.text()).toContain('No verified download reported')
     expect(wrapper.find('a.download-link').exists()).toBe(false)
     expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.get('#releases .release-card .logo-tile img').attributes('src')).toContain(
+      'ubuntu-linux',
+    )
   })
   it('shows a recoverable initial API failure and no healthy-state claim', async () => {
     const fetchMock = vi.fn().mockRejectedValue(new Error('Network unavailable'))

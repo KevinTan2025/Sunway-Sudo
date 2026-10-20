@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import AppIcon from './AppIcon.vue'
 import BrandMark from './BrandMark.vue'
+import DistroLogo from './DistroLogo.vue'
 
 defineProps<{ host: string }>()
 </script>
@@ -49,7 +50,9 @@ defineProps<{ host: string }>()
           <span>on demand · hourly check</span>
         </li>
         <li class="flow-node">
-          <span class="flow-icon"><AppIcon name="server" /></span>
+          <span class="flow-logos"
+            ><DistroLogo name="ubuntu" size="small" /><DistroLogo name="debian" size="small"
+          /></span>
           <strong>Official upstream</strong>
           <span>Ubuntu and Debian archives</span>
         </li>

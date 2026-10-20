@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
+import DistroLogo from './DistroLogo.vue'
 import {
   directoryHref,
   parentPath,
@@ -213,7 +214,9 @@ onUnmounted(() => {
           :key="entry.href"
           class="directory-card card card-interactive"
           :href="entry.href"
-          ><span class="directory-card-icon"
+          ><DistroLogo
+            v-if="/^(debian|ubuntu)(-security)?$/.test(entry.name)"
+            :name="entry.name" /><span v-else class="directory-card-icon"
             ><AppIcon :name="entry.name === 'iso' ? 'disc' : 'folder'" /></span
           ><span class="directory-card-text"
             ><strong>{{ entry.name }}/</strong

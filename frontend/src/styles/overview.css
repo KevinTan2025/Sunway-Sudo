@@ -688,52 +688,44 @@
   line-height: 1.65;
 }
 
-/* Shared distribution tiles */
-.distro-tile {
+/* Distribution logos: kept on a light tile so the official colours stay legible in both themes */
+.logo-tile {
   display: inline-grid;
   place-items: center;
-  width: 40px;
-  height: 40px;
+  width: 46px;
+  height: 46px;
   flex: none;
   border: var(--border-width) solid #1f2028;
   border-radius: var(--radius);
-  background: var(--brand);
-  color: #ffffff;
+  background: #ffffff;
+  color: #1f2028;
+  box-shadow: 2px 2px 0 #1f2028;
   font-family: var(--font-display);
-  font-size: 1.15rem;
   font-weight: 800;
 }
-.distro-small {
-  width: 32px;
-  height: 32px;
-  font-size: 0.95rem;
+.logo-tile img {
+  display: block;
+  width: 28px;
+  height: 28px;
+  object-fit: contain;
 }
-.distro-ubuntu {
-  background: var(--ubuntu-tile);
+.logo-small {
+  width: 34px;
+  height: 34px;
+  box-shadow: none;
 }
-.distro-debian {
-  background: var(--debian-tile);
-}
-.variant-tile {
-  display: inline-grid;
-  place-items: center;
-  width: 42px;
-  height: 42px;
-  flex: none;
-  border: var(--border-width) solid #1f2028;
-  border-radius: var(--radius);
-  background: var(--brand);
-  color: #ffffff;
-}
-.variant-tile.distro-ubuntu {
-  background: var(--ubuntu-tile);
-}
-.variant-tile.distro-debian {
-  background: var(--debian-tile);
-}
-.variant-tile svg {
+.logo-small img {
   width: 21px;
   height: 21px;
+}
+.flow-logos {
+  display: inline-flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.release-meta .chip svg {
+  width: 13px;
+  height: 13px;
 }
 
 /* ISO cards */
@@ -1615,7 +1607,8 @@
     row-gap: 2px;
     align-items: center;
   }
-  .flow-node .flow-icon {
+  .flow-node .flow-icon,
+  .flow-node .flow-logos {
     grid-row: span 2;
     margin: 0;
   }

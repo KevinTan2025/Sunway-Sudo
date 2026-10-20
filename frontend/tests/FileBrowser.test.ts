@@ -338,6 +338,8 @@ describe('directory browsing', () => {
       expect(cards.map((card) => card.attributes('href'))).toEqual(['/debian/', '/iso/'])
       expect(cards[0].text()).toContain('Debian archive · cached on demand')
       expect(cards[1].text()).toContain('Verified installation images')
+      expect(cards[0].get('.logo-tile img').attributes('src')).toContain('debian-linux')
+      expect(cards[1].find('.logo-tile').exists()).toBe(false)
       expect(wrapper.find('table').exists()).toBe(false)
     } finally {
       wrapper.unmount()

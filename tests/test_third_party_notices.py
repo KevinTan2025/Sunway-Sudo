@@ -65,6 +65,27 @@ def test_preserves_text_without_exporting_build_machine_paths(tmp_path):
     assert "does not assign a license" in text
     assert "THIRD_PARTY_NOTICES - deployment component register" in text
     assert "Role:" in text and "Source:" in text
+    assert "Vendored frontend assets" in text
+
+
+def test_vendored_assets_keep_their_source_licence_and_trademark_notice():
+    text = notices.vendored_notice()
+    assert "asset: Dashboard Icons: Debian and Ubuntu logos" in text
+    assert "github.com/homarr-labs/dashboard-icons/tree/" in text
+    assert "Files: debian-linux.svg, ubuntu-linux.svg" in text
+    assert "Apache License" in text and "Version 2.0, January 2004" in text
+    assert "registered trademark of Canonical Ltd." in text
+    assert "replaced by an equivalent fill attribute" in text
+
+
+def test_changed_or_missing_vendored_assets_need_review(tmp_path):
+    shutil.copytree(notices.VENDORED, tmp_path / "vendor")
+    asset = tmp_path / "vendor" / "dashboard-icons" / "ubuntu-linux.svg"
+    asset.write_text(asset.read_text().replace("#ea4f06", "#000000"))
+    with pytest.raises(ValueError, match="Vendored asset changed"):
+        notices.vendored_notice(tmp_path / "vendor")
+    with pytest.raises(ValueError, match="inventory is empty"):
+        notices.vendored_notice(tmp_path / "empty")
 
 
 def test_rejects_inventory_outside_installed_modules(tmp_path):

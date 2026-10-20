@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import AppIcon from './AppIcon.vue'
+import DistroLogo from './DistroLogo.vue'
 import RelativeTime from './RelativeTime.vue'
 import StateBadge from './StateBadge.vue'
 import SyncTimeline from './SyncTimeline.vue'
@@ -26,9 +27,7 @@ const family = computed(() => props.entry.name.toLowerCase())
     :aria-labelledby="`package-${entry.id}`"
   >
     <header class="package-head">
-      <span class="distro-tile distro-small" :class="`distro-${family}`" aria-hidden="true">{{
-        entry.name.charAt(0)
-      }}</span>
+      <DistroLogo :name="entry.name" size="small" />
       <div class="package-title">
         <h3 :id="`package-${entry.id}`">{{ entry.name }} {{ entry.version }}</h3>
         <span class="release-meta"

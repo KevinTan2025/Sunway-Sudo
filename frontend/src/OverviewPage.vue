@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
+import DistroLogo from './DistroLogo.vue'
 import HeroIllustration from './HeroIllustration.vue'
 import HowItWorks from './HowItWorks.vue'
 import PackageCard from './PackageCard.vue'
@@ -437,12 +438,8 @@ async function setUp(id: string) {
         <div v-else :class="{ 'stale-data': stale }">
           <div v-for="group in releaseGroups" :key="group.name" class="release-group">
             <h3 class="group-title">
-              <span
-                class="distro-tile distro-small"
-                :class="`distro-${group.name.toLowerCase()}`"
-                aria-hidden="true"
-                >{{ group.name.charAt(0) }}</span
-              >{{ group.name }}<span class="group-count">{{ group.releases.length }}</span>
+              <DistroLogo :name="group.name" size="small" />{{ group.name
+              }}<span class="group-count">{{ group.releases.length }}</span>
             </h3>
             <div class="card-grid">
               <ReleaseCard

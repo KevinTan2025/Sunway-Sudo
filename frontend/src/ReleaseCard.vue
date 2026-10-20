@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import AppIcon from './AppIcon.vue'
+import DistroLogo from './DistroLogo.vue'
 import RelativeTime from './RelativeTime.vue'
 import StateBadge from './StateBadge.vue'
 import SyncTimeline from './SyncTimeline.vue'
@@ -28,13 +29,11 @@ const variantIcon = computed(() => {
     :aria-labelledby="`release-${release.id}`"
   >
     <header class="release-head">
-      <span class="variant-tile" :class="`distro-${family}`" aria-hidden="true"
-        ><AppIcon :name="variantIcon"
-      /></span>
+      <DistroLogo :name="release.distribution" />
       <div class="release-title">
         <h3 :id="`release-${release.id}`">{{ release.distribution }} {{ release.version }}</h3>
         <p class="release-meta">
-          <span class="chip">{{ release.variant }}</span
+          <span class="chip"><AppIcon :name="variantIcon" />{{ release.variant }}</span
           ><span class="chip chip-mono">{{ release.architecture }}</span>
         </p>
       </div>
