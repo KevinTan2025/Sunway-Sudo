@@ -46,7 +46,7 @@ SOURCE_FILES = (
     "deploy/production-apt-maintenance.conf",
     "deploy/production-prometheus-storage.conf",
     "deploy/management_vpn.py",
-    "deploy/production_management_vpn.py",
+    "deploy/production_admin_ssh.py",
     "deploy/production_platform.py",
     "deploy/iso-production.toml",
     "deploy/sudo-iso-reconcile.service",
@@ -59,7 +59,6 @@ FILES = {
     "operator-auth": ("/etc/nginx/sudo-production.htpasswd", 0o640),
     "grafana-admin-password": ("/etc/sudo-observability/secrets/grafana-admin-password", 0o600),
     "grafana-secret-key": ("/etc/sudo-observability/secrets/grafana-secret-key", 0o600),
-    "management-wireguard": ("/etc/wireguard/wg-sudo-prod.conf", 0o600),
     "management-ssh": ("/etc/ssh/sshd_config.d/00-sudo-production-management.conf", 0o600),
     "ssh-main": ("/etc/ssh/sshd_config", 0o644),
     "management-confirmed.json": ("/var/lib/sudo-production-management/confirmed", 0o600),
@@ -104,7 +103,7 @@ def dependencies():
         "recovery_bundle",
         "runtime_profile",
         "production_storage",
-        "production_management_vpn",
+        "production_admin_ssh",
         "production_platform",
     ):
         module = importlib.import_module(name)
@@ -302,8 +301,7 @@ def validate_configuration(contents: dict[str, bytes], commit: str, deps=None) -
     for name in ("grafana-admin-password", "grafana-secret-key"):
         if not 16 <= len(contents[name].strip()) <= 1024 or b"\x00" in contents[name]:
             raise CheckpointError("monitoring_credential_invalid")
-    deps.production_management_vpn.validate_config(contents["management-wireguard"].decode())
-    if contents["management-ssh"].decode() != deps.production_management_vpn.ssh_policy():
+    if contents["management-ssh"].decode() != deps.production_admin_ssh.ssh_policy():
         raise CheckpointError("production_management_policy_mismatch")
     validate_ssh_main(contents["ssh-main"])
     confirmed = decode(contents["management-confirmed.json"])
@@ -319,10 +317,10 @@ def validate_configuration(contents: dict[str, bytes], commit: str, deps=None) -
         or any(
             proof.get(k) is not True
             for k in (
-                "public_root_key_auth_denied",
-                "public_admin_port_closed",
-                "public_ipv6_root_key_auth_denied",
-                "public_ipv6_admin_port_closed",
+                "admin_port_publickey_only",
+                "ipv6_admin_port_publickey_only",
+                "legacy_port_closed",
+                "ipv6_legacy_port_closed",
             )
         )
         or any(
@@ -635,8 +633,8 @@ def production_guards(commit: str, deps) -> dict:
         if path.exists() or path.is_symlink():
             raise CheckpointError("unfinished_transaction_blocks_checkpoint")
     storage = deps.production_storage.verify()
-    management = deps.production_management_vpn
-    management.firewall_boundary()
+    management = deps.production_admin_ssh
+    management.firewall_boundary(management.FINAL_RULES)
     management.effective_policy()
     state = management.run(
         [
@@ -665,7 +663,7 @@ def checkpoint_locks(deps):
         # Same management lock inode, with the storage helper's nonblocking policy.
         stack.enter_context(
             deps.production_storage.shared_lock(
-                deps.production_management_vpn.STATE / "transaction.lock"
+                deps.production_admin_ssh.STATE / "transaction.lock"
             )
         )
         yield

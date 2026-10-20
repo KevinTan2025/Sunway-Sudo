@@ -80,4 +80,4 @@ jobs:
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$RUNNER_TEMP/sudo-production-ssh/known_hosts"
           cd release
           sha256sum --check "sudo-$DEPLOY_COMMIT.tar.gz.sha256"
-          ssh -o BatchMode=yes -o IdentitiesOnly=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/sudo-production-ssh/known_hosts" -i "$RUNNER_TEMP/sudo-production-ssh/key" sudo-deploy@89.23.82.43 "deploy $DEPLOY_COMMIT" < "sudo-$DEPLOY_COMMIT.tar.gz"
+          ssh -p 53808 -o HostKeyAlias=89.23.82.43 -o BatchMode=yes -o IdentitiesOnly=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUNNER_TEMP/sudo-production-ssh/known_hosts" -i "$RUNNER_TEMP/sudo-production-ssh/key" sudo-deploy@89.23.82.43 "deploy $DEPLOY_COMMIT" < "sudo-$DEPLOY_COMMIT.tar.gz"
