@@ -31,14 +31,14 @@ LIGHT = """
 --brand-soft:#d3efe9;--good-bg:#daf4e4;--good-ink:#12603a;--good-solid:#1f9d58;
 --warning-bg:#fff1c2;--warning-ink:#6e4a00;--warning-solid:#e0a100;--danger-bg:#ffe0e6;
 --danger-ink:#9c1736;--danger-solid:#d93a4f;--neutral-bg:#eeebe1;--neutral-ink:#474955;
---neutral-solid:#8a8c97;--active-bg:#dcf1fa;color-scheme:light;"""
+--neutral-solid:#8a8c97;--active-bg:#dcf1fa;--focus:#df3f76;color-scheme:light;"""
 DARK = """
 --bg:#15161c;--surface:#20212a;--surface-sunken:#191a21;--ink:#f3efe4;--ink-soft:#d8d4c8;
 --ink-muted:#aaa79a;--line:#d8d4c8;--line-soft:#3a3b46;--shadow-color:#050507;--brand:#3cc4b1;
 --brand-soft:#173b37;--good-bg:#173a2a;--good-ink:#8fe0b2;--good-solid:#3ccf7f;
 --warning-bg:#3a3014;--warning-ink:#f6d173;--warning-solid:#f2b93a;--danger-bg:#431c25;
 --danger-ink:#ffa6b4;--danger-solid:#ff6b7f;--neutral-bg:#2a2b35;--neutral-ink:#c9c6bb;
---neutral-solid:#8a8c97;--active-bg:#163646;color-scheme:dark;"""
+--neutral-solid:#8a8c97;--active-bg:#163646;--focus:#ff6f9c;color-scheme:dark;"""
 STYLE = (
     ":root{--font-sans:'Inter Variable',Inter,ui-sans-serif,system-ui,-apple-system,'Segoe UI',"
     "sans-serif;--font-display:'M PLUS Rounded 1c','Inter Variable',ui-rounded,system-ui,sans-serif;"
@@ -85,6 +85,22 @@ padding:8px 0;border-bottom:1.5px solid var(--line-soft)}
 .cell.danger{background:var(--danger-solid)}
 .cell.missing{background:repeating-linear-gradient(135deg,var(--neutral-bg) 0 4px,var(--neutral-solid) 4px 6px)}
 .cell.empty{background:var(--surface-sunken);border-color:var(--line-soft)}
+.strip .cell{position:relative;cursor:default}
+.strip .cell:hover,.strip .cell:focus-visible{transform:translate(-2px,-2px);
+box-shadow:3px 3px 0 var(--shadow-color);z-index:2}
+.strip .cell:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.tip{display:none;position:absolute;bottom:calc(100% + 10px);left:50%;transform:translateX(-50%);
+width:max-content;max-width:min(320px,86vw);padding:9px 12px;border:2px solid var(--line);
+border-radius:6px;background:var(--surface);color:var(--ink);box-shadow:4px 4px 0 var(--shadow-color);
+font-size:.8125rem;font-weight:500;line-height:1.45;text-align:left;pointer-events:none;z-index:5}
+.strip .cell:hover .tip,.strip .cell:focus .tip{display:block}
+.cell.edge-start .tip{left:-2px;transform:none}
+.cell.edge-end .tip{left:auto;right:-2px;transform:none}
+.tip strong{display:block;margin-bottom:3px;font-family:var(--font-mono);font-size:.75rem}
+.tip-line{display:block}
+.tip-reason{display:block;font-family:var(--font-mono);font-size:.75rem;color:var(--ink-muted)}
+@media (prefers-reduced-motion:no-preference){.strip .cell{transition:transform .12s ease,
+box-shadow .12s ease}}
 .legend{display:flex;flex-wrap:wrap;gap:16px;margin-top:12px;font-size:.8125rem;color:var(--ink-soft)}
 .legend .cell{display:inline-block;width:16px;height:16px;vertical-align:-3px;margin-right:6px}
 .figures{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:14px 0}
@@ -169,9 +185,11 @@ def history(store, first, settled_end, size, count):
         return []
     end = (settled_end // size + (settled_end % size > 0)) * size
     start = end - size * count
-    counts = {}
+    counts, reasons = {}, {}
     for bucket, series, outcome, number in store.outcome_counts(start, end, size):
         counts[(bucket, series, outcome)] = number
+    for bucket, series, outcome, reason, number in store.outcome_reasons(start, end, size):
+        reasons.setdefault((bucket, series), []).append((outcome, reason, number))
     rows = []
     for key, label, targets in config.GROUPS:
         for family in config.FAMILIES:
@@ -182,14 +200,27 @@ def history(store, first, settled_end, size, count):
                 names = [f"{target}-{family}" for target in targets]
                 success = sum(counts.get((bucket, name, "success"), 0) for name in names)
                 failure = sum(counts.get((bucket, name, "failure"), 0) for name in names)
+                missing = max(0, expected - success - failure)
+                explained = sorted(
+                    (
+                        (target, outcome, reason, number)
+                        for target, name in zip(targets, names, strict=True)
+                        for outcome, reason, number in reasons.get((bucket, name), ())
+                    ),
+                    key=lambda item: (-item[3], item[0], item[2]),
+                )
+                recorded_missing = sum(item[3] for item in explained if item[1] == "missing")
                 cells.append(
                     {
                         "start": bucket,
                         "end": bucket + size,
+                        "partial": bucket + size > settled_end,
                         "expected": expected,
                         "success": success,
                         "failure": failure,
-                        "missing": max(0, expected - success - failure),
+                        "missing": missing,
+                        "reasons": explained,
+                        "unrecorded": max(0, missing - recorded_missing),
                     }
                 )
             rows.append({"group": key, "label": label, "family": family, "cells": cells})
@@ -248,9 +279,43 @@ def badge(state):
     return f'<span class="badge tone-{tone}">{label}</span>'
 
 
+REASON_LINES = 3
+
+
+def period(item, size):
+    start = datetime.fromtimestamp(item["start"], timezone.utc)
+    end = datetime.fromtimestamp(item["end"], timezone.utc)
+    if size == HOUR:
+        local = f"{start.astimezone(MYT):%H:%M}–{end.astimezone(MYT):%H:%M} MYT"
+        text = f"{start:%H:%M}–{end:%H:%M} UTC · {local}"
+    else:
+        text = f"{start:%d %b %Y} · UTC day"
+    return text + (" (so far)" if item["partial"] and item["expected"] else "")
+
+
+def explanation(item):
+    """Lines describing one history cell; shared by the visible tip and the accessible label."""
+    if not item["expected"]:
+        return ["No checks scheduled yet"], []
+    summary = (
+        f"{item['expected']:,} checks: {item['success']:,} successful, "
+        f"{item['failure']:,} failed, {item['missing']:,} missing"
+    )
+    details = [
+        f"{target} {'failed' if outcome == 'failure' else 'missing'}: {reason} ×{number:,}"
+        for target, outcome, reason, number in item["reasons"]
+    ]
+    if item["unrecorded"]:
+        details.append(f"no observation recorded ×{item['unrecorded']:,}")
+    if len(details) > REASON_LINES:
+        details = details[:REASON_LINES] + [f"+{len(details) - REASON_LINES} more"]
+    return [summary], details
+
+
 def strip(row, size):
     cells = []
-    for item in row["cells"]:
+    count = len(row["cells"])
+    for index, item in enumerate(row["cells"]):
         if not item["expected"]:
             tone = "empty"
         elif item["failure"]:
@@ -259,19 +324,18 @@ def strip(row, size):
             tone = "missing"
         else:
             tone = "good"
-        start = datetime.fromtimestamp(item["start"], timezone.utc)
-        span = (
-            start.strftime("%H:%M") + " UTC hour" if size == HOUR else start.strftime("%d %b UTC")
-        )
-        text = (
-            f"{span}: no scheduled checks yet"
-            if tone == "empty"
-            else f"{span}: {item['success']} successful, {item['failure']} failed, "
-            f"{item['missing']} missing"
+        edge = " edge-start" if index < count / 4 else " edge-end" if index >= count * 3 / 4 else ""
+        heading = period(item, size)
+        lines, details = explanation(item)
+        label = ". ".join([heading, *lines, *details])
+        tip = (
+            f"<strong>{escape(heading)}</strong>"
+            + "".join(f"<span class=tip-line>{escape(line)}</span>" for line in lines)
+            + "".join(f"<span class=tip-reason>{escape(line)}</span>" for line in details)
         )
         cells.append(
-            f'<span class="cell {tone}" role="img" aria-label="{escape(text)}" '
-            f'title="{escape(text)}"></span>'
+            f'<span class="cell {tone}{edge}" tabindex="0" role="img" aria-label="{escape(label)}">'
+            f'<span class="tip" aria-hidden="true">{tip}</span></span>'
         )
     label = f"{escape(row['label'])} <span class=meta>{FAMILY_LABELS[row['family']]}</span>"
     return (

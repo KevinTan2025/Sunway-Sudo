@@ -279,6 +279,18 @@ class Store:
             )
         ]
 
+    def outcome_reasons(self, start_slot, end_slot, bucket_seconds):
+        """Failure and recorded-missing reasons per bucket, for explaining history cells."""
+        return [
+            (row["bucket"], row["series"], row["outcome"], row["reason"], row["count"])
+            for row in self.db.execute(
+                "SELECT (slot / ?) * ? AS bucket, series, outcome, reason, COUNT(*) AS count "
+                "FROM samples WHERE slot >= ? AND slot < ? AND outcome != 'success' "
+                "GROUP BY bucket, series, outcome, reason",
+                (bucket_seconds, bucket_seconds, start_slot, end_slot),
+            )
+        ]
+
     def latest_release(self, since_slot):
         row = self.db.execute(
             "SELECT version, commit_sha FROM samples WHERE outcome = 'success' "
