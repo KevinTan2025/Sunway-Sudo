@@ -3,6 +3,8 @@ from status_support import ROOT
 from contextlib import contextmanager
 import http.client
 import os
+import re
+import shutil
 import signal
 import socket
 import ssl
@@ -13,6 +15,10 @@ import time
 import pytest
 
 DOMAIN = "status.sudo.kevin.moe"
+INSTALLER = ROOT / "deploy/install-status.sh"
+INCLUDE = "Include /etc/ssh/sshd_config.d/*.conf"
+# The cloud image's whole /etc/ssh/sshd_config, which has no Include line.
+IMAGE_SSHD_CONFIG = "PermitRootLogin yes\nPasswordAuthentication yes\nKbdInteractiveAuthentication yes\nUsePAM yes\n"
 
 
 @contextmanager
@@ -186,3 +192,185 @@ def test_systemd_unit_runs_the_installed_module_with_restart():
     assert "WorkingDirectory=/opt/sudo-status" in unit
     timer = (ROOT / "deploy/status-export.timer").read_text()
     assert "OnCalendar=*-*-* 00:10:00 UTC" in timer and "Persistent=true" in timer
+
+
+def shell_function(name):
+    match = re.search(rf"^{name}\(\) {{\n.*?^}}\n", INSTALLER.read_text(), re.M | re.S)
+    assert match, name
+    return match[0]
+
+
+def without_heredocs(body):
+    return re.sub(r"<<EOF\n.*?^EOF\n", "<<EOF\n", body, flags=re.M | re.S)
+
+
+def bash_or_skip():
+    if sys.platform != "linux":
+        pytest.skip("Installer shell checks require Linux bash")
+    return shutil.which("bash") or pytest.skip("bash is not installed")
+
+
+def run_shell(command, *, env=None):
+    text = INSTALLER.read_text()
+    constants = re.search(r"^admin_port=.*?^rollback_seconds=\d+\n", text, re.M | re.S)[0]
+    functions = "".join(shell_function(name) for name in ("ensure_include", "firewall_rules"))
+    return subprocess.run(
+        [bash_or_skip(), "-c", "set -Eeuo pipefail\n" + constants + functions + command],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=20,
+        env=env,
+    ).stdout
+
+
+def test_status_ssh_policy_is_key_only_on_the_administration_port():
+    assert (ROOT / "deploy/status-sshd.conf").read_text().splitlines() == [
+        "# Managed SUDO status host administration access",
+        "Port 53808",
+        "PubkeyAuthentication yes",
+        "PasswordAuthentication no",
+        "KbdInteractiveAuthentication no",
+        "AuthenticationMethods publickey",
+        "PermitRootLogin prohibit-password",
+        "MaxAuthTries 3",
+        "LoginGraceTime 20",
+        "AllowUsers root",
+    ]
+    text = INSTALLER.read_text()
+    assert "\nadmin_port=53808\n" in text
+    # 00- sorts before cloud-init's drop-in, and sshd keeps the first value it reads.
+    assert "\nssh_dropin=/etc/ssh/sshd_config.d/00-sudo-status.conf\n" in text
+    assert f"\ninclude_line='{INCLUDE}'\n" in text
+
+
+def test_hardening_arms_the_rollback_before_changing_access():
+    body = shell_function("harden_ssh_access")
+    steps = without_heredocs(body)
+    arm = steps.index("systemd-run ")
+    for check in (
+        "ssh-keygen -l -f /root/.ssh/authorized_keys",
+        "systemctl is-active --quiet ssh.socket",
+        '--value "$rollback_unit.timer"',
+        "grep -Eqx 'IPV6=\"?yes\"?' /etc/default/ufw",
+        'cp -p "$sshd_main" "$backup/sshd_config"',
+        'cp -p "$ssh_dropin" "$backup/00-sudo-status.conf"',
+        'cat >"$backup/rollback.sh"',
+    ):
+        assert steps.index(check) < arm, check
+    for change in (
+        "ensure_include",
+        '"$policy" "$ssh_dropin"',
+        "systemctl reload",
+        "ufw --force",
+        "ufw default",
+        "ufw allow",
+    ):
+        assert change not in steps[:arm], change
+    order = [
+        steps.index(step)
+        for step in (
+            "systemd-run ",
+            'ensure_include "$sshd_main"',
+            'install -m 0600 -o root -g root "$policy" "$ssh_dropin"',
+            "sshd -t\n",
+            "check_ssh_policy\n",
+            "systemctl reload ssh.service\n",
+            "ufw --force reset",
+            'ufw allow "$admin_port/tcp"',
+            'ufw allow "$session_port/tcp"',
+            "ufw --force enable\n",
+        )
+    ]
+    assert order == sorted(order)
+    assert '--on-active="${rollback_seconds}s"' in body
+    assert "\nrollback_seconds=600\n" in INSTALLER.read_text()
+
+
+def test_rollback_restores_both_ssh_files_and_disables_the_firewall():
+    body = shell_function("harden_ssh_access")
+    rollback = re.search(r'cat >"\$backup/rollback.sh" <<EOF\n(.*?)^EOF\n', body, re.M | re.S)[1]
+    assert rollback.splitlines()[2:] == [
+        "ufw --force disable",
+        "cp -p $backup/sshd_config $sshd_main",
+        "$restore_dropin",
+        "sshd -t && systemctl reload ssh.service",
+    ]
+    # A drop-in that did not exist before hardening is removed again.
+    assert 'restore_dropin="cp -p $backup/00-sudo-status.conf $ssh_dropin"' in body
+    assert 'restore_dropin="rm -f $ssh_dropin"' in body
+
+
+def test_confirmation_needs_the_new_port_before_closing_the_old_one():
+    body = shell_function("confirm_ssh_access")
+    order = [
+        body.index(step)
+        for step in (
+            '[[ $session_port == "$admin_port" ]]',
+            "check_ssh_policy\n",
+            "Status: active",
+            'systemctl stop "$rollback_unit.timer"',
+            'ufw --force delete "${rule[@]}"',
+            '[[ $(firewall_rules) == "$expected" ]]',
+        )
+    ]
+    assert order == sorted(order)
+    assert "\"allow $admin_port/tcp\" | 'allow 80/tcp' | 'allow 443/tcp') ;;" in body
+
+
+def test_installer_parses_and_offers_both_ssh_steps():
+    bash = bash_or_skip()
+    subprocess.run([bash, "-n", str(INSTALLER)], check=True, timeout=20)
+    usage = subprocess.run(
+        [bash, str(INSTALLER), "--help"], check=True, capture_output=True, text=True, timeout=20
+    ).stdout
+    assert "--harden-ssh" in usage and "--confirm-ssh" in usage
+    mixed = subprocess.run(
+        [bash, str(INSTALLER), "--confirm-ssh", "--source", str(ROOT)],
+        capture_output=True,
+        timeout=20,
+        check=False,
+    )
+    assert mixed.returncode == 2
+
+
+@pytest.mark.parametrize(
+    ("original", "expected"),
+    [
+        (IMAGE_SSHD_CONFIG, f"{INCLUDE}\n{IMAGE_SSHD_CONFIG}"),
+        (
+            f"# Debian default\n\n{INCLUDE}\n\nKbdInteractiveAuthentication no\n",
+            f"# Debian default\n\n{INCLUDE}\n\nKbdInteractiveAuthentication no\n",
+        ),
+        (
+            f"PermitRootLogin yes\n{INCLUDE}\nUsePAM yes\n",
+            f"{INCLUDE}\nPermitRootLogin yes\nUsePAM yes\n",
+        ),
+    ],
+)
+def test_include_becomes_the_first_sshd_directive(tmp_path, original, expected):
+    config = tmp_path / "sshd_config"
+    config.write_text(original)
+    run_shell(f'ensure_include "{config}"')
+    assert config.read_text() == expected
+    assert not (tmp_path / "sshd_config.sudo-status").exists()
+
+
+def test_firewall_rules_are_compared_without_comments(tmp_path):
+    ufw = tmp_path / "ufw"
+    ufw.write_text(
+        "#!/bin/sh\n"
+        "echo \"Added user rules (see 'ufw status' for running firewall):\"\n"
+        "echo \"ufw allow 53808/tcp comment 'SUDO status administration SSH'\"\n"
+        "echo \"ufw allow 80/tcp comment 'SUDO status page'\"\n"
+        "echo 'ufw allow 443/tcp'\n"
+        "echo \"ufw allow 22/tcp comment 'Current SSH session until --confirm-ssh'\"\n"
+    )
+    ufw.chmod(0o755)
+    env = {**os.environ, "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}", "LC_ALL": "C"}
+    assert run_shell("firewall_rules", env=env).splitlines() == [
+        "allow 22/tcp",
+        "allow 443/tcp",
+        "allow 53808/tcp",
+        "allow 80/tcp",
+    ]
