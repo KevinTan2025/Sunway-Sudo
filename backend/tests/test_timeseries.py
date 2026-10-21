@@ -81,6 +81,7 @@ def test_missing_samples_stay_null_and_stale_traffic_is_hidden():
             "cache_served": {stamps[0]: 100, stamps[1]: 0, stamps[2]: 50},
             "cache_upstream": {stamps[0]: 25, stamps[1]: 10, stamps[2]: 80},
             "cpu": {stamp: "NaN" for stamp in stamps},
+            "memory": {stamps[0]: -0.0001, stamps[1]: 1.0002, stamps[2]: 0.5},
         }
     ).bind(("eth0",), "1h")
     body = timeseries.build("1h", ("eth0",), NOW, fake)
@@ -89,6 +90,7 @@ def test_missing_samples_stay_null_and_stale_traffic_is_hidden():
     assert series["requests_apt"][-5:] == [None] * 5
     assert series["cache_reuse"][:4] == [0.75, None, 0.0, None]
     assert set(series["cpu"]) == {None}
+    assert series["memory"][:4] == [0.0, 1.0, 0.5, None]
     assert body["traffic_collected_at"] is not None
 
     def stalled(query, start, end, step, timeout):
@@ -100,7 +102,7 @@ def test_missing_samples_stay_null_and_stale_traffic_is_hidden():
     cutoff = stamps.index(END - 1800 + 180)
     for name in timeseries.TRAFFIC:
         assert set(halted[name][cutoff + 1 :]) == {None}
-    assert halted["memory"][-1] == 1.0
+    assert halted["disk_system"][-1] == 1.0
 
 
 def test_failed_queries_report_partial_or_unavailable_data():

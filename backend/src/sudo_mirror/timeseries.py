@@ -173,6 +173,11 @@ def build(window: str, interfaces: tuple[str, ...], now: float, fetch=_query_ran
         if collected[index] is None or stamp - collected[index] > STALE_SECONDS:
             for name in TRAFFIC:
                 values[name][index] = None
+    for name in ("cpu", "memory", *(f"disk_{mount}" for mount in MOUNTS)):
+        # Counter jitter can put idle time a hair above the elapsed time.
+        values[name] = [
+            None if value is None else max(0.0, min(1.0, value)) for value in values[name]
+        ]
     values["cache_reuse"] = [
         None
         if served is None or upstream is None or served <= 0
