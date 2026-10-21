@@ -3,6 +3,7 @@
 from ipaddress import ip_address
 import re
 import sqlite3
+import time
 from typing import Literal
 from contextlib import asynccontextmanager
 
@@ -118,13 +119,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.api_route("/api/v1/metrics/history", methods=["GET", "HEAD"])
     def metrics_history(
-        period: Literal["month", "year", "live"] = "month",
+        period: Literal["month", "year", "live", "benchmarks"] = "month",
         year: int | None = Query(default=None, ge=1970, le=2100),
         month: int | None = Query(default=None, ge=1, le=12),
         window: Literal["1h", "6h", "24h", "7d", "30d"] | None = Query(default=None, alias="range"),
     ) -> dict:
         from .rollups import history
 
+        if period == "benchmarks":
+            if year is not None or month is not None or window is not None:
+                raise HTTPException(status_code=422, detail="Benchmarks take no other selection")
+            from .benchmarks import load
+
+            return load(configured.db_path.parent / "benchmarks", time.time())
         if period == "live":
             if year is not None or month is not None:
                 raise HTTPException(status_code=422, detail="Live history takes only a range")
