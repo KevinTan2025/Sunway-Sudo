@@ -268,7 +268,8 @@ free_bytes=$(df --output=avail -B1 / | tail -n 1 | tr -d ' ')
 (( free_bytes >= 2147483648 )) || die 'Root filesystem is below the required 2 GiB reserve.'
 install -d -m 0750 -o prometheus -g prometheus "$mount_dir/prometheus"
 install -d -m 0750 -o grafana -g grafana "$mount_dir/grafana" "$mount_dir/grafana/plugins" "$mount_dir/grafana/log"
-install -d -m 0755 -o root -g root "$mount_dir/textfile" "$config" "$config/provisioning" "$config/provisioning/datasources" "$config/provisioning/dashboards" "$config/dashboards"
+install -d -m 0775 -o root -g sudo-app "$mount_dir/textfile"
+install -d -m 0755 -o root -g root "$config" "$config/provisioning" "$config/provisioning/datasources" "$config/provisioning/dashboards" "$config/dashboards"
 printf '%s\n' "$marker" >"$config/.managed"
 install -d -m 0700 -o root -g root "$config/secrets"
 for name in grafana-admin-password grafana-secret-key; do

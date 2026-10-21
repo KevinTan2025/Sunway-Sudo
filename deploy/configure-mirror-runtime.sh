@@ -197,6 +197,10 @@ if [[ ! -e /var/log/sudo-downloads/iso.log ]]; then install -m 0640 -o www-data 
 for name in "${names[@]}"; do
     for suffix in service timer; do install -m 0644 "$source_dir/$name.$suffix" "/etc/systemd/system/$name.$suffix"; done
 done
+# The metrics collector replaces one anonymous totals file read by the private node exporter.
+textfile=/var/lib/sudometrics/textfile
+[[ ! -L $textfile ]] || die 'Unexpected metrics textfile symlink.'
+if [[ -d $textfile ]]; then install -d -m 0775 -o root -g sudo-app "$textfile"; fi
 # Recovery guests activate before their isolated fixtures or selected upstream refill.
 # Keep that explicit step local; production and development retain the daily upstream fallback.
 python3 - "$profile" /etc/systemd/system/sudo-iso-reconcile.service <<'PYRECONCILE'
