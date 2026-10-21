@@ -18,6 +18,8 @@ from pathlib import Path
 LIMIT = 1024 * 1024
 DEPLOY = Path(__file__).resolve().parents[1] / "deploy"
 VENDORED = Path(__file__).resolve().parents[1] / "frontend" / "src" / "assets" / "vendor"
+ACNG_VERSION = "3.7.5-1+sudo1"
+ACNG_PATCH = "apt-cacher-ng-free-upstream-tls.patch"
 
 
 def runtime_components(deploy: Path = DEPLOY) -> list[dict]:
@@ -27,7 +29,16 @@ def runtime_components(deploy: Path = DEPLOY) -> list[dict]:
     versions = set(re.findall(r"tunasync/releases/download/v([0-9.]+)/", iso))
     grafana = re.findall(r"^grafana_version=([0-9.]+)$", monitoring, re.MULTILINE)
     checksum = re.findall(r"printf '%s  %s\\n' ([0-9a-f]{64}) ", iso)
-    if versions != {"0.10.0"} or grafana != ["13.2.3"] or len(checksum) != 1:
+    cache = bounded_text(deploy / "build-apt-cacher-ng.sh")
+    cache_version = re.findall(r"^version=(\S+)$", cache, re.MULTILINE)
+    cache_patch = sha256(bounded_text(deploy / ACNG_PATCH).encode()).hexdigest()
+    if (
+        versions != {"0.10.0"}
+        or grafana != ["13.2.3"]
+        or len(checksum) != 1
+        or cache_version != [ACNG_VERSION]
+        or f"printf '%s  %s\\n' {cache_patch} " not in cache
+    ):
         raise ValueError("Runtime version pins changed; review upstream licensing and provenance")
 
     # Debian's installed copyright files also cover bundled contributions and
@@ -56,7 +67,7 @@ def runtime_components(deploy: Path = DEPLOY) -> list[dict]:
             "apt-cacher-ng",
             "https://www.unix-ag.uni-kl.de/~bloch/acng/",
             "BSD-4-Clause; additional MIT, curl and public-domain contributions",
-            "https://deb.debian.org/debian/pool/main/a/apt-cacher-ng/apt-cacher-ng_3.7.4-1.debian.tar.xz (debian/copyright)",
+            "https://deb.debian.org/debian/pool/main/a/apt-cacher-ng/apt-cacher-ng_3.7.5-1.debian.tar.xz (debian/copyright)",
         ),
         (
             "Prometheus",
@@ -145,6 +156,13 @@ def runtime_components(deploy: Path = DEPLOY) -> list[dict]:
                 "installed_license": f"/usr/share/doc/{package}/copyright",
             }
         )
+    # The mirror runs a rebuilt Debian package, not the distribution binary.
+    cache_entry = next(entry for entry in entries if entry["inventory_key"] == "apt-cacher-ng")
+    cache_entry["version"] = (
+        f"Debian source 3.7.5-1 rebuilt as {ACNG_VERSION} by deploy/build-apt-cacher-ng.sh "
+        f"with deploy/{ACNG_PATCH} (Debian #1133890); "
+        "exact installed identity: dpkg-query -W apt-cacher-ng"
+    )
     entries.extend(
         [
             {
@@ -208,7 +226,11 @@ def validate_installed_inventory(observed: dict, entries: list[dict]) -> None:
     for value in observed["versions"].values():
         if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9.+:~_ ;()-]{1,200}", value):
             raise ValueError("Invalid installed runtime version")
-    if observed["versions"]["tunasync"] != "0.10.0" or observed["versions"]["grafana"] != "13.2.3":
+    if (
+        observed["versions"]["tunasync"] != "0.10.0"
+        or observed["versions"]["grafana"] != "13.2.3"
+        or observed["versions"]["apt-cacher-ng"] != ACNG_VERSION
+    ):
         raise ValueError("Installed runtime versions do not match the reviewed source pins")
     if not isinstance(observed["collected_utc"], str):
         raise TypeError("Invalid runtime inventory timestamp")
@@ -307,7 +329,9 @@ def runtime_notice(deploy: Path = DEPLOY, *, observed: dict | None = None) -> st
             "SUDO's branding, interface, text, queue and publication adapter are original project work. "
             "This product includes software developed by Eduard Bloch.\n\n"
             "Upstream runtime programs are invoked as separate processes/services; the deployment scripts "
-            "install their upstream/distribution binaries without patching their source. Preserve accompanying "
+            "install their upstream/distribution binaries without patching their source, except Apt-Cacher NG: "
+            f"deploy/build-apt-cacher-ng.sh rebuilds pinned Debian source with deploy/{ACNG_PATCH}, and that "
+            "script and patch are the corresponding source of the modification. Preserve accompanying "
             "copyright/license notices. When conveying GPL-covered binaries, provide the corresponding source "
             "and required license material under the applicable terms; publish upstream modifications when required. "
             "Grafana's AGPL also requires the applicable source offer for modified network-facing versions. "

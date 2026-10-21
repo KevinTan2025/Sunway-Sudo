@@ -154,14 +154,27 @@ def test_runtime_register_distinguishes_pins_from_installed_inventory():
     assert "GPL-2.0-or-later" in acl["license"]
     assert "libacl" in acl["license"] and "LGPL-2.1-or-later" in acl["license"]
     assert "tools/setfacl.c" in acl["license"]
-    for name in required - {"tunasync", "Grafana OSS", "Linux WireGuard module"}:
+    for name in required - {"tunasync", "Grafana OSS", "Linux WireGuard module", "Apt-Cacher NG"}:
         assert entries[name]["version"].startswith(
             "OS-managed; exact installed identity: dpkg-query"
         )
+    cache = entries["Apt-Cacher NG"]
+    assert "rebuilt as 3.7.5-1+sudo1 by deploy/build-apt-cacher-ng.sh" in cache["version"]
+    assert "apt-cacher-ng-free-upstream-tls.patch" in cache["version"]
+    assert cache["installed_license"] == "/usr/share/doc/apt-cacher-ng/copyright"
     text = notices.runtime_notice()
     assert "do not assert a host's installed version" in text
     assert "This product includes software developed by Eduard Bloch." in text
     assert "corresponding source" in text and "modified network-facing versions" in text
+    assert "except Apt-Cacher NG" in text
+
+
+PINNED = (
+    "install-iso-tools.sh",
+    "observability-bootstrap.sh",
+    "build-apt-cacher-ng.sh",
+    "apt-cacher-ng-free-upstream-tls.patch",
+)
 
 
 @pytest.mark.parametrize(
@@ -169,10 +182,12 @@ def test_runtime_register_distinguishes_pins_from_installed_inventory():
     [
         ("install-iso-tools.sh", "/v0.10.0/", "/v0.11.0/"),
         ("observability-bootstrap.sh", "grafana_version=13.2.3", "grafana_version=14.0.0"),
+        ("build-apt-cacher-ng.sh", "version=3.7.5-1+sudo1", "version=3.7.5-1+sudo2"),
+        ("apt-cacher-ng-free-upstream-tls.patch", "BIO_CLOSE);", "BIO_NOCLOSE);"),
     ],
 )
 def test_changed_runtime_pins_need_an_explicit_license_review(tmp_path, filename, old, new):
-    for name in ("install-iso-tools.sh", "observability-bootstrap.sh"):
+    for name in PINNED:
         shutil.copyfile(notices.DEPLOY / name, tmp_path / name)
     path = tmp_path / filename
     text = path.read_text()
@@ -191,6 +206,8 @@ def observed_inventory():
             if entry["name"] == "tunasync"
             else "13.2.3"
             if entry["name"] == "Grafana OSS"
+            else notices.ACNG_VERSION
+            if entry["name"] == "Apt-Cacher NG"
             else "1.0-test"
             for entry in notices.runtime_components()
         },
@@ -255,8 +272,9 @@ def test_installed_inventory_reads_only_target_identities(monkeypatch):
     assert inventory["versions"]["linux-kernel"] == notices.platform.release()
 
 
-def test_wrong_installed_pin_cannot_be_relabelled_as_an_observed_match():
+@pytest.mark.parametrize("package,version", [("tunasync", "0.11.0"), ("apt-cacher-ng", "3.7.5-1")])
+def test_wrong_installed_pin_cannot_be_relabelled_as_an_observed_match(package, version):
     observed = observed_inventory()
-    observed["versions"]["tunasync"] = "0.11.0"
+    observed["versions"][package] = version
     with pytest.raises(ValueError, match="do not match"):
         notices.runtime_notice(observed=observed)
