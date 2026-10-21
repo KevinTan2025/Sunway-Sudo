@@ -1,0 +1,62 @@
+Description: Free upstream TLS connection state
+ SSLinit() handed each SSL object to its BIO with BIO_NOCLOSE and nothing
+ called SSL_free(), so every new HTTPS upstream connection leaked the SSL
+ object and, through its reference, the per-connection SSL_CTX. Let the BIO
+ own the SSL object, and free it on the error paths before that handover.
+Author: Kevin Tan <51069261+KevinTan2025@users.noreply.github.com>
+Bug-Debian: https://bugs.debian.org/1133890
+Forwarded: no
+Last-Update: 2026-10-22
+---
+--- a/src/tcpconnect.cc
++++ b/src/tcpconnect.cc
+@@ -310,10 +310,13 @@
+ 	SSL * ssl(nullptr);
+ 	mstring ebuf;
+ 
+-	auto withSslHeadPfx = [&sErr](const char *perr)
++	auto withSslHeadPfx = [&sErr, &ssl](const char *perr)
+ 					{
+         sErr="SSL error: ";
+ 		sErr+=(perr?perr:"Generic SSL failure");
++		// still ours until m_bio takes it over below
++		if(ssl)
++			SSL_free(ssl), ssl=nullptr;
+ 		return false;
+ 					};
+ 	auto withLastSslError = [&withSslHeadPfx]()
+@@ -341,7 +344,7 @@
+ 	}
+ 
+ 	ssl = SSL_new(m_ctx);
+-	if (!m_ctx) return withLastSslError();
++	if (!ssl) return withLastSslError();
+ 
+ 	bool disableNameValidation = cfg::nsafriendly == 1;// || (bGuessedTls * cfg::nsafriendly == 2);
+ 	bool disableAllValidation = cfg::nsafriendly == 1; // || (bGuessedTls * (cfg::nsafriendly == 2 || cfg::nsafriendly == 3));
+@@ -415,7 +418,11 @@
+  	// not sure we need it but maybe the handshake can access this data
+ 	BIO_set_conn_hostname(m_bio, m_sHostName.c_str());
+ 	BIO_set_conn_port(m_bio, tPortFmter().fmt(m_nPort));
+- 	BIO_set_ssl(m_bio, ssl, BIO_NOCLOSE);
++ 	// BIO_free_all(m_bio) in Disconnect() now frees the SSL object, and through
++ 	// its reference the per-connection SSL_CTX (Debian #1133890)
++ 	BIO_set_ssl(m_bio, ssl, BIO_CLOSE);
++ 	SSL *const conn = ssl;
++ 	ssl = nullptr;
+ 
+  	BIO_set_nbio(m_bio, 1);
+ 	set_nb(m_conFd);
+@@ -423,10 +430,10 @@
+ 	if(!disableAllValidation)
+ 	{
+ 		X509* server_cert = nullptr;
+-		hret=SSL_get_verify_result(ssl);
++		hret=SSL_get_verify_result(conn);
+ 		if( hret != X509_V_OK)
+ 			return withSslHeadPfx(X509_verify_cert_error_string(hret));
+-		server_cert = SSL_get_peer_certificate(ssl);
++		server_cert = SSL_get_peer_certificate(conn);
+ 		if(server_cert)
+ 		{
+ 			// XXX: maybe extract the real name to a buffer and report it additionally?
