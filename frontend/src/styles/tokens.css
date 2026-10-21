@@ -69,6 +69,13 @@
   --neutral-ink: #474955;
   --neutral-solid: #8a8c97;
 
+  /* Chart series, fixed order; validated for colour-vision deficiency on --surface. */
+  --series-1: #008a7a;
+  --series-2: #eb6834;
+  --series-3: #6250d6;
+  --series-4: #c98500;
+  --series-5: #2a78d6;
+
   --ubuntu-tile: #e95420;
   --debian-tile: #c70036;
 
@@ -125,6 +132,11 @@
     --neutral-bg: #2a2b35;
     --neutral-ink: #c9c6bb;
     --neutral-solid: #8a8c97;
+    --series-1: #1fa797;
+    --series-2: #d95926;
+    --series-3: #9085e9;
+    --series-4: #c98500;
+    --series-5: #3987e5;
     --ubuntu-tile: #f26a3b;
     --debian-tile: #e8306a;
     --illo-sky: #1c3a40;
@@ -180,6 +192,11 @@
   --neutral-bg: #2a2b35;
   --neutral-ink: #c9c6bb;
   --neutral-solid: #8a8c97;
+  --series-1: #1fa797;
+  --series-2: #d95926;
+  --series-3: #9085e9;
+  --series-4: #c98500;
+  --series-5: #3987e5;
   --ubuntu-tile: #f26a3b;
   --debian-tile: #e8306a;
   --illo-sky: #1c3a40;

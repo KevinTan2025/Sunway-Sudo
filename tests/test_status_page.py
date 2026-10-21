@@ -182,3 +182,54 @@ def test_group_state_combines_member_checks():
     assert page.group_state(["success", "failure"]) == "degraded"
     assert page.group_state(["success", "missing"]) == "no_data"
     assert page.group_state(["failure", None]) == "down"
+
+
+def test_response_time_charts_show_medians_gaps_and_failures_without_scripts(tmp_path):
+    routes = healthy_routes()
+    routes[(config.ORIGIN_HOST, "HEAD", config.APT_PATH)] = lambda family: (
+        Reply(reason="connection_refused", elapsed_ms=40)
+        if family == "v6"
+        else Reply(status=200, headers={"content-length": "255850"}, elapsed_ms=30)
+    )
+    store = observed(tmp_path, routes, minutes=3)
+    data = page.render(store, tmp_path / "public", START + 150)
+    latency = data["latency"]
+    assert latency["end"] - latency["start"] == 86400 and latency["bucket"] == 300
+    charts = {chart["id"]: chart["lines"] for chart in latency["charts"]}
+    current = (START - latency["start"]) // 300
+    assert charts["website"]["v4"]["median"][current] == 12
+    assert charts["website"]["v4"]["median"][current - 1] is None
+    assert charts["apt"]["v4"]["max"][current] == 30
+    assert charts["apt"]["v6"]["median"][current] is None
+    assert charts["apt"]["v6"]["failed"] == [current]
+    assert charts["apt"]["v6"]["overall"] is None and charts["iso"]["v6"]["samples"] == 3
+    html = (tmp_path / "public/index.html").read_text(encoding="utf-8")
+    section = html.split("<h2 id=latency>", 1)[1].split("</section>", 1)[0]
+    assert section.count("<figure class=lat-chart>") == 3
+    assert section.count("<svg ") == 3 and section.count("<desc ") == 3
+    assert "Median IPv4 30 ms · IPv6 no successful checks" in section
+    assert "IPv6: 1 five-minute period with a failed check" in section
+    assert "No successful checks recorded" not in section
+    assert section.count("class=lat-fail") == 1
+    assert "<script" not in html and not re.search(r"\son[a-z]+=", html)
+
+
+def test_response_time_charts_are_omitted_before_any_observation(tmp_path):
+    store = Store(tmp_path / "status.sqlite3")
+    data = page.render(store, tmp_path / "public", START)
+    assert data["latency"] is None
+    assert "id=latency" not in (tmp_path / "public/index.html").read_text(encoding="utf-8")
+
+
+def test_trace_breaks_lines_at_gaps_and_keeps_lone_points():
+    path = page.trace([1, 2, None, 3, None, None], lambda index: index, lambda value: value)
+    assert path == "M0.0,1.0 L1.0,2.0 M3.0,3.0 L3.0,3.0"
+    assert page.trace([None, None], int, int) == ""
+    assert [page.axis_ceiling(value) for value in (0, 84, 120, 450, 1001)] == [
+        100,
+        100,
+        200,
+        500,
+        2000,
+    ]
+    assert page.milliseconds(84) == "84 ms" and page.milliseconds(1500) == "1.5 s"

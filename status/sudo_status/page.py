@@ -3,13 +3,16 @@
 from datetime import datetime, timedelta, timezone
 from html import escape
 import json
+import math
 import os
 from pathlib import Path
+import statistics
 
 from . import VERSION, config
 from .export import planned_slots
 
 HOUR, DAY = 3600, 86400
+LATENCY_BUCKET = 300
 MYT = timezone(timedelta(hours=8))
 STALE_AFTER = 180
 FONTS = (
@@ -31,14 +34,16 @@ LIGHT = """
 --brand-soft:#d3efe9;--good-bg:#daf4e4;--good-ink:#12603a;--good-solid:#1f9d58;
 --warning-bg:#fff1c2;--warning-ink:#6e4a00;--warning-solid:#e0a100;--danger-bg:#ffe0e6;
 --danger-ink:#9c1736;--danger-solid:#d93a4f;--neutral-bg:#eeebe1;--neutral-ink:#474955;
---neutral-solid:#8a8c97;--active-bg:#dcf1fa;--focus:#df3f76;color-scheme:light;"""
+--neutral-solid:#8a8c97;--active-bg:#dcf1fa;--focus:#df3f76;--series-1:#008a7a;--series-2:#eb6834;
+color-scheme:light;"""
 DARK = """
 --bg:#15161c;--surface:#20212a;--surface-sunken:#191a21;--ink:#f3efe4;--ink-soft:#d8d4c8;
 --ink-muted:#aaa79a;--line:#d8d4c8;--line-soft:#3a3b46;--shadow-color:#050507;--brand:#3cc4b1;
 --brand-soft:#173b37;--good-bg:#173a2a;--good-ink:#8fe0b2;--good-solid:#3ccf7f;
 --warning-bg:#3a3014;--warning-ink:#f6d173;--warning-solid:#f2b93a;--danger-bg:#431c25;
 --danger-ink:#ffa6b4;--danger-solid:#ff6b7f;--neutral-bg:#2a2b35;--neutral-ink:#c9c6bb;
---neutral-solid:#8a8c97;--active-bg:#163646;--focus:#ff6f9c;color-scheme:dark;"""
+--neutral-solid:#8a8c97;--active-bg:#163646;--focus:#ff6f9c;--series-1:#1fa797;--series-2:#d95926;
+color-scheme:dark;"""
 STYLE = (
     ":root{--font-sans:'Inter Variable',Inter,ui-sans-serif,system-ui,-apple-system,'Segoe UI',"
     "sans-serif;--font-display:'M PLUS Rounded 1c','Inter Variable',ui-rounded,system-ui,sans-serif;"
@@ -103,6 +108,20 @@ font-size:.8125rem;font-weight:500;line-height:1.45;text-align:left;pointer-even
 box-shadow .12s ease}}
 .legend{display:flex;flex-wrap:wrap;gap:16px;margin-top:12px;font-size:.8125rem;color:var(--ink-soft)}
 .legend .cell{display:inline-block;width:16px;height:16px;vertical-align:-3px;margin-right:6px}
+.lat-charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:16px;
+margin-top:14px}
+.lat-chart{margin:0;padding:10px 12px;border:2px solid var(--line);border-radius:6px;background:var(--surface)}
+.lat-chart figcaption{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 10px;font-size:.875rem}
+.lat-chart svg{display:block;width:100%;height:auto;margin-top:6px}
+.lat-rule{stroke:var(--line-soft);stroke-width:1}
+.lat-axis{fill:var(--ink-muted);font-family:var(--font-mono);font-size:12px}
+.lat-median,.lat-max{fill:none;stroke-linecap:round;stroke-linejoin:round}
+.lat-median{stroke-width:2}.lat-max{stroke-width:1.25;opacity:.35}
+.lat-v4{stroke:var(--series-1)}.lat-v6{stroke:var(--series-2)}
+.lat-fail{stroke:var(--danger-solid);stroke-width:2}
+.key{display:inline-block;width:16px;margin-right:6px;border-top:2px solid var(--ink-muted);vertical-align:middle}
+.key.v4{border-color:var(--series-1)}.key.v6{border-color:var(--series-2)}.key.max{opacity:.4}
+.key.fail{width:2px;height:10px;border:0;background:var(--danger-solid)}
 .figures{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin:14px 0}
 .figure{border:2px solid var(--line);border-radius:6px;padding:10px 14px;background:var(--surface-sunken)}
 .figure strong{display:block;font-family:var(--font-display);font-size:1.6rem;line-height:1.2}
@@ -173,6 +192,7 @@ def model(store, now):
         "groups": groups,
         "release": store.latest_release(last - DAY) if last is not None else None,
         "hourly": history(store, first, settled_end, HOUR, 24),
+        "latency": latency(store, settled_end),
         "daily": history(store, first, settled_end, DAY, 7),
         "window": window_summary(store, now, settled_end),
         "maintenance": [item for item in store.maintenance() if item["end_slot"] >= now - 7 * DAY],
@@ -225,6 +245,45 @@ def history(store, first, settled_end, size, count):
                 )
             rows.append({"group": key, "label": label, "family": family, "cells": cells})
     return rows
+
+
+def latency(store, settled_end):
+    """Five-minute median and slowest successful request times over the last 24 hours."""
+    if settled_end is None:
+        return None
+    end = -(-settled_end // LATENCY_BUCKET) * LATENCY_BUCKET
+    start = end - DAY
+    count = DAY // LATENCY_BUCKET
+    times, failed = {}, {}
+    for slot, series, outcome, elapsed in store.elapsed(start, end):
+        target, family = series.rsplit("-", 1)
+        index = (slot - start) // LATENCY_BUCKET
+        if outcome == "success" and elapsed is not None:
+            times.setdefault((target, family, index), []).append(elapsed)
+        elif outcome == "failure":
+            failed.setdefault((target, family), set()).add(index)
+    charts = []
+    for key, label, targets in config.GROUPS:
+        lines = {}
+        for family in config.FAMILIES:
+            buckets = [
+                sorted(
+                    value for target in targets for value in times.get((target, family, index), ())
+                )
+                for index in range(count)
+            ]
+            every = sorted(value for bucket in buckets for value in bucket)
+            lines[family] = {
+                "median": [statistics.median(bucket) if bucket else None for bucket in buckets],
+                "max": [bucket[-1] if bucket else None for bucket in buckets],
+                "failed": sorted(
+                    set().union(*(failed.get((target, family), set()) for target in targets))
+                ),
+                "overall": statistics.median(every) if every else None,
+                "samples": len(every),
+            }
+        charts.append({"id": key, "label": label, "lines": lines})
+    return {"start": start, "end": end, "bucket": LATENCY_BUCKET, "charts": charts}
 
 
 def window_summary(store, now, settled_end):
@@ -343,6 +402,119 @@ def strip(row, size):
     )
 
 
+def milliseconds(value):
+    return f"{value / 1000:.1f} s" if value >= 1000 else f"{value:.0f} ms"
+
+
+def axis_ceiling(value):
+    """Round the slowest time up to 1, 2 or 5 times a power of ten."""
+    if value <= 0:
+        return 100
+    power = 10 ** math.floor(math.log10(value))
+    return next(step * power for step in (1, 2, 5, 10) if value <= step * power)
+
+
+def trace(values, x, y):
+    """SVG path data that breaks at missing buckets instead of bridging them."""
+    parts, run = [], []
+    for index, value in enumerate([*values, None]):
+        if value is not None:
+            run.append(f"{x(index):.1f},{y(value):.1f}")
+        elif run:
+            # A lone bucket still shows as a dot through the round line cap.
+            parts.append("M" + " L".join(run if len(run) > 1 else run * 2))
+            run = []
+    return " ".join(parts)
+
+
+def latency_chart(chart, data):
+    width, height, left, right, top, bottom = 360, 172, 56, 12, 10, 26
+    count = DAY // data["bucket"]
+    plot_w, plot_h = width - left - right, height - top - bottom
+    lines = chart["lines"]
+    slowest = max(
+        (value for line in lines.values() for value in line["max"] if value is not None),
+        default=None,
+    )
+    ceiling = axis_ceiling(slowest or 0)
+
+    def x(index):
+        return left + (index + 0.5) * plot_w / count
+
+    def y(value):
+        return top + plot_h - value / ceiling * plot_h
+
+    parts = [
+        f'<line class=lat-rule x1="{left}" x2="{width - right}" y1="{y(value):.1f}" '
+        f'y2="{y(value):.1f}"/><text class=lat-axis x="{left - 6}" y="{y(value) + 3.5:.1f}" '
+        f"text-anchor=end>{milliseconds(value)}</text>"
+        for value in (0, ceiling / 2, ceiling)
+    ]
+    step = 6 * HOUR
+    for moment in range(-(-data["start"] // step) * step, data["end"] + 1, step):
+        position = left + (moment - data["start"]) / DAY * plot_w
+        anchor = "start" if position < left + 20 else "end" if position > width - 30 else "middle"
+        parts.append(
+            f'<text class=lat-axis x="{position:.1f}" y="{height - 6}" text-anchor={anchor}>'
+            f"{datetime.fromtimestamp(moment, timezone.utc):%H:%M}</text>"
+        )
+    for kind in ("max", "median"):
+        for family in config.FAMILIES:
+            path = trace(lines[family][kind], x, y)
+            if path:
+                parts.append(f'<path class="lat-{kind} lat-{family}" d="{path}"/>')
+    for family in config.FAMILIES:
+        failures = lines[family]["failed"]
+        if failures:
+            marks = "".join(
+                f'<line class=lat-fail x1="{x(index):.1f}" x2="{x(index):.1f}" '
+                f'y1="{top + plot_h:.1f}" y2="{top + plot_h - 8:.1f}"/>'
+                for index in failures
+            )
+            parts.append(
+                f"<g><title>{FAMILY_LABELS[family]}: {len(failures)} five-minute "
+                f"period{'s' if len(failures) != 1 else ''} with a failed check</title>{marks}</g>"
+            )
+    summary = " · ".join(
+        f"{FAMILY_LABELS[family]} "
+        + ("no successful checks" if line["overall"] is None else milliseconds(line["overall"]))
+        for family, line in lines.items()
+    )
+    failures = sum(len(line["failed"]) for line in lines.values())
+    description = (
+        f"Median request time over 24 hours: {summary}. Slowest check {milliseconds(slowest)}. "
+        f"{failures} five-minute period{'s' if failures != 1 else ''} with a failed check."
+        if slowest is not None
+        else f"No successful checks recorded in the last 24 hours. {failures} five-minute "
+        f"period{'s' if failures != 1 else ''} with a failed check."
+    )
+    ident = f"lat-{chart['id']}"
+    return (
+        f"<figure class=lat-chart><figcaption><strong>{escape(chart['label'])}</strong>"
+        f"<span class=meta>Median {summary}</span></figcaption>"
+        f'<svg viewBox="0 0 {width} {height}" role=img aria-labelledby="{ident}-t {ident}-d">'
+        f"<title id={ident}-t>{escape(chart['label'])} response time</title>"
+        f"<desc id={ident}-d>{escape(description)}</desc>{''.join(parts)}</svg></figure>"
+    )
+
+
+def latency_html(data):
+    if data is None:
+        return ""
+    charts = "".join(latency_chart(chart, data) for chart in data["charts"])
+    return (
+        "<section class=card aria-labelledby=latency><h2 id=latency>Response time, last 24 hours"
+        "</h2><p class=meta>Full request time of each successful check, from name lookup "
+        "through TLS to the response, on a fresh connection. Lines show the five-minute median; "
+        "the faint line is the slowest check in those five minutes. Gaps have no successful "
+        f"check.</p><div class=lat-charts>{charts}</div>"
+        '<p class=legend><span><span class="key v4"></span>IPv4 median</span>'
+        '<span><span class="key v6"></span>IPv6 median</span>'
+        '<span><span class="key max"></span>Slowest check</span>'
+        '<span><span class="key fail"></span>Failed check</span></p></section>'
+    )
+
+
 def render_html(data, fonts):
     faces = "".join(
         f"@font-face{{font-family:'{family}';font-style:normal;font-display:swap;"
@@ -409,6 +581,7 @@ def render_html(data, fonts):
         f"<tbody>{detail}</tbody></table></details></section>"
         "<section class=card aria-labelledby=day><h2 id=day>Last 24 hours</h2>"
         f"{hourly or '<p>No history yet.</p>'}{legend}</section>"
+        f"{latency_html(data['latency'])}"
         "<section class=card aria-labelledby=week><h2 id=week>Last 7 days</h2>"
         f"{daily or '<p>No history yet.</p>'}{legend}</section>"
         f"{window_html(data['window'])}{maintenance_html(data['maintenance'], data['now'])}"

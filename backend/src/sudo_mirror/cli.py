@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
 import time
 from urllib.parse import urlsplit
 
@@ -67,6 +68,11 @@ def main() -> int:
         "--rollup",
         action="store_true",
         help="Persist managed apt.log, iso.log and cache log cursors with UTC daily totals",
+    )
+    metrics_parser.add_argument(
+        "--textfile",
+        type=Path,
+        help="After a rollup, replace this node exporter .prom file with cumulative totals",
     )
     alert_parser = commands.add_parser("alerts")
     alert_commands = alert_parser.add_subparsers(dest="alert_command", required=True)
@@ -184,7 +190,21 @@ def main() -> int:
                         },
                         network_sample=collect_network(settings.network_interfaces),
                     )
+                    if arguments.textfile:
+                        from .textfile import write as write_textfile
+
+                        # Committed rollups stand; a missing exporter directory
+                        # only leaves the live charts stale.
+                        try:
+                            write_textfile(settings.db_path, arguments.textfile)
+                        except (sqlite3.Error, ValueError, OSError) as error:
+                            print(
+                                f"Textfile export skipped ({type(error).__name__}).",
+                                file=sys.stderr,
+                            )
                 else:
+                    if arguments.textfile:
+                        raise ValueError("Textfile export requires --rollup")
                     save_metrics(settings.db_path, result)
         elif arguments.command == "alerts":
             alerts = AlertStore(settings.db_path)
