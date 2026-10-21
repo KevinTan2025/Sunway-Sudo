@@ -29,7 +29,9 @@ ProtectControlGroups=true
 RestrictSUIDSGID=true
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 CapabilityBoundingSet=
-MemoryMax=192M
+# In production its resident memory grew by about 12 MB an hour and reached the
+# former 192M cap every 10 hours. This is a ceiling, not a reservation.
+MemoryMax=1G
 TasksMax=48
 
 [Install]
