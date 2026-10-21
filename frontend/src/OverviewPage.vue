@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
+import BenchmarkPanel from './BenchmarkPanel.vue'
 import DistroLogo from './DistroLogo.vue'
 import HeroIllustration from './HeroIllustration.vue'
 import HowItWorks from './HowItWorks.vue'
@@ -588,6 +589,7 @@ async function setUp(id: string) {
           </p>
         </details>
         <MetricsDashboard />
+        <BenchmarkPanel />
         <TrafficHistory />
       </section>
 

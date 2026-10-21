@@ -11,6 +11,9 @@ vi.mock('../src/TrafficHistory.vue', () => ({
 vi.mock('../src/MetricsDashboard.vue', () => ({
   default: { template: '<section aria-label="Live metrics stub"></section>' },
 }))
+vi.mock('../src/BenchmarkPanel.vue', () => ({
+  default: { template: '<section aria-label="Experiments stub"></section>' },
+}))
 
 function snapshot() {
   return {

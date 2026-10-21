@@ -17,6 +17,8 @@ interface ChartSpec {
   group: string
   title: string
   unit: Unit
+  // Network rates arrive in bytes and ratios in 0-1; charts show bits and percent.
+  scale?: number
   series: [SeriesName, string][]
   note: (window: string) => string
 }
@@ -64,6 +66,7 @@ const specs: ChartSpec[] = [
     group: 'Cache',
     title: 'Byte reuse',
     unit: 'percent',
+    scale: 100,
     series: [['cache_reuse', 'Served without an upstream fetch']],
     note: (window) =>
       `1 − upstream ÷ served bytes in each ${window} window, never below 0, and empty while nothing is served. A byte measure, not a per-request hit rate.`,
@@ -73,6 +76,7 @@ const specs: ChartSpec[] = [
     group: 'Network',
     title: 'Network throughput',
     unit: 'bits',
+    scale: 8,
     series: [
       ['network_tx', 'Egress'],
       ['network_rx', 'Ingress'],
@@ -85,6 +89,7 @@ const specs: ChartSpec[] = [
     group: 'Host',
     title: 'Host resources',
     unit: 'percent',
+    scale: 100,
     series: [
       ['cpu', 'CPU'],
       ['memory', 'Memory'],
@@ -248,6 +253,7 @@ onUnmounted(() => {
         <TimeSeriesChart
           :title="chart.title"
           :unit="chart.unit"
+          :scale="chart.scale"
           :timestamps="live!.timestamps"
           :lines="chart.lines"
           :note="chart.noteText"

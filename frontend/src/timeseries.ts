@@ -113,9 +113,7 @@ export function parseLive(input: unknown): LiveDocument {
   }
 }
 
-export type Unit = 'perMinute' | 'bytes' | 'bits' | 'percent'
-// Ratios are drawn as percentages and network rates as bits, as operators read them.
-export const scaleFor = (unit: Unit) => (unit === 'bits' ? 8 : unit === 'percent' ? 100 : 1)
+export type Unit = 'perMinute' | 'bytes' | 'bits' | 'percent' | 'seconds'
 
 function compact(value: number, units: string[], base: number) {
   const index =
@@ -135,6 +133,10 @@ export function formatValue(value: number | null | undefined, unit: Unit): strin
       return compact(value, ['bps', 'kbps', 'Mbps', 'Gbps', 'Tbps'], 1000)
     case 'percent':
       return `${value.toLocaleString('en', { maximumFractionDigits: value < 10 ? 1 : 0 })}%`
+    case 'seconds':
+      return value < 1
+        ? `${(value * 1000).toLocaleString('en', { maximumFractionDigits: value < 0.01 ? 1 : 0 })} ms`
+        : `${value.toLocaleString('en', { maximumFractionDigits: 2 })} s`
   }
 }
 

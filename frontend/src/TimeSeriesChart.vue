@@ -9,7 +9,7 @@ const loadPlot = () => (library ??= import('uplot').then((module) => module.defa
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import 'uplot/dist/uPlot.min.css'
-import { formatValue, scaleFor, summarize, timeTick, type Unit, type Values } from './timeseries'
+import { formatValue, summarize, timeTick, type Unit, type Values } from './timeseries'
 
 export interface ChartLine {
   key: string
@@ -17,13 +17,19 @@ export interface ChartLine {
   values: Values
   unavailable?: boolean
 }
-const props = defineProps<{
-  title: string
-  unit: Unit
-  timestamps: number[]
-  lines: ChartLine[]
-  note: string
-}>()
+const props = withDefaults(
+  defineProps<{
+    title: string
+    unit: Unit
+    // x values: Unix seconds, or run numbers for recorded experiments.
+    timestamps: number[]
+    lines: ChartLine[]
+    note: string
+    scale?: number
+    axis?: 'time' | 'run'
+  }>(),
+  { scale: 1, axis: 'time' },
+)
 
 const height = 170
 const captionId = `chart-${useId()}`
@@ -35,10 +41,9 @@ let theme: MutationObserver | undefined
 let scheme: MediaQueryList | undefined
 let disposed = false
 
-const factor = computed(() => scaleFor(props.unit))
 const scaled = computed(() =>
   props.lines.map((line) =>
-    line.values.map((value) => (value == null ? null : value * factor.value)),
+    line.values.map((value) => (value == null ? null : value * props.scale)),
   ),
 )
 const data = computed<uPlot.AlignedData>(() => [props.timestamps, ...scaled.value])
@@ -62,11 +67,11 @@ const readout = computed(() =>
     }
   }),
 )
-const readoutTime = computed(() =>
-  cursor.value === null || props.timestamps[cursor.value] === undefined
-    ? 'Latest'
-    : utcLabel(props.timestamps[cursor.value]),
-)
+const readoutTime = computed(() => {
+  const x = cursor.value === null ? undefined : props.timestamps[cursor.value]
+  if (props.axis === 'run') return x === undefined ? 'Latest run' : `Run ${x}`
+  return x === undefined ? 'Latest' : utcLabel(x)
+})
 const caption = computed(() =>
   summaries.value
     .map((line) =>
@@ -95,7 +100,7 @@ function options(plot: typeof uPlot, width: number): uPlot.Options {
     tzDate: (seconds) => plot.tzDate(new Date(seconds * 1000), 'Etc/UTC'),
     legend: { show: false },
     cursor: {
-      sync: { key: 'sudo-live' },
+      sync: { key: props.axis === 'run' ? 'sudo-runs' : 'sudo-live' },
       y: false,
       drag: { x: true, y: false },
       points: {
@@ -106,7 +111,10 @@ function options(plot: typeof uPlot, width: number): uPlot.Options {
       },
     },
     scales: {
-      x: { time: true },
+      x:
+        props.axis === 'time'
+          ? { time: true }
+          : { time: false, range: (_, min, max) => [min - 0.5, max + 0.5] },
       y: {
         range: (_, __, max) =>
           props.unit === 'percent' ? [0, 100] : [0, max > 0 ? max * 1.15 : 1],
@@ -118,7 +126,13 @@ function options(plot: typeof uPlot, width: number): uPlot.Options {
         space: 64,
         size: 30,
         values: (_, splits, __, ___, increment) =>
-          splits.map((value) => timeTick(value, increment)),
+          splits.map((value) =>
+            props.axis === 'time'
+              ? timeTick(value, increment)
+              : Number.isInteger(value)
+                ? `#${value}`
+                : '',
+          ),
       },
       {
         ...axis,
@@ -135,7 +149,14 @@ function options(plot: typeof uPlot, width: number): uPlot.Options {
         stroke: colors[index],
         width: 2,
         spanGaps: false,
-        points: { show: false },
+        // Sparse experiment runs keep markers; dense time series stay as lines.
+        points: {
+          show: props.axis === 'run',
+          size: 8,
+          width: 2,
+          stroke: surface,
+          fill: colors[index],
+        },
       })),
     ],
     hooks: {

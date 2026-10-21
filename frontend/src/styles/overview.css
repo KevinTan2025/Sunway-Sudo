@@ -1467,7 +1467,8 @@
 }
 
 /* Live metrics */
-.live-metrics {
+.live-metrics,
+.benchmarks {
   margin-top: 26px;
   padding: clamp(18px, 3vw, 28px);
 }
@@ -1614,6 +1615,33 @@
 }
 .live-chart .u-select {
   background: color-mix(in srgb, var(--brand) 14%, transparent);
+}
+.benchmark-empty {
+  display: grid;
+  gap: 4px;
+  margin-top: 22px;
+  padding: 18px 20px;
+  border: var(--border-width) dashed var(--line);
+  border-radius: var(--radius);
+  background: var(--surface-sunken);
+  font-size: var(--text-sm);
+}
+.benchmark-empty p {
+  max-width: 620px;
+  margin: 0;
+  color: var(--ink-muted);
+}
+.benchmark-table {
+  margin-top: 22px;
+  box-shadow: none;
+}
+.benchmark-table tbody th {
+  white-space: nowrap;
+}
+.benchmark-note {
+  margin: 8px 0 0;
+  color: var(--ink-muted);
+  font-size: var(--text-xs);
 }
 .live-skeleton {
   height: 300px;
