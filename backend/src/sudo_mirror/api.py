@@ -14,6 +14,7 @@ from .alerts import AlertNotFound, AlertResolved, AlertStore
 from .config import Settings
 from .database import check_schema, connect, ready
 from .status import build_status
+from .timeseries import LiveSeries
 from .browse import Browser, BrowseError, listing
 
 
@@ -64,6 +65,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     application.state.settings = configured
     application.state.browser = browser
+    application.state.live_series = LiveSeries(configured.network_interfaces)
 
     @application.api_route("/api/v1/browse", methods=["GET", "HEAD"])
     def browse_directory(
@@ -116,12 +118,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @application.api_route("/api/v1/metrics/history", methods=["GET", "HEAD"])
     def metrics_history(
-        period: Literal["month", "year"] = "month",
+        period: Literal["month", "year", "live"] = "month",
         year: int | None = Query(default=None, ge=1970, le=2100),
         month: int | None = Query(default=None, ge=1, le=12),
+        window: Literal["1h", "6h", "24h", "7d", "30d"] | None = Query(default=None, alias="range"),
     ) -> dict:
         from .rollups import history
 
+        if period == "live":
+            if year is not None or month is not None:
+                raise HTTPException(status_code=422, detail="Live history takes only a range")
+            # Prometheus problems are reported in the body so charts can show gaps.
+            return application.state.live_series.get(window or "24h")
+        if window is not None:
+            raise HTTPException(status_code=422, detail="A range applies only to live history")
         try:
             with connect(configured.db_path, readonly=True) as connection:
                 connection.execute("BEGIN")
