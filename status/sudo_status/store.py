@@ -291,6 +291,17 @@ class Store:
             )
         ]
 
+    def elapsed(self, start_slot, end_slot):
+        """Recorded request times of settled checks, for the response-time charts."""
+        return [
+            (row["slot"], row["series"], row["outcome"], row["elapsed_ms"])
+            for row in self.db.execute(
+                "SELECT slot, series, outcome, elapsed_ms FROM samples "
+                "WHERE slot >= ? AND slot < ? AND outcome != 'missing'",
+                (start_slot, end_slot),
+            )
+        ]
+
     def latest_release(self, since_slot):
         row = self.db.execute(
             "SELECT version, commit_sha FROM samples WHERE outcome = 'success' "
