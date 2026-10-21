@@ -28,6 +28,7 @@ BUDGET = 6
 CACHE_SECONDS = 30
 STALE_SECONDS = 180
 MOUNTS = {"system": "/", "iso": "/srv/mirror", "apt": "/var/cache/sudoapt"}
+COLLECTED = "max(sudo_metrics_collected_timestamp_seconds)"
 TRAFFIC = (
     "requests_apt",
     "requests_iso",
@@ -60,7 +61,7 @@ def expressions(interfaces: tuple[str, ...]) -> dict[str, str]:
         "download_iso": 'sum(rate(sudo_download_bytes_total{route="iso"}[{window}]))',
         "cache_served": "sum(rate(sudo_cache_served_bytes_total[{window}]))",
         "cache_upstream": "sum(rate(sudo_cache_upstream_bytes_total[{window}]))",
-        "collected": "max(sudo_metrics_collected_timestamp_seconds)",
+        "collected": COLLECTED,
         "cpu": '1 - avg(rate(node_cpu_seconds_total{mode="idle"}[{window}]))',
         "memory": "1 - sum(node_memory_MemAvailable_bytes) / sum(node_memory_MemTotal_bytes)",
     }
@@ -192,7 +193,17 @@ def build(window: str, interfaces: tuple[str, ...], now: float, fetch=_query_ran
     if not interfaces:
         missing |= {"network_tx", "network_rx"}
         values["network_tx"] = values["network_rx"] = [None] * len(timestamps)
-    latest = next((value for value in reversed(collected) if value is not None), None)
+    # Range points sit on step boundaries, up to two hours back for 30 days, so
+    # freshness is read at the current second rather than at the last boundary.
+    current = int(now)
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or "collected" in failed:
+            raise TimeoutError("Collection freshness unavailable")
+        payload = fetch(COLLECTED, current, current, step, min(TIMEOUT, remaining))
+        latest = parse_matrix(payload, [current])[0]
+    except (OSError, ValueError, http.client.HTTPException):
+        latest = None
     queries = len(expressions(interfaces))
     return {
         "period": "live",
