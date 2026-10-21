@@ -105,6 +105,15 @@ def test_missing_samples_stay_null_and_stale_traffic_is_hidden():
     assert halted["disk_system"][-1] == 1.0
 
 
+def test_collection_freshness_is_read_now_not_at_the_last_step_boundary():
+    fake = Prometheus().bind(("eth0",), "7d")
+    body = timeseries.build("7d", ("eth0",), NOW, fake)
+    assert NOW - body["end"] > 600
+    assert body["traffic_collected_at"] == timeseries.utc(int(NOW) - 30)
+    query, start, end, step, _ = fake.calls[-1]
+    assert (query, start, end, step) == (timeseries.COLLECTED, int(NOW), int(NOW), 1800)
+
+
 def test_failed_queries_report_partial_or_unavailable_data():
     fake = Prometheus(failing={"cpu", "collected"}).bind(("eth0",), "24h")
     body = timeseries.build("24h", ("eth0",), NOW, fake)
