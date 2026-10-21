@@ -4,6 +4,7 @@ import AppIcon from './AppIcon.vue'
 import DistroLogo from './DistroLogo.vue'
 import HeroIllustration from './HeroIllustration.vue'
 import HowItWorks from './HowItWorks.vue'
+import MetricsDashboard from './MetricsDashboard.vue'
 import PackageCard from './PackageCard.vue'
 import PackageGuide from './PackageGuide.vue'
 import RelativeTime from './RelativeTime.vue'
@@ -586,6 +587,7 @@ async function setUp(id: string) {
             lifetime totals or a complete-window traffic guarantee.
           </p>
         </details>
+        <MetricsDashboard />
         <TrafficHistory />
       </section>
 

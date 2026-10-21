@@ -8,6 +8,9 @@ vi.mock('../src/AlertCenter.vue', () => ({
 vi.mock('../src/TrafficHistory.vue', () => ({
   default: { template: '<section aria-label="Traffic history stub"></section>' },
 }))
+vi.mock('../src/MetricsDashboard.vue', () => ({
+  default: { template: '<section aria-label="Live metrics stub"></section>' },
+}))
 
 function snapshot() {
   return {

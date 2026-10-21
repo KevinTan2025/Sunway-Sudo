@@ -17,6 +17,9 @@ importers:
       '@fontsource/m-plus-rounded-1c':
         specifier: 5.3.0
         version: 5.3.0
+      uplot:
+        specifier: 1.6.32
+        version: 1.6.32
       vue:
         specifier: 3.5.43
         version: 3.5.43(typescript@6.0.3)
@@ -666,6 +669,9 @@ packages:
   undici@8.11.2:
     resolution: {integrity: sha512-u4UB2/IrKdU6lFxumHmmo1a3fCQO5tzQllRorfoRS63txhrB7xTpSn1PftwC4qEHkOaqP95fCWW4lJzwErwzhQ==}
     engines: {node: '>=22.19.0'}
+
+  uplot@1.6.32:
+    resolution: {integrity: sha512-KIMVnG68zvu5XXUbC4LQEPnhwOxBuLyW1AHtpm6IKTXImkbLgkMy+jabjLgSLMasNuGGzQm/ep3tOkyTxpiQIw==}
 
   vite@8.3.2:
     resolution: {integrity: sha512-SQr1x6W5vVSbROg7vsyXIaxK9b0G7zsT68acdWWRmnBUsgDieLCRG+Rep9WdZgcposvv/GSnr4GUUBqB3vXq6w==}
@@ -1333,6 +1339,8 @@ snapshots:
   undici-types@8.9.0: {}
 
   undici@8.11.2: {}
+
+  uplot@1.6.32: {}
 
   vite@8.3.2(@types/node@26.6.4):
     dependencies:
