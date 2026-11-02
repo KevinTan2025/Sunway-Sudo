@@ -1,2 +1,8 @@
 minimumReleaseAgeExclude:
   - '@types/node@26.6.4'
+
+overrides:
+  # js-beautify 2.0.3 and editorconfig 3.0.2, the latest releases, still pin glob ^13 and
+  # minimatch ~10.2 (GHSA-3g3m-2fjr-6pw4, GHSA-g3hv-75wg-m249). Test tooling only.
+  js-beautify>glob: ^14.0.2
+  editorconfig>minimatch: ^11.0.1

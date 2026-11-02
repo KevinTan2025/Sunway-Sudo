@@ -51,6 +51,8 @@ jobs:
           pnpm --dir frontend format:check
           "$RUNNER_TEMP/quality-tools/bin/ruff" check backend/src backend/tests scripts deploy tests status --select E9,F63,F7,F82
           "$RUNNER_TEMP/quality-tools/bin/pip-audit" -r backend/requirements-dev.txt --no-deps --disable-pip
+          # pip-audit 2.10.1 does not audit the nested -r above here, so audit the runtime set directly.
+          "$RUNNER_TEMP/quality-tools/bin/pip-audit" -r backend/requirements.txt --no-deps --disable-pip
           pnpm --dir frontend audit
       - name: Test backend and deployment validation
         run: |
