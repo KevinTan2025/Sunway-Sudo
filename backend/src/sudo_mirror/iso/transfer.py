@@ -13,7 +13,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .config import MAX_TRANSFER_BYTES, IsoSettings
-from .sources import approved_url
+from .sources import approved_url, is_debian_image_host
 from .trust import IntegrityError
 
 # Only transport failures qualify. Missing/invalid content, unsupported options,
@@ -68,7 +68,7 @@ def rsync_source(settings: IsoSettings, candidate: dict) -> str | None:
         prefix = next((x for x in prefixes if manifest.path == x + directory + "SHA256SUMS"), None)
         if (
             prefix is None
-            or source.hostname not in {"cdimage.debian.org", "gemmei.ftp.acc.umu.se"}
+            or not is_debian_image_host(source.hostname)
             or source.path != prefix + directory + filename
         ):
             raise IntegrityError("Debian object does not match the signed manifest directory")
@@ -157,8 +157,7 @@ class TransferPlan:
                 if (
                     not expected
                     or self.filename != f"debian-{expected[2]}-amd64-DVD-1.iso"
-                    or urlsplit(self.https_url).hostname
-                    not in {"cdimage.debian.org", "gemmei.ftp.acc.umu.se"}
+                    or not is_debian_image_host(urlsplit(self.https_url).hostname)
                     or urlsplit(self.https_url).path != parts.path
                 ):
                     raise IntegrityError("Unapproved Debian rsync object")

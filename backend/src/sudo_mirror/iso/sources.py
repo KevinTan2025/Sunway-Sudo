@@ -6,7 +6,24 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .trust import IntegrityError
 
-OFFICIAL_HOSTS = {"releases.ubuntu.com", "cdimage.debian.org", "gemmei.ftp.acc.umu.se"}
+OFFICIAL_HOSTS = {"releases.ubuntu.com", "cdimage.debian.org"}
+# cdimage.debian.org redirects image requests to one of the Academic Computer Club's
+# Umea download hosts (gemmei, saimei, ...), and the chosen host changes over time.
+# Only a single DNS label under ftp.acc.umu.se is accepted; the object itself is still
+# verified against the signed SHA256SUMS before publication.
+DEBIAN_IMAGE_BACKEND = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.ftp\.acc\.umu\.se")
+
+
+def is_debian_image_host(hostname: str | None) -> bool:
+    return hostname == "cdimage.debian.org" or bool(
+        hostname and DEBIAN_IMAGE_BACKEND.fullmatch(hostname)
+    )
+
+
+def is_official_host(hostname: str | None) -> bool:
+    return hostname in OFFICIAL_HOSTS or is_debian_image_host(hostname)
+
+
 METADATA_LIMIT = 1024 * 1024
 
 
@@ -26,7 +43,7 @@ def approved_url(url: str, *, fixture: bool = False) -> str:
     else:
         valid = (
             parts.scheme == "https"
-            and parts.hostname in OFFICIAL_HOSTS
+            and is_official_host(parts.hostname)
             and parts.port in (None, 443)
         )
     if not valid or any(part in (".", "..") for part in parts.path.split("/")):

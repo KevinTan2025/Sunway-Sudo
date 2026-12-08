@@ -113,11 +113,23 @@ def test_selects_highest_signed_point_version_per_variant():
         "https://releases.ubuntu.com/%2e%2e/secret",
         "https://user@releases.ubuntu.com/a",
         "https://releases.ubuntu.com/a?q=1",
+        "https://ftp.acc.umu.se/debian-cd/13.8.0/amd64/iso-dvd/a.iso",
+        "https://a.b.ftp.acc.umu.se/debian-cd/13.8.0/amd64/iso-dvd/a.iso",
+        "https://saimei.ftp.acc.umu.se.evil.invalid/debian-cd/a.iso",
+        "https://saimei-ftp.acc.umu.se/debian-cd/a.iso",
+        "http://saimei.ftp.acc.umu.se/debian-cd/a.iso",
+        "https://saimei.ftp.acc.umu.se:8443/debian-cd/a.iso",
     ],
 )
 def test_sources_reject_untrusted_or_ambiguous_urls(url):
     with pytest.raises(IntegrityError):
         approved_url(url)
+
+
+@pytest.mark.parametrize("host", ["gemmei.ftp.acc.umu.se", "saimei.ftp.acc.umu.se"])
+def test_sources_accept_debian_image_backends(host):
+    url = f"https://{host}/debian-cd/13.8.0/amd64/iso-dvd/debian-13.8.0-amd64-DVD-1.iso"
+    assert approved_url(url) == url
 
 
 def test_debian_archive_selection_matches_major_and_numeric_version():
