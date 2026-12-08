@@ -85,7 +85,12 @@ const overall = computed(() => {
     return { tone: 'active', label: 'Updating', headline: 'Updates in progress' }
   if (tones.every((tone) => tone === 'good'))
     return { tone: 'good', label: 'Operational', headline: 'All services operational' }
-  return { tone: 'neutral', label: 'Setup pending', headline: 'Some services are not configured' }
+  const states = [packageSummaryState.value, isoSummaryState.value].map((state) =>
+    (state || '').toLowerCase().replaceAll(' ', '_'),
+  )
+  if (states.includes('not_configured'))
+    return { tone: 'neutral', label: 'Setup pending', headline: 'Some services are not configured' }
+  return { tone: 'neutral', label: 'Partly unknown', headline: 'Some service states are unknown' }
 })
 watch(overall, (value) => emit('status', { tone: value.tone, label: value.label }), {
   immediate: true,

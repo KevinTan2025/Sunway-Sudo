@@ -152,6 +152,28 @@ def test_every_supported_identity_maps_to_its_exact_official_rsync_object(
         build_plan(settings(tmp_path), item)
 
 
+@pytest.mark.parametrize("host", ["gemmei.ftp.acc.umu.se", "saimei.ftp.acc.umu.se"])
+def test_debian_redirect_backends_still_transfer_from_the_official_rsync_object(tmp_path, host):
+    filename = "debian-13.8.0-amd64-DVD-1.iso"
+    directory = "/debian-cd/13.8.0/amd64/iso-dvd/"
+    item = {
+        "distribution": "Debian",
+        "version": "13",
+        "variant": "dvd-1",
+        "filename": filename,
+        "manifest_url": "https://cdimage.debian.org" + directory + "SHA256SUMS",
+        "source_url": f"https://{host}{directory}{filename}",
+        "declared_bytes": 4096,
+    }
+    plan = build_plan(settings(tmp_path), item)
+    assert plan.rsync_url == "rsync://cdimage.debian.org" + directory + filename
+    assert plan.https_url == item["source_url"]
+    for other in ("ftp.acc.umu.se", "saimei.ftp.acc.umu.se.evil.invalid", "mirror.example.org"):
+        item["source_url"] = f"https://{other}{directory}{filename}"
+        with pytest.raises(IntegrityError):
+            build_plan(settings(tmp_path), item)
+
+
 @pytest.mark.parametrize(
     "source",
     [

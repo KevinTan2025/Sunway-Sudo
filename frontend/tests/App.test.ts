@@ -455,6 +455,32 @@ describe('development dashboard API behavior', () => {
     expect(wrapper.get('.header-status').text()).toBe('Status unknown')
     expect(wrapper.get('.overall strong').text()).toBe('Current status unknown')
   })
+  it('does not call an unknown image state unconfigured', async () => {
+    const data = {
+      ...snapshot(),
+      summary: { package_state: 'available', iso_state: 'unknown' },
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) => response(path.endsWith('/version') ? data.version : data)),
+    )
+    wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.get('.header-status').text()).toBe('Partly unknown')
+    expect(wrapper.get('.overall strong').text()).toBe('Some service states are unknown')
+  })
+  it('keeps the setup notice for services that are not configured', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((path: string) =>
+        response(path.endsWith('/version') ? snapshot().version : snapshot()),
+      ),
+    )
+    wrapper = mount(App)
+    await flushPromises()
+    expect(wrapper.get('.header-status').text()).toBe('Setup pending')
+    expect(wrapper.get('.overall strong').text()).toBe('Some services are not configured')
+  })
   it('opens the APT guide for a release chosen from its card', async () => {
     const data = {
       ...snapshot(),
